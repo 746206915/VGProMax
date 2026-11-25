@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{7473D278-8E3F-4384-A716-2A43D882FA46}</ProjectGuid>
+    <RootNamespace>FDKRecon</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <ReconEnableCuda Condition="'$(ReconEnableCuda)' == ''">true</ReconEnableCuda>
+    <CudaVersion Condition="'$(CudaVersion)' == ''">13.5</CudaVersion>
+    <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
+    <CudaToolkitDir>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))</CudaToolkitDir>
+    <CudaToolkitCustomDir>$(CudaToolkitDir)</CudaToolkitCustomDir>
+    <CudaMSBuildDir>$(CudaToolkitDir)extras\visual_studio_integration\MSBuildExtensions\</CudaMSBuildDir>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <!-- 直接使用 CUDA 13.5 安装目录的原生 VS 构建规则，不经过 CMake。 -->
+  <ImportGroup Label="ExtensionSettings">
+    <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).props" Condition="'$(ReconEnableCuda)' == 'true'" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets"><Import Project="..\VGPro.props" /></ImportGroup>
+  <PropertyGroup><TargetName>FDKRecon</TargetName></PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>FDKRECON_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <ImportLibrary>$(OutDir)$(TargetName).lib</ImportLibrary>
+      <AdditionalDependencies>kernel32.lib</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(ReconEnableCuda)' == 'true'">
+    <ClCompile><PreprocessorDefinitions>FDKRECON_HAS_CUDA=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <CudaCompile>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <NvccCompilation>compile</NvccCompilation>
+      <!-- CUDA 属性表早于公共属性表导入，显式使用最终的模块中间目录。 -->
+      <CompileOut>$(IntDir)%(Filename)%(Extension).obj</CompileOut>
+      <KeepDir>$(IntDir)</KeepDir>
+      <CudaRuntime>Static</CudaRuntime>
+      <CodeGeneration>compute_75,sm_75;compute_86,sm_86;compute_89,sm_89;compute_89,compute_89</CodeGeneration>
+      <EnableVirtualArchInFatbin>false</EnableVirtualArchInFatbin>
+      <FastMath>false</FastMath>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <HostDebugInfo>false</HostDebugInfo>
+      <GenerateLineInfo>false</GenerateLineInfo>
+      <Runtime>MT</Runtime>
+      <RuntimeChecks>Default</RuntimeChecks>
+      <Optimization>O3</Optimization>
+      <UseHostDefines>false</UseHostDefines>
+      <Defines>NOMINMAX;WIN32_LEAN_AND_MEAN</Defines>
+      <Include>$(ProjectDir)core</Include>
+      <!-- C4211 来自 CUDA 自动生成的内核声明桩；仅在 CUDA 宿主编译中关闭。 -->
+      <AdditionalCompilerOptions>/utf-8 /wd4211</AdditionalCompilerOptions>
+      <AdditionalOptions>-std=c++17</AdditionalOptions>
+    </CudaCompile>
+    <Link>
+      <!-- 覆盖 CUDA 默认的动态 cudart.lib，保证运行时只需一个重建 DLL。 -->
+      <AdditionalDependencies>cudart_static.lib;kernel32.lib;user32.lib;advapi32.lib</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="include\ReconApi.h" />
+    <ClInclude Include="core\ReconMath.h" />
+    <ClInclude Include="core\ReconGeometry.h" />
+    <ClInclude Include="core\ReconCudaABI.h" />
+    <ClCompile Include="core\ReconApi.cpp" />
+    <ClCompile Include="core\ReconGeometry.cpp" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ReconEnableCuda)' == 'true'"><CudaCompile Include="cuda\ReconCuda.cu" /></ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).targets" Condition="'$(ReconEnableCuda)' == 'true'" />
+  </ImportGroup>
+</Project>
