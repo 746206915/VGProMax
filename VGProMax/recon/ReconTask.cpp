@@ -1,4 +1,5 @@
 #include "ReconTask.h"
+#include "ReconPoseGeometry.h"
 
 #include <bit>
 #include <cmath>
@@ -45,17 +46,6 @@ bool ReadCudaIdentity(vg::app::CudaVolumeView& view, int expectedDevice) noexcep
     (void)expectedDevice;
     return false;
 #endif
-}
-
-std::array<double, 3> RotateWorldXYZ(const std::array<double, 3>& v,
-                                    double xd, double yd, double zd) noexcept {
-    constexpr double radians = std::numbers::pi / 180.0;
-    const double sx = std::sin(xd * radians), cx = std::cos(xd * radians);
-    const double sy = std::sin(yd * radians), cy = std::cos(yd * radians);
-    const double sz = std::sin(zd * radians), cz = std::cos(zd * radians);
-    const double y1 = cx * v[1] - sx * v[2], z1 = sx * v[1] + cx * v[2];
-    const double x2 = cy * v[0] + sy * z1, z2 = cy * z1 - sy * v[0];
-    return {cz * x2 - sz * y1, sz * x2 + cz * y1, z2};
 }
 
 bool CheckedProduct(size_t a, size_t b, size_t* product) {
@@ -121,13 +111,7 @@ void SetStartFailure(ReconTask::StatusSnapshot* status,
 }
 
 vg::app::VolumeGeometry ReconTask::DescribeOutputGeometry(const ReconParam& p) noexcept {
-    const auto gridAxis = [&p](const std::array<double, 3>& axis) {
-        const auto tilted = RotateWorldXYZ(axis, p.AxisRotateX, p.AxisRotateY, 0.0);
-        return RotateWorldXYZ(tilted, p.VoxelxRotate, p.VoxelyRotate, p.VoxelzRotate);
-    };
-    return {{p.Rxn, p.Ryn, p.Rzn}, {p.RxStep, p.RyStep, p.RzStep},
-            {static_cast<double>(p.AxisOffsetH) + p.VoxelxOffset, p.VoxelyOffset, p.VoxelzOffset},
-            gridAxis({1.0, 0.0, 0.0}), gridAxis({0.0, 1.0, 0.0}), gridAxis({0.0, 0.0, 1.0})};
+    return vg::recon_geometry::describeOutputGeometry(p);
 }
 
 ReconTask::~ReconTask() {
@@ -140,7 +124,8 @@ void ReconTask::CancelAndWait() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (status_.state == State::Running) {
             cancelRequested_ = true;
-            if (handle_) Recon_Cancel(handle_);
+            if (iterativeHandle_) IterRecon_Cancel(iterativeHandle_);
+            else if (handle_) Recon_Cancel(handle_);
         }
     }
     selectionGate_.notify_all();
@@ -167,10 +152,22 @@ bool ReconTask::StartForDisplay(const ReconParam& param, ProjectionInput project
                      true, std::move(onSelected), convertFloat32DeviceOutputToUInt16);
 }
 
+bool ReconTask::StartIterative(const ReconParam& param, ProjectionInput projections,
+                               ReconBackend backend, const IterReconOptions& options,
+                               OutputAllocator allocateHostOutput, SelectionCallback onSelected) {
+    if ((backend != RECON_BACKEND_AUTOMATIC && backend != RECON_BACKEND_CUDA) ||
+        param.DataType != RECON_DATA_FLOAT32 || !allocateHostOutput)
+        return false;
+    const bool started = StartImpl(param, std::move(projections), false, backend,
+                                   std::move(allocateHostOutput), false, std::move(onSelected), false, &options);
+    return started;
+}
+
 bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
                           bool copyProjections, ReconBackend backend,
                           OutputAllocator allocateOutput, bool keepCudaResident, SelectionCallback onSelected,
-                          bool convertFloat32DeviceOutputToUInt16) {
+                          bool convertFloat32DeviceOutputToUInt16,
+                          const IterReconOptions* iterativeOptions) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -241,17 +238,22 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         onSelected_ = std::move(onSelected);
         keepCudaResident_ = keepCudaResident;
         convertFloat32DeviceOutputToUInt16_ = convertFloat32DeviceOutputToUInt16;
+        iterative_ = iterativeOptions != nullptr;
+        if (iterativeOptions) iterativeOptions_ = *iterativeOptions;
         param_ = param;
         param_.lightImage = lightImage_.empty() ? nullptr : lightImage_.data();
         requestedBackend_ = backend;
         cancelRequested_ = false;
         selectionAcknowledged_ = false;
         handle_ = nullptr;
+        iterativeHandle_ = nullptr;
         status_ = {State::Running, RECON_SUCCESS, ""};
         status_.requestedBackend = backend;
         status_.selectedBackend = RECON_BACKEND_NONE;
         status_.backendFallbackReason.clear();
-        worker_ = std::thread(&ReconTask::RunWorker, this, outputCount);
+        worker_ = iterative_
+            ? std::thread(&ReconTask::RunIterativeWorker, this, outputCount)
+            : std::thread(&ReconTask::RunWorker, this, outputCount);
     } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lock(mutex_);
         ReleaseInputs();
@@ -275,7 +277,8 @@ void ReconTask::Cancel() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (status_.state != State::Running) return;
         cancelRequested_ = true;
-        if (handle_) Recon_Cancel(handle_);
+        if (iterativeHandle_) IterRecon_Cancel(iterativeHandle_);
+        else if (handle_) Recon_Cancel(handle_);
     }
     selectionGate_.notify_all();
 }
@@ -320,8 +323,10 @@ bool ReconTask::TakeResult(Result* result) {
 ReconTask::StatusSnapshot ReconTask::Status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     StatusSnapshot snapshot = status_;
-    if (snapshot.state == State::Running && handle_)
-        snapshot.progress = Recon_GetProgress(handle_);
+    if (snapshot.state == State::Running) {
+        if (iterativeHandle_) snapshot.progress = IterRecon_GetProgress(iterativeHandle_);
+        else if (handle_) snapshot.progress = Recon_GetProgress(handle_);
+    }
     return snapshot;
 }
 
@@ -568,6 +573,111 @@ void ReconTask::RunWorker(size_t voxelCount) {
         } else {
             status_.state = State::Failed;
         }
+        resultAvailable_ = true;
+    }
+}
+
+void ReconTask::RunIterativeWorker(size_t voxelCount) {
+    IterReconHandle created = nullptr;
+    IterReconResult code = ITER_RECON_CANCELLED;
+    Result completed;
+    try {
+        ReconParam param = param_;
+        param.DataType = RECON_DATA_FLOAT32;
+        if (!IsCancellationRequested())
+            code = IterRecon_Create(&param, &iterativeOptions_, &created);
+        if (code == ITER_RECON_SUCCESS) {
+            completed.requestedBackend = requestedBackend_;
+            completed.selectedBackend = RECON_BACKEND_CUDA;
+            completed.cudaDeviceOrdinal = param_.deviceId;
+            char deviceName[256]{};
+            if (IterRecon_ProbeCuda(param_.deviceId, deviceName, sizeof(deviceName)) == ITER_RECON_SUCCESS)
+                completed.cudaDeviceName = deviceName;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                status_.requestedBackend = completed.requestedBackend;
+                status_.selectedBackend = completed.selectedBackend;
+                status_.cudaDeviceOrdinal = completed.cudaDeviceOrdinal;
+                status_.cudaDeviceName = completed.cudaDeviceName;
+                iterativeHandle_ = created;
+                if (cancelRequested_) code = ITER_RECON_CANCELLED;
+            }
+            if (onSelected_) {
+                try {
+                    onSelected_({completed.requestedBackend, completed.selectedBackend,
+                                 completed.cudaDeviceOrdinal, completed.cudaDeviceName, {}});
+                } catch (...) {
+                }
+                std::unique_lock lock(mutex_);
+                selectionGate_.wait(lock, [this] { return selectionAcknowledged_ || cancelRequested_; });
+                if (cancelRequested_) code = ITER_RECON_CANCELLED;
+            }
+            if (code == ITER_RECON_SUCCESS)
+                code = IterRecon_Run(created, projections_.pixels.data());
+            if (code == ITER_RECON_SUCCESS && !IsCancellationRequested()) {
+                const size_t byteCount = voxelCount * sizeof(float);
+                auto output = allocateOutput_ ? allocateOutput_(byteCount) : WritableOutput{};
+                if (!output.owner || !output.data || output.byteCount != byteCount ||
+                    reinterpret_cast<std::uintptr_t>(output.data) % alignof(float) != 0) {
+                    code = ITER_RECON_INVALID_ARGUMENT;
+                    completed.message = "invalid host iterative reconstruction output storage";
+                } else {
+                    code = IterRecon_CopyOutput(created, static_cast<float*>(output.data), voxelCount);
+                    if (code == ITER_RECON_SUCCESS) {
+                        completed.hostOutput = std::move(output.owner);
+                        completed.hostOutputBytes = byteCount;
+                    }
+                }
+            } else if (IsCancellationRequested()) {
+                code = ITER_RECON_CANCELLED;
+            }
+        }
+        if (code != ITER_RECON_SUCCESS && completed.message.empty()) {
+            const char* error = IterRecon_GetLastError(created);
+            completed.message = error ? error : "iterative reconstruction failed";
+        }
+    } catch (const std::bad_alloc&) {
+        code = ITER_RECON_OUT_OF_MEMORY;
+        completed.message = "allocation failed in iterative reconstruction worker";
+    } catch (const std::exception& error) {
+        code = ITER_RECON_INTERNAL_ERROR;
+        completed.message = error.what();
+    } catch (...) {
+        code = ITER_RECON_INTERNAL_ERROR;
+        completed.message = "unknown iterative reconstruction worker failure";
+    }
+
+    if (created) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            iterativeHandle_ = nullptr;
+        }
+        completed.progress = IterRecon_GetProgress(created);
+        IterRecon_Destroy(created);
+    }
+    ReleaseInputs();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cancelRequested_) code = ITER_RECON_CANCELLED;
+        completed.dataType = RECON_DATA_FLOAT32;
+        completed.scalarType = vg::imaging::ScalarType::Float32;
+        completed.code = code == ITER_RECON_SUCCESS ? RECON_SUCCESS :
+                         code == ITER_RECON_CANCELLED ? RECON_CANCELLED :
+                         code == ITER_RECON_OUT_OF_MEMORY ? RECON_OUT_OF_MEMORY :
+                         code == ITER_RECON_BACKEND_UNAVAILABLE ? RECON_BACKEND_UNAVAILABLE :
+                         code == ITER_RECON_CUDA_ERROR ? RECON_CUDA_ERROR : RECON_INTERNAL_ERROR;
+        if (code != ITER_RECON_SUCCESS) {
+            completed.hostOutput.reset();
+            completed.hostOutputBytes = 0;
+        }
+        status_.progress = code == ITER_RECON_SUCCESS ? 1.0f : completed.progress;
+        completed.progress = status_.progress;
+        status_.code = completed.code;
+        status_.message = completed.message;
+        status_.selectedBackend = completed.selectedBackend;
+        status_.state = code == ITER_RECON_SUCCESS ? State::Succeeded :
+                        code == ITER_RECON_CANCELLED ? State::Cancelled : State::Failed;
+        result_ = std::move(completed);
         resultAvailable_ = true;
     }
 }

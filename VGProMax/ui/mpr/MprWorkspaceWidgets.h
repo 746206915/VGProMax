@@ -41,6 +41,7 @@ struct MprWorkspaceInputWidgets {
     QWidget* rotationControls = nullptr;
     QWidget* bodyControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
+    std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
     QPushButton* applyBody = nullptr;
     QComboBox* activeMprPlane = nullptr;
     ParameterDoubleSpinBox* rotationStep = nullptr;

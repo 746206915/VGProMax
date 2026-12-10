@@ -86,7 +86,9 @@ struct SliceCudaSource {
     int32_t deviceOrdinal;
 };
 
-/* Zero-initialize and fill only the source for the requested backend. */
+/* Zero-initialize and fill one source. CPU and Vulkan use host. CUDA uses
+ * either host (upload) or cuda (borrowed device allocation). The vulkan
+ * member is reserved and must be NULL. */
 typedef struct SliceSource {
     SliceHostSource host;
     const SliceCudaSource* cuda;
@@ -132,9 +134,9 @@ typedef struct SliceRequest {
  * N>1 requires Mean, Minimum or Maximum and samples along the normal at
  * (i-(N-1)/2)*spacing for i=0..N-1, with no rounding to a voxel index.
  * Float16 inputs use IEEE 754 binary16 storage and are converted to Float32
- * before interpolation. Each sample uses trilinear interpolation in Float32; beyond voxel-center
- * bounds the sample is 0, including in the slab projection. Mean sums
- * in double. Volume spacing is independent of slice spacing. */
+ * before interpolation. Each sample uses trilinear interpolation in Float32.
+ * Beyond voxel-center bounds the sample is 0, including in the slab
+ * projection. Mean sums in double. Volume spacing is independent of slice spacing. */
 
 typedef struct SliceHostOutput {
     SliceScalarType scalarType;
@@ -145,16 +147,18 @@ typedef struct SliceHostOutput {
 
 #pragma pack(pop)
 
-/* Only the specified backend is attempted. Vulkan and builds/devices without
- * CUDA support return BACKEND_UNAVAILABLE without falling back. CPU requires
- * Host, CUDA requires only a CUDA source; mixed sources return SOURCE_MISMATCH.
- * Backend 0 and unknown values are invalid.
- * Create copies the descriptors and borrows a read-only volume. The caller
- * must complete producer writes before reading and keep its storage (and CUDA
- * context) alive, readable and unchanged until Destroy. No volume copy or
- * ownership transfer. CUDA transfers only the completed 2D output to Host. Use a
- * separate output slot, not one holding a live handle. A non-NULL outHandle
- * receives NULL on failure. Callers serialize all calls on a given handle. */
+/* Only the specified backend is attempted. A missing or unsupported GPU
+ * backend returns BACKEND_UNAVAILABLE. Use exactly one matching source.
+ * Backend 0 and unknown values are invalid. CUDA and Vulkan host uploads
+ * support UInt8, Int8, UInt16, Int16, Float16 and Float32. */
+/* Create copies the descriptors. CPU borrows the host volume. CUDA borrows a
+ * supplied device volume or uploads the supplied host volume. Vulkan uploads
+ * the host volume to a private Vulkan device. GPU backends retain their device
+ * resources and transfer only the completed 2D output to host. Wait for producer
+ * writes before Create and keep the supplied storage (and any borrowed CUDA
+ * context) alive, readable and unchanged until Destroy. Use a separate output
+ * slot for the handle. A non-NULL outHandle receives NULL on failure. Callers
+ * serialize all calls on a given handle. */
 VOLUMESLICE_API SliceStatus VOLUMESLICE_CALL Slice_Create(SliceBackend backend,
     const SliceCreateInfo* info, SliceHandle** outHandle);
 

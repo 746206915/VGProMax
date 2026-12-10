@@ -219,8 +219,23 @@ void ReconController::start() {
     // backend policy or bright-field settings are read from widgets after this.
     auto settings = panel_->reconstructionSettings();
     request_ = settings.parameters;
+    iterativeRequest_ = settings.algorithm != 0;
+    iterativeOptions_.algorithm = settings.algorithm == 0 ? ITER_RECON_ALGORITHM_SIRT
+        : static_cast<IterReconAlgorithm>(settings.algorithm);
+    iterativeOptions_.iterations = settings.iterations;
+    iterativeOptions_.relaxation = settings.relaxation;
+    iterativeOptions_.subsetCount = settings.subsetCount;
     request_.lightImage = nullptr;
     requestedBackend_ = static_cast<ReconBackend>(settings.backend);
+    if (iterativeRequest_ && requestedBackend_ != RECON_BACKEND_AUTOMATIC &&
+        requestedBackend_ != RECON_BACKEND_CUDA) {
+        fail(QStringLiteral("迭代算法当前仅支持 CUDA 后端，请选择自动或 CUDA。"));
+        return;
+    }
+    if (iterativeRequest_ && request_.DataType != RECON_DATA_FLOAT32) {
+        fail(QStringLiteral("迭代算法只支持 Float32 输出。"));
+        return;
+    }
     productLog::event(productLog::Level::Info, "recon.request.begin", requestedBackend_);
     auto& brightField = settings.brightField;
     // The panel clears the path to disable external bright-field correction.
@@ -273,13 +288,18 @@ void ReconController::start() {
     // The preflight predicts neither residence nor the actual backend of a future
     // handle; do not publish it as an actual selection or force its result.
     ReconBackend probed = RECON_BACKEND_NONE;
-    const auto probeCode = Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
+    const auto iterativeProbeCode = iterativeRequest_
+        ? IterRecon_ProbeCuda(request_.deviceId, nullptr, 0) : ITER_RECON_SUCCESS;
+    const auto probeCode = iterativeRequest_
+        ? (iterativeProbeCode == ITER_RECON_SUCCESS ? RECON_SUCCESS : RECON_BACKEND_UNAVAILABLE)
+        : Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
+    if (iterativeRequest_) probed = RECON_BACKEND_CUDA;
     LogLoadedReconModules();
     // The pointer is thread-local and valid only until the next FDK operation.
     // Own the UTF-8 diagnostic now, before reading input or dispatching work.
-    const bool autoCpu = requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
+    const bool autoCpu = !iterativeRequest_ && requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
     const auto probeDiagnostic = probeCode != RECON_SUCCESS || autoCpu
-        ? QString::fromUtf8(Recon_GetLastError(nullptr)) : QString{};
+        ? QString::fromUtf8(iterativeRequest_ ? IterRecon_GetLastError(nullptr) : Recon_GetLastError(nullptr)) : QString{};
     if (probeCode != RECON_SUCCESS) {
         productLog::event(productLog::Level::Error, "error.recon.backend.probe", probeCode);
         fail(QStringLiteral("重建后端预检失败：%1。现有体数据未改变。")
@@ -379,7 +399,15 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
         ReconParam taskParam = request_;
         if (convertResidentOutputToUInt16_) taskParam.DataType = RECON_DATA_FLOAT32;
         taskParam.lightImage = lightImage.empty() ? nullptr : lightImage.data();
-        started = task_.StartForDisplay(taskParam, {std::move(projection), pixels}, requestedBackend_,
+        started = iterativeRequest_
+            ? task_.StartIterative(taskParam, {std::move(projection), pixels}, requestedBackend_, iterativeOptions_,
+                [](size_t byteCount) {
+                    auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
+                    return ReconTask::WritableOutput{bytes, bytes->data(), byteCount};
+                }, [this, id = requestId_](const ReconTask::BackendSelection& selection) {
+                    QMetaObject::invokeMethod(this, [this, id, selection] { publishActualBackend(id, selection); }, Qt::QueuedConnection);
+                })
+            : task_.StartForDisplay(taskParam, {std::move(projection), pixels}, requestedBackend_,
             [](size_t byteCount) {
                 auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
                 auto* output = bytes->data();
@@ -513,7 +541,7 @@ void ReconController::publishActualBackend(std::uint64_t id, const ReconTask::Ba
         }
     }
     qCWarning(reconBackendDiagnostics).noquote()
-        << "FDK backend selection: requested=" << BackendName(selection.requestedBackend)
+        << (iterativeRequest_ ? "Iterative backend selection: requested=" : "FDK backend selection: requested=") << BackendName(selection.requestedBackend)
         << "(" << static_cast<int>(selection.requestedBackend) << ") actual=" << backend
         << "(" << static_cast<int>(selection.selectedBackend) << ")";
     LogLoadedReconModules();
@@ -532,7 +560,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         fail(QStringLiteral("Reconstruction result is no longer available."));
         return;
     }
-    if (result.selectedBackend == RECON_BACKEND_CUDA) {
+    if (result.cudaVolume) {
         const auto callback = installDeviceVolume_;
         if (!panel_ || !callback || !result.cudaVolume || result.code != RECON_SUCCESS ||
             (result.dataType != RECON_DATA_FLOAT32 && result.dataType != RECON_DATA_UINT16) || result.hostOutput) {
@@ -628,6 +656,9 @@ void ReconController::finish(const QString& status, const QString& error) {
         if (panel_ && !error.isEmpty()) panel_->setErrorText(error);
     }
     phase_ = Phase::Idle;
+    if (beforeStart_) {
+        try { (*beforeStart_)(StartStage::Settled, request_, requestedBackend_); } catch (...) {}
+    }
 }
 
 void ReconController::fail(const QString& message) {

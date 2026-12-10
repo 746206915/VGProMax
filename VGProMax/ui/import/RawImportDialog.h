@@ -46,7 +46,6 @@ private:
     QSpinBox* depth_ = nullptr;
     QSpinBox* headerOffset_ = nullptr;
     QSpinBox* frameOffset_ = nullptr;
-    bool unsupportedInteger32Hint_ = false;
     std::array<QDoubleSpinBox*, 3> volumeSpacing_{};
     std::array<QDoubleSpinBox*, 2> tiffProjectionSpacing_{};
     QLabel* filenameHint_ = nullptr;

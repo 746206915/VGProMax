@@ -1131,9 +1131,25 @@ void BallAnnotationDialog::startInference(std::uint64_t generation, std::uint32_
                 });
             }
         }
-        const auto candidates = centerLabels.empty()
+        auto candidates = centerLabels.empty()
             ? findCircles(view, scores, {}, cancel)
             : findCirclesWithHints(view, scores, centerLabels, cancel);
+        std::vector<bool> overlapping(candidates.size(), false);
+        for (std::size_t first = 0; first < candidates.size(); ++first) {
+            for (std::size_t second = first + 1; second < candidates.size(); ++second) {
+                const double separation = std::hypot(candidates[first].x - candidates[second].x,
+                                                     candidates[first].y - candidates[second].y);
+                if (separation < candidates[first].radius + candidates[second].radius) {
+                    overlapping[first] = true;
+                    overlapping[second] = true;
+                }
+            }
+        }
+        std::vector<Candidate> isolatedCandidates;
+        isolatedCandidates.reserve(candidates.size());
+        for (std::size_t index = 0; index < candidates.size(); ++index)
+            if (!overlapping[index]) isolatedCandidates.push_back(candidates[index]);
+        candidates = std::move(isolatedCandidates);
         if (cancel()) return;
         result->progressPercent.store(1000, std::memory_order_relaxed);
         result->image = std::move(displayImage);

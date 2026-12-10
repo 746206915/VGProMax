@@ -15,6 +15,8 @@ class QRadioButton;
 class QPushButton;
 class QComboBox;
 class QDialog;
+class QSlider;
+class QToolButton;
 
 class CalibPage final : public QWidget {
     Q_OBJECT
@@ -35,7 +37,11 @@ private:
     vg::app::AppProjectionInput::Ptr projection_;
     std::vector<CalibCenterSample> samples_;
     class ProjectionCanvas* canvas_ = nullptr;
+    QToolButton* previousFrame_ = nullptr;
+    QToolButton* nextFrame_ = nullptr;
     QSpinBox* frame_ = nullptr;
+    QSlider* frameSlider_ = nullptr;
+    QLabel* frameCount_ = nullptr;
     QDoubleSpinBox* pixelX_ = nullptr;
     QDoubleSpinBox* pixelY_ = nullptr;
     QDoubleSpinBox* distance_ = nullptr;

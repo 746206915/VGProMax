@@ -140,6 +140,8 @@ private:
     void changeRotationMode(int mode);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
     void syncBodyAngles(const Orientation& orientation, bool discardDrafts = false);
+    void syncBodyRoiGrid();
+    void changeBodyRoiCount(std::size_t axis, int count);
     void markCenterEdited(std::size_t index);
     void changeCenter(std::size_t index, double value);
     void changeLayer(int layer);

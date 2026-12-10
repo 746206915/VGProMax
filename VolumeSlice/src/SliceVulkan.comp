@@ -3,82 +3,144 @@
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Volume {
-    float values[];
+    uint words[];
 } volume;
 
-layout(set = 0, binding = 1, std430) buffer Slice {
-    float values[];
+layout(set = 0, binding = 1, std430) writeonly buffer Slice {
+    uint words[];
 } slice;
 
-layout(push_constant) uniform Parameters {
-    vec4 originIndex;
-    vec4 uStep;
-    vec4 vStep;
-    vec4 normalStep;
-    uvec4 volumeAndWidth;
-    uvec4 heightSamplesProjectionFirstRow;
-    uvec4 flags;
-} parameters;
+layout(set = 0, binding = 2, std430) readonly buffer Geometry {
+    dvec4 voxelSpacing;
+    dvec4 axisX;
+    dvec4 axisY;
+    dvec4 axisZ;
+    dvec4 offset;
+    dvec4 axisU;
+    dvec4 axisV;
+    dvec4 normal;
+    uvec4 volumeDimensionsAndSamples;
+    uvec4 sliceDimensionsAndTypes;
+    double spacing;
+} geometry;
 
-float at(ivec3 voxel) {
-    if (voxel.x < 0 || voxel.y < 0 || voxel.z < 0 ||
-        voxel.x >= int(parameters.volumeAndWidth.x) ||
-        voxel.y >= int(parameters.volumeAndWidth.y) ||
-        voxel.z >= int(parameters.volumeAndWidth.z))
-        return 0.0;
-    uint index = (uint(voxel.z) * parameters.volumeAndWidth.y + uint(voxel.y)) *
-        parameters.volumeAndWidth.x + uint(voxel.x);
-    return volume.values[index];
+layout(push_constant) uniform Band {
+    uint firstColumn;
+    uint firstRow;
+    uint pixelCount;
+    uint projection;
+} band;
+
+const uint UINT8 = 0u;
+const uint INT8 = 1u;
+const uint UINT16 = 2u;
+const uint INT16 = 3u;
+const uint FLOAT32 = 6u;
+const uint FLOAT16 = 7u;
+const uint MAXIMUM = 1u;
+const uint MEAN = 2u;
+
+float at(uvec3 voxel) {
+    uvec3 size = geometry.volumeDimensionsAndSamples.xyz;
+    uint index = (voxel.z * size.y + voxel.y) * size.x + voxel.x;
+    uint type = geometry.sliceDimensionsAndTypes.z;
+    if (type == FLOAT32) return uintBitsToFloat(volume.words[index]);
+    if (type == UINT8 || type == INT8) {
+        uint word = volume.words[index >> 2u];
+        int shift = int((index & 3u) * 8u);
+        return type == INT8 ? float(bitfieldExtract(int(word), shift, 8))
+                            : float(bitfieldExtract(word, shift, 8));
+    }
+    uint word = volume.words[index >> 1u];
+    int halfWord = int(index & 1u);
+    if (type == FLOAT16) return unpackHalf2x16(word)[halfWord];
+    int shift = halfWord * 16;
+    return type == INT16 ? float(bitfieldExtract(int(word), shift, 16))
+                         : float(bitfieldExtract(word, shift, 16));
 }
 
-float sampleVolume(vec3 coordinate) {
-    float maxX = float(parameters.volumeAndWidth.x - 1u);
-    float maxY = float(parameters.volumeAndWidth.y - 1u);
-    float maxZ = float(parameters.volumeAndWidth.z - 1u);
-    if (coordinate.x < 0.0 || coordinate.y < 0.0 || coordinate.z < 0.0 ||
-        coordinate.x > maxX || coordinate.y > maxY || coordinate.z > maxZ)
-        return 0.0;
+double axisIndex(dvec3 position, dvec3 axis, double spacing, double center) {
+    precise double coordinate = ((position.x * axis.x + position.y * axis.y) +
+        position.z * axis.z) / spacing + center;
+    return coordinate;
+}
 
-    ivec3 lower = ivec3(floor(coordinate));
-    ivec3 upper = min(lower + ivec3(1), ivec3(parameters.volumeAndWidth.xyz) - ivec3(1));
-    vec3 weight = coordinate - vec3(lower);
-    float c00 = mix(at(ivec3(lower.x, lower.y, lower.z)), at(ivec3(upper.x, lower.y, lower.z)), weight.x);
-    float c10 = mix(at(ivec3(lower.x, upper.y, lower.z)), at(ivec3(upper.x, upper.y, lower.z)), weight.x);
-    float c01 = mix(at(ivec3(lower.x, lower.y, upper.z)), at(ivec3(upper.x, lower.y, upper.z)), weight.x);
-    float c11 = mix(at(ivec3(lower.x, upper.y, upper.z)), at(ivec3(upper.x, upper.y, upper.z)), weight.x);
-    return mix(mix(c00, c10, weight.y), mix(c01, c11, weight.y), weight.z);
+float blend(float left, float right, float fraction) {
+    precise float value = left * (1.0 - fraction) + right * fraction;
+    return value;
+}
+
+float sampleVolume(dvec3 point) {
+    uvec3 last = geometry.volumeDimensionsAndSamples.xyz - uvec3(1u);
+    dvec3 center = dvec3(last) * 0.5lf;
+    dvec3 index = dvec3(
+        axisIndex(point, geometry.axisX.xyz, geometry.voxelSpacing.x, center.x),
+        axisIndex(point, geometry.axisY.xyz, geometry.voxelSpacing.y, center.y),
+        axisIndex(point, geometry.axisZ.xyz, geometry.voxelSpacing.z, center.z));
+    if (any(lessThan(index, dvec3(0.0lf))) || any(greaterThan(index, dvec3(last)))) return 0.0;
+    uvec3 lower = uvec3(index);
+    uvec3 upper = min(lower + uvec3(1u), last);
+    vec3 weight = vec3(index - dvec3(lower));
+    float c00 = blend(at(uvec3(lower.x, lower.y, lower.z)), at(uvec3(upper.x, lower.y, lower.z)), weight.x);
+    float c10 = blend(at(uvec3(lower.x, upper.y, lower.z)), at(uvec3(upper.x, upper.y, lower.z)), weight.x);
+    float c01 = blend(at(uvec3(lower.x, lower.y, upper.z)), at(uvec3(upper.x, lower.y, upper.z)), weight.x);
+    float c11 = blend(at(uvec3(lower.x, upper.y, upper.z)), at(uvec3(upper.x, upper.y, upper.z)), weight.x);
+    return blend(blend(c00, c10, weight.y), blend(c01, c11, weight.y), weight.z);
+}
+
+float pixel(uint index) {
+    uvec2 size = geometry.sliceDimensionsAndTypes.xy;
+    uint col = index % size.x;
+    uint row = band.firstRow + index / size.x;
+    uint remainingColumns = size.x - band.firstColumn;
+    if (col < remainingColumns) {
+        col += band.firstColumn;
+    } else {
+        col -= remainingColumns;
+        ++row;
+    }
+    precise double du = (double(col) - double(size.x - 1u) * 0.5lf) * geometry.spacing;
+    precise double dv = (double(row) - double(size.y - 1u) * 0.5lf) * geometry.spacing;
+    uint samples = geometry.volumeDimensionsAndSamples.w;
+    if (samples == 1u) {
+        precise dvec3 point = geometry.offset.xyz + du * geometry.axisU.xyz + dv * geometry.axisV.xyz;
+        return sampleVolume(point);
+    }
+
+    double halfSteps = double(samples - 1u) * 0.5lf;
+    float infinity = uintBitsToFloat(0x7f800000u);
+    float result = band.projection == MAXIMUM ? -infinity : infinity;
+    precise double sum = 0.0lf;
+    for (uint layer = 0u; layer < samples; ++layer) {
+        precise double dn = (double(layer) - halfSteps) * geometry.spacing;
+        precise dvec3 point = (geometry.offset.xyz + dn * geometry.normal.xyz) +
+            du * geometry.axisU.xyz + dv * geometry.axisV.xyz;
+        float value = sampleVolume(point);
+        if (band.projection == MEAN) {
+            sum += double(value);
+        } else if (band.projection == MAXIMUM ? result < value : value < result) {
+            result = value;
+        }
+    }
+    return band.projection == MEAN ? float(sum / double(samples)) : result;
+}
+
+uint toUInt16(float value) {
+    if (!(value > 0.0)) return 0u;
+    if (value >= 65535.0) return 65535u;
+    uint integral = uint(value);
+    return integral + uint(value - float(integral) >= 0.5);
 }
 
 void main() {
-    uint localIndex = gl_GlobalInvocationID.x;
-    uint bandPixels = parameters.volumeAndWidth.w *
-        parameters.heightSamplesProjectionFirstRow.x;
-    if (localIndex >= bandPixels) return;
-
-    uint width = parameters.volumeAndWidth.w;
-    uint column = localIndex % width;
-    uint row = localIndex / width + parameters.heightSamplesProjectionFirstRow.w;
-    vec3 center = parameters.originIndex.xyz + float(column) * parameters.uStep.xyz +
-        float(row) * parameters.vStep.xyz;
-    uint sampleCount = parameters.heightSamplesProjectionFirstRow.y;
-    uint projection = parameters.heightSamplesProjectionFirstRow.z;
-    float value = 0.0;
-    if (sampleCount == 1u) {
-        value = sampleVolume(center);
-    } else if (projection == 2u) {
-        double sum = 0.0;
-        for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex) {
-            float offset = float(sampleIndex) - (float(sampleCount) - 1.0) * 0.5;
-            sum += double(sampleVolume(center + offset * parameters.normalStep.xyz));
-        }
-        value = float(sum / double(sampleCount));
-    } else {
-        value = projection == 3u ? 3.402823466e+38 : -3.402823466e+38;
-        for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex) {
-            float offset = float(sampleIndex) - (float(sampleCount) - 1.0) * 0.5;
-            float sampleValue = sampleVolume(center + offset * parameters.normalStep.xyz);
-            value = projection == 3u ? min(value, sampleValue) : max(value, sampleValue);
-        }
+    uint word = gl_GlobalInvocationID.x;
+    if (geometry.sliceDimensionsAndTypes.w == UINT16) {
+        uint index = word * 2u;
+        if (index >= band.pixelCount) return;
+        uint lower = toUInt16(pixel(index));
+        uint upper = index + 1u < band.pixelCount ? toUInt16(pixel(index + 1u)) : 0u;
+        slice.words[word] = lower | (upper << 16u);
+    } else if (word < band.pixelCount) {
+        slice.words[word] = floatBitsToUint(pixel(word));
     }
-    slice.values[localIndex] = value;
 }

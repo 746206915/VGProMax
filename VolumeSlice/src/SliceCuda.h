@@ -24,6 +24,8 @@ struct Job {
 
 bool Available() noexcept;
 SliceStatus Bind(const SliceCudaSource& source, void*& context) noexcept;
+SliceStatus Upload(const void* host, std::size_t bytes, void*& allocation, void*& context, int& device) noexcept;
+void ReleaseUpload(void* allocation, void* context, int device) noexcept;
 // staging is private Host storage; the public destination is committed only
 // after the kernel, 2D transfer and synchronization all succeed.
 SliceStatus Extract(void* context, const Job& job, void* staging, std::size_t byteCount) noexcept;

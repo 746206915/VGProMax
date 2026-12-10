@@ -7,6 +7,8 @@
 #include "../../VolumeSlice/include/SliceApi.h"
 #include "../imaging/ScalarType.h"
 
+#include <optional>
+
 struct RawVolumeData;
 
 namespace vg::app {
@@ -21,23 +23,35 @@ public:
     AppSliceSession(AppSliceSession&& other) noexcept;
     AppSliceSession& operator=(AppSliceSession&& other) noexcept;
 
-    // Host bytes are shared read-only; do not write through an
-    // already acquired mutable pointer. Non-owning bytes are copied at install.
-    // Keep the previous session if the candidate cannot be installed.
+    // Host storage is shared read-only. Non-owning storage is copied at install.
+    // A failed install preserves the previous session.
     bool install(const RawVolumeData& volume, QString* error = nullptr);
+    // Prefer CUDA for imported data. Keep the Host source available for fallback.
+    bool installImported(const RawVolumeData& volume, QString* error = nullptr);
     // Bind the real CUDA source; failure never installs a Host substitute.
     bool install(const CudaVolume& volume, QString* error = nullptr);
-    // Synchronous Float32 output. Leave output intact on failure.
+    // Serialize calls to a session. Extraction may switch an imported volume's backend.
     bool extract(const ::SliceRequest& request, vg::imaging::SliceBuffer* output,
                  QString* error = nullptr) const;
-    bool hasVolume() const noexcept { return handle_ != nullptr; }
+    bool hasVolume() const noexcept { return handle_ || hostInfo_.source.host.data; }
+    std::optional<SliceBackend> selectedBackend() const noexcept {
+        return handle_ ? std::optional{backend_} : std::nullopt;
+    }
+    const QString& fallbackReason() const noexcept { return fallbackReason_; }
     void clear() noexcept;
     void swap(AppSliceSession& other) noexcept;
 
 private:
+    bool installHost(const RawVolumeData& volume, SliceBackend firstBackend, QString* error);
+    bool createHostHandle(QString* error) const;
+    void switchBackend(SliceBackend next, SliceStatus reason) const;
+
     QByteArray bytes_;
     CudaVolume cudaVolume_;
-    SliceHandle* handle_ = nullptr;
+    SliceCreateInfo hostInfo_{};
+    mutable SliceHandle* handle_ = nullptr;
+    mutable SliceBackend backend_ = SLICE_BACKEND_CPU;
+    mutable QString fallbackReason_;
 };
 
 } // namespace vg::app

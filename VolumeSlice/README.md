@@ -1,6 +1,6 @@
 # VolumeSlice 外部调用指南
 
-`VolumeSlice.dll` 是 Windows x64 的独立切片 DLL。CPU 读取调用方的主机卷，可选 CUDA 后端读取调用方的 CUDA 设备卷；两者都同步输出二维 `UInt16` 或 `Float32`。输入支持 IEEE 754 `Float16`，采样时转换到 `Float32` 再插值。CPU-only 构建只需 MSVC x64 与 Windows SDK；CUDA 构建使用 CUDA Toolkit 13.5。两种构建都不依赖 Qt、FDKRecon 或 Vulkan SDK。
+`VolumeSlice.dll` 是 Windows x64 的独立切片 DLL。CPU 读取主机卷。可选的 CUDA 后端可以上传主机卷或读取已有的 CUDA 设备卷，Vulkan Compute 后端可以上传主机卷。三个后端均同步输出二维 `UInt16` 或 `Float32`。采样时先把体素转换为 `Float32`，再执行插值。构建 CPU 版本只需 MSVC x64 和 Windows SDK。
 
 ## 构建和普通链接
 
@@ -12,15 +12,17 @@ cl /nologo /TC /std:c11 /W4 /WX /I VolumeSlice\include /Fox64\Release\host_slice
 x64\Release\host_slice.exe
 ```
 
-默认输出 `x64\Release\VolumeSlice.dll` 和 `VolumeSlice.lib`。在 Visual Studio 中也可单独打开 `VolumeSlice.vcxproj` 并生成 `Release|x64` 或 `Debug|x64`，后者的默认输出目录为 `x64\Debug`。调用方必须使用配套的 `SliceApi.h`、`VolumeSlice.lib` 和 `VolumeSlice.dll` 重新编译、链接和部署。旧调用程序的二进制与当前 DLL 不兼容。部署时把配套的 `VolumeSlice.dll` 放在调用程序旁。 [SliceApi.h](include/SliceApi.h)
+默认输出 `x64\Release\VolumeSlice.dll` 和 `VolumeSlice.lib`。在 Visual Studio 中也可单独打开 `VolumeSlice.vcxproj` 并生成 `Release|x64` 或 `Debug|x64`，后者的默认输出目录为 `x64\Debug`。调用方使用同一 ABI 版本的 `SliceApi.h`、`VolumeSlice.lib` 和 `VolumeSlice.dll`。部署时把配套的 DLL 放在调用程序旁。 [SliceApi.h](include/SliceApi.h)
 
-发现 CUDA Toolkit 的 MSBuild 规则时默认启用 CUDA；可用 `/p:SliceEnableCuda=true` 显式启用，或 `/p:SliceEnableCuda=false` 强制 CPU-only。仅构建默认方案的 CPU-only 变体时同时设置 `/p:ReconEnableCuda=false`，以禁用独立重建 DLL 的 CUDA 后端。
+- CUDA 使用 CUDA Toolkit 13.5。可通过 `/p:SliceEnableCuda=true` 或 `/p:SliceEnableCuda=false` 显式配置。省略时，发现 CUDA MSBuild 规则且 `ReconEnableCuda` 未禁用才启用。
+- Vulkan 使用 `VULKAN_SDK` 下的头文件和 `Bin\glslc.exe`。SDK 头文件与 shader 编译器均存在时，切片 Vulkan 默认启用，与 FDK 的 `ReconEnableVulkan` 设置无关。可通过 `/p:SliceEnableVulkan=false` 显式关闭。运行时由 DLL 按需加载 Windows 系统目录中的 `vulkan-1.dll`。
+- 若需严格 CPU-only 的独立 DLL 构建，同时传入 `/p:SliceEnableCuda=false /p:SliceEnableVulkan=false`。构建整个解决方案时，`ReconEnableCuda=false` 也会关闭 VolumeSlice CUDA。
 
 示例显式创建 CPU 句柄，输入 `3 × 2 × 2` 的非均匀体数据，体素间距为 `(2, 2, 1) mm`。它对偏移后的 XY 切面做两层平均，采样步距为 `2 mm`。一层采到原始数据，另一层在体外补零并计入平均。程序检查六个像素值和两处值为 `999` 的行填充，校验通过后打印 `6 9 12 / 16 24 30`。 [host_slice.c](examples/host_slice.c)
 
 ## 调用顺序与内存
 
-1. 将描述结构体零初始化后设置所需字段。调用 `Slice_Create(backend, &info, &handle)` 时显式传入 `SLICE_BACKEND_CPU`、`SLICE_BACKEND_CUDA` 或 `SLICE_BACKEND_VULKAN`，并只填写 `info.source` 中对应的 `host`、`cuda` 或 `vulkan` 成员。CPU 输入填写 `host.data` 和 `host.byteLength`，体数据按本机字节序紧密存放，X 变化最快，随后是 Y、Z。DLL 借用这段主机内存，调用方须保持它可读且内容不变，直到 `Slice_Destroy`。为创建调用提供单独的句柄槽，创建失败时有效输出槽会置为 `NULL`。
+1. 将描述结构体零初始化后设置所需字段。调用 `Slice_Create(backend, &info, &handle)` 时显式指定后端。CPU 和 Vulkan 填 `info.source.host`，CUDA 填 `host` 或 `cuda` 中的一项。主机体数据按本机字节序紧密存放，X 变化最快，随后是 Y、Z。传入 `host.data` 和 `host.byteLength`，并保持这段内存可读且内容不变，直到 `Slice_Destroy`。为创建调用提供单独的句柄槽，创建失败时有效输出槽会置为 `NULL`。
 2. `Slice_ExtractToHost` 同步返回。调用方提供输出地址、字节容量和行距，输出范围与输入体数据和描述结构体分开。输入 `byteLength` 和输出 `capacityBytes`、`rowPitchBytes` 均为 `uint64_t`。`rowPitchBytes = 0` 表示紧密排列，否则行距至少为 `rowBytes = width × 每像素字节数`。所需容量为 `(height - 1) × 有效行距 + rowBytes`。读取第 `row` 行时按有效行距做字节偏移。DLL 只写像素，保留行填充，返回错误时保留原输出。
 3. 检查每次返回的 `SliceStatus`。`Slice_StatusString` 仅将传入的状态码转换为静态文本。串行使用同一切片句柄，结束时调用 `Slice_Destroy`，再由调用方释放自己的缓冲区。
 
@@ -46,14 +48,14 @@ x64\Release\host_slice.exe
 
 动态加载时也须使用与编译所用头文件配套的 DLL。用 `LoadLibraryW` 打开 DLL 的绝对路径，再用 `GetProcAddress` 按名称读取所需入口。四个导出是 `Slice_Create`、`Slice_ExtractToHost`、`Slice_Destroy` 和 `Slice_StatusString`。为函数指针使用头文件对应的参数、返回类型和 `VOLUMESLICE_CALL`。销毁所有句柄并停止使用函数指针后，再调用 `FreeLibrary`。可用 `dumpbin /exports x64\Release\VolumeSlice.dll` 查看实际导出名称。
 
-## CUDA 设备输入
+## GPU 输入与切片
 
-CUDA 调用方填 `SliceCudaSource {devicePointer, byteLength, deviceOrdinal}`，只设置 `info.source.cuda` 并显式选 `SLICE_BACKEND_CUDA`。指针须来自可查询分配范围的原生线性设备内存（如 `cudaMalloc`），对齐、设备号及可读字节数必须与输入卷匹配。普通 Host、映射 Host、managed 内存均不支持。DLL 记录分配所属 CUDA context 并只借用地址；调用方须先完成写入，保活分配和 context 至 `Slice_Destroy`，不需把 FDK 句柄或 CUDA stream 交给切片 DLL。
+- CUDA 和 Vulkan 主机上传接受 `UInt8`、`Int8`、`UInt16`、`Int16`、IEEE 754 `Float16` 和 `Float32`。GPU 主机上传拒绝 `UInt32` 和 `Int32`。DLL 在创建句柄时上传一次整卷并持有 GPU 资源。每次切片按行带计算，单行超过工作缓冲容量时继续分段，只读回最终二维像素。输出 `UInt16` 每像素占两字节，四舍五入并饱和到 `[0, 65535]`，NaN 转为 `0`。
+- 借用已有 CUDA 设备卷时，填 `SliceCudaSource {devicePointer, byteLength, deviceOrdinal}` 并显式选 `SLICE_BACKEND_CUDA`。指针须来自可查询分配范围的原生线性设备内存（如 `cudaMalloc`），对齐、设备号及可读区间必须与输入卷匹配。调用方须先完成写入，并保活分配和 CUDA context 至 `Slice_Destroy`。切片以有界二维缓冲分批读回。
+- Vulkan Compute 要求硬件有 compute 队列和 `shaderFloat64`，连续缓冲区还须容纳体数据。DLL 创建自己的 instance、device 和计算队列。显示端收到主机二维像素后，可以将其上传为显示纹理。
+- `VolumeSlice` 的 C ABI 仍保留 `SLICE_SCALAR_INT32` 与 `SLICE_SCALAR_UINT32`，CPU 后端支持直接读取并切片这两种体数据，CUDA 借用设备卷路径也保持原有类型支持。CPU-only 及 CUDA 借用设备卷入口的历史兼容能力独立于当前文件导入格式约束。
+- VGProMax 的 RAW/TIFF 文件导入只接受 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16` 和 `Float32`，拒绝 `Int32` 与 `UInt32`。切片 DLL 的 GPU 主机卷上传同样拒绝这两种类型。具体限制按输入入口生效，不移除公共类型枚举。
 
-CUDA 未编入或设备不可用时，创建返回 `SLICE_STATUS_BACKEND_UNAVAILABLE`；Vulkan 仍未实现。CPU 请求收到非空设备源会返回 `SLICE_STATUS_SOURCE_MISMATCH`。接口不提供后端查询、自动选择或内部回退。
+GPU 后端未编入或设备能力不满足时，创建返回 `SLICE_STATUS_BACKEND_UNAVAILABLE`。设备或暂存内存不足时可返回 `SLICE_STATUS_OUT_OF_MEMORY`。调用方根据这些状态选择后端。VGProMax 对已导入的主机卷优先尝试 CUDA，CUDA 不可用时尝试 Vulkan Compute。两者均不可用，或任一 GPU 报告内存不足时，应用使用原主机卷执行 CPU 切片。
 
-若应用的策略允许替换后端，可在 `Slice_Create` 返回 `SLICE_STATUS_BACKEND_UNAVAILABLE` 后，使用已备好的匹配数据和资源另行调用 `Slice_Create`。例如应用已有主机体数据时，可以重新填写 `source.host` 并显式创建 CPU 句柄。调试时强制选定后端，应将失败报告给用户。仅有显存整卷时，保留该错误，避免为回退隐式回读整卷。此处描述的是调用方策略，Qt 桌面应用尚未接入这套后端回退流程。
-
-CUDA 只下载最终二维切片，整卷不回到主存。应用可以把这张二维切片上传到另一块卡；显示与资源所有权均留在调用方。
-
-GPU 原生输出 API 仍是历史评审提案，不是当前导出。 [GPU API 评审](docs/GPU_API_REVIEW.md)
+GPU 原生输出 API 的历史提案见接口评审。 [GPU API 评审](docs/GPU_API_REVIEW.md)

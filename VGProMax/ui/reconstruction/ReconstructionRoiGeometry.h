@@ -21,6 +21,7 @@ using mpr::interaction::VolumeGrid;
 struct VolumePose {
     Vec3 centerMm;
     std::array<Vec3, 3> axes{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    std::optional<std::array<double, 3>> halfLengthsMm;
 };
 
 struct SliceImage {
@@ -60,6 +61,9 @@ inline constexpr std::array<std::array<std::size_t, 2>, 12> BoxEdges{{
         for (std::size_t previous = 0; previous < axis; ++previous)
             if (std::abs(Dot(direction, pose.axes[previous])) > tolerance) return false;
     }
+    if (pose.halfLengthsMm)
+        for (const double halfLength : *pose.halfLengthsMm)
+            if (!(halfLength > 0.0) || !std::isfinite(halfLength)) return false;
     return Dot(Cross(pose.axes[0], pose.axes[1]), pose.axes[2]) > 0.0;
 }
 

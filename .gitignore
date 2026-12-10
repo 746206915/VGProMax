@@ -373,6 +373,7 @@ FodyWeavers.xsd
 /third_party/libtiff/
 /VP_VULKANINFO_*.json
 /ui-preview.html
+/.qtbase-patch-validation/
 
 # Keep local test directories out of version control.
 [Tt][Ee][Ss][Tt][Ss]/

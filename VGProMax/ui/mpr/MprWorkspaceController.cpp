@@ -2,6 +2,7 @@
 
 #include "../../app/AppSliceSession.h"
 #include "../../app/StartupLog.h"
+#include "../../recon/ReconPoseGeometry.h"
 #include "../../recon/ReconTask.h"
 #include "../reconstruction/ReconPanel.h"
 #include "../volume3d/Volume3DCanvas.h"
@@ -49,7 +50,7 @@ std::array<double, 3> xyz(mprInput::Vec3 vector) {
 }
 
 MprWorkspaceController::BodyRotation scanTilt(const ReconParam& parameters) {
-    return MprWorkspaceController::BodyRotation::fromEulerDegrees({parameters.AxisRotateX, parameters.AxisRotateY, 0});
+    return recon_geometry::scanRotation(parameters);
 }
 
 void writeNumber(ParameterDoubleSpinBox* field, double value) {
@@ -89,6 +90,7 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
     connect(inputs_.applyBodyCenter, &QPushButton::clicked, this, &MprWorkspaceController::applyBodyCenter);
     connect(inputs_.rotateByStep, &QPushButton::clicked, this, &MprWorkspaceController::rotateByStep);
     connect(inputs_.applyBody, &QPushButton::clicked, this, &MprWorkspaceController::applyBodyAngles);
+    connect(&reconPanel_, &ReconPanel::parametersChanged, this, &MprWorkspaceController::syncBodyRoiGrid);
     connect(inputs_.blend, &QComboBox::currentIndexChanged, this, &MprWorkspaceController::changeBlend);
     connect(inputs_.slabPixels, &QSpinBox::valueChanged, this, &MprWorkspaceController::refreshSlab);
     connect(inputs_.saveSlice, &QPushButton::clicked, this, &MprWorkspaceController::saveSliceSettings);
@@ -107,6 +109,9 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
         connect(angle, &QDoubleSpinBox::valueChanged, this, markEdited);
         connect(angle->findChild<QLineEdit*>(), &QLineEdit::textEdited, this, markEdited);
     }
+    for (std::size_t index = 0; index < inputs_.bodyRoiCounts.size(); ++index)
+        connect(inputs_.bodyRoiCounts[index], &QSpinBox::valueChanged, this,
+                [this, index](int count) { changeBodyRoiCount(index, count); });
     reconPanel_.setOutputPosePreview(std::bind_front(&MprWorkspaceController::previewOutputPose, this));
     for (std::size_t index = 0; index < views_.canvases.size(); ++index) {
         auto* canvas = views_.canvases[index];
@@ -136,8 +141,7 @@ QColor mprPlaneColor(mprInput::Plane plane) {
 }
 
 MprWorkspaceController::BodyRotation MprWorkspaceController::outputGridRotation(const ReconParam& parameters) {
-    return BodyRotation::fromEulerDegrees({parameters.VoxelxRotate, parameters.VoxelyRotate, parameters.VoxelzRotate}) *
-           scanTilt(parameters);
+    return recon_geometry::outputGridRotation(parameters);
 }
 
 SliceRequest MprWorkspaceController::sliceRequest() const {
@@ -155,6 +159,9 @@ void MprWorkspaceController::setEditingAllowed(bool allowed) {
     inputs_.sliceIndex->setEnabled(enabled);
     inputs_.rotateByStep->setEnabled(enabled);
     inputs_.applyBody->setEnabled(enabled);
+    for (auto* count : inputs_.bodyRoiCounts)
+        count->setEnabled(enabled && view_.orientation.mode() == mprInput::Mode::RotateVolume &&
+                          view_.reconstructedGridRotation.has_value());
     inputs_.applyBodyCenter->setEnabled(enabled);
     inputs_.blend->setEnabled(allowed);
     inputs_.slabPixels->setEnabled(allowed && inputs_.blend->currentIndex() != 0);
@@ -195,12 +202,17 @@ void MprWorkspaceController::refreshReconstructionRoi() {
         return;
     }
 
-    const auto grid = view_.fixedRoiGrid.value_or(mprGrid(*geometry));
+    auto grid = view_.fixedRoiGrid.value_or(mprGrid(*geometry));
+    grid.center = mprBodyCenter(*geometry, view_.orientation, *view_.pivot, view_.sourceShift);
+    for (auto& axis : grid.axes) axis = view_.orientation.objectRotation().apply(axis);
     bool validGeometry = roi::validPose({grid.center, grid.axes});
     for (std::size_t axis = 0; axis < grid.sizeXYZ.size(); ++axis)
         validGeometry = validGeometry && grid.sizeXYZ[axis] > 0 &&
             std::isfinite(grid.spacingMm[axis]) && grid.spacingMm[axis] > 0;
-    const roi::VolumePose pose{mprVector(geometry->centerMm), grid.axes};
+    const roi::VolumePose pose{grid.center, grid.axes, std::array<double, 3>{
+        0.5 * grid.sizeXYZ[0] * grid.spacingMm[0],
+        0.5 * grid.sizeXYZ[1] * grid.spacingMm[1],
+        0.5 * grid.sizeXYZ[2] * grid.spacingMm[2]}};
     validGeometry = validGeometry && roi::validPose(pose);
     const auto frames = mprSampleFrames(*geometry, view_.orientation, *view_.pivot, view_.sourceShift, view_.centers);
     for (std::size_t index = 0; index < views_.canvases.size(); ++index) {
@@ -269,11 +281,12 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
         const auto parameters = reconPanel_.reconstructionParameters();
         const auto currentPose = reconPanel_.outputPose();
         outputPose = currentPose;
-        outputPose->offsetMm = xyz(mprBodyCenter(geometry, orientation, pivot, sourceShift) -
-                                   Vec3{parameters.AxisOffsetH, 0, 0});
+        const auto gridRotation = orientation.objectRotation() * *view_.reconstructedGridRotation;
+        const auto gridPose = recon_geometry::poseForGrid(
+            mprBodyCenter(geometry, orientation, pivot, sourceShift), gridRotation, parameters);
+        outputPose->offsetMm = xyz(gridPose.offsetMm);
         if (bodyEdit == BodyEdit::Rotate) {
-            const auto grid = orientation.objectRotation() * *view_.reconstructedGridRotation;
-            outputPose->rotationDegrees = xyz((grid * scanTilt(parameters).inverse()).toEulerDegrees());
+            outputPose->rotationDegrees = xyz(gridPose.rotationDegrees);
         }
         outputPoseChanged = *outputPose != currentPose;
         if (!ReconPanel::canSetOutputPose(*outputPose)) {
@@ -281,6 +294,7 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
             return false;
         }
     }
+    const auto previousBackend = sliceSession_.selectedBackend();
     auto prepared = prepareMprSlices(geometry, sliceSession_,
         mprSampleFrames(geometry, orientation, pivot, sourceShift, imageCenters),
         sliceRequest(), dirtyViews, view_.rasters, keepRaster);
@@ -298,6 +312,8 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
     for (std::size_t i = 0; i < view_.samplingCenters.size(); ++i)
         view_.samplingCenters[i] = orientation.sourcePoint(imageCenters[i], pivot) + sourceShift;
     showSlices(prepared.slices);
+    if (sliceSession_.selectedBackend() != previousBackend && !sliceSession_.fallbackReason().isEmpty())
+        footer_.showMessage(QStringLiteral("切片后端已切换（%1）").arg(sliceSession_.fallbackReason()), 8000);
     if (outputPose) {
         reconPanel_.setOutputPoseFromView(*outputPose);
         if (outputPoseChanged) recordPoseChange();
@@ -354,7 +370,7 @@ bool MprWorkspaceController::previewOutputPose(const ReconParam& parameters, QSt
     const auto previousAxes = view_.orientation.objectRotation();
     auto orientation = view_.orientation;
     orientation.setObjectRotation(outputGridRotation(parameters) * view_.reconstructedGridRotation->inverse());
-    const auto center = mprVector(ReconTask::DescribeOutputGeometry(parameters).centerMm);
+    const auto center = recon_geometry::outputCenter(parameters);
     const auto shift = mprVector(geometry->centerMm) - orientation.sourcePoint(center, *view_.pivot);
     const auto nextCenter = mprBodyCenter(*geometry, orientation, *view_.pivot, shift);
     const auto centerDelta = nextCenter - previousCenter;
@@ -394,6 +410,7 @@ void MprWorkspaceController::changeRotationMode(int mode) {
     inputs_.rotationControls->setVisible(mode == 0);
     inputs_.bodyControls->setVisible(mode == 1);
     inputs_.applyBodyCenter->setVisible(mode == 1);
+    setEditingAllowed(canEdit_());
     syncOffsetFields(true);
 }
 
@@ -422,6 +439,26 @@ void MprWorkspaceController::syncBodyAngles(const Orientation& orientation, bool
     const auto euler = xyz(orientation.objectEulerDegrees());
     for (std::size_t index = 0; index < inputs_.bodyAngles.size(); ++index)
         if (!bodyAngleDrafts_[index]) writeNumber(inputs_.bodyAngles[index], euler[index]);
+}
+
+void MprWorkspaceController::syncBodyRoiGrid() {
+    const auto counts = reconPanel_.outputGridCounts();
+    const auto spacing = reconPanel_.outputGridSpacing();
+    for (std::size_t axis = 0; axis < counts.size(); ++axis) {
+        const QSignalBlocker blocker(inputs_.bodyRoiCounts[axis]);
+        inputs_.bodyRoiCounts[axis]->setValue(static_cast<int>(counts[axis]));
+    }
+    if (!view_.fixedRoiGrid || !view_.reconstructedGridRotation) return;
+    view_.fixedRoiGrid->sizeXYZ = counts;
+    view_.fixedRoiGrid->spacingMm = spacing;
+    refreshReconstructionRoi();
+}
+
+void MprWorkspaceController::changeBodyRoiCount(std::size_t axis, int count) {
+    if (axis >= inputs_.bodyRoiCounts.size() || !view_.reconstructedGridRotation || !canEdit_()) return;
+    auto counts = reconPanel_.outputGridCounts();
+    counts[axis] = static_cast<unsigned int>(count);
+    if (!reconPanel_.setOutputGridCounts(counts)) syncBodyRoiGrid();
 }
 
 void MprWorkspaceController::markCenterEdited(std::size_t index) {

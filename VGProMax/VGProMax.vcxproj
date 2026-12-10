@@ -55,6 +55,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="app\AppSliceSession.cpp" />
+    <ClCompile Include="app\UserSettings.cpp" />
     <ClCompile Include="app\AppVolumeLoadJob.cpp" />
     <ClCompile Include="app\main.cpp" />
     <ClCompile Include="imaging\RawData.cpp" />
@@ -69,7 +70,10 @@
     <ClCompile Include="calibration\BallCircleFit.cpp" />
     <ClCompile Include="ui\calibration\CalibrationWorkflowController.cpp" />
     <ClCompile Include="ui\main\MainWindow.cpp" />
-    <ClCompile Include="ui\main\MainWindowModules.cpp" />
+    <ClCompile Include="ui\main\MainWindowShell.cpp" />
+    <ClCompile Include="ui\main\MainWindowWorkspace.cpp" />
+    <ClCompile Include="ui\main\MainWindowInspector.cpp" />
+    <ClCompile Include="ui\main\MainWindowModuleInstaller.cpp" />
     <ClCompile Include="ui\main\WorkspaceNavigationController.cpp" />
     <ClCompile Include="ui\mpr\MprCanvas.cpp" />
     <ClCompile Include="ui\mpr\MprWorkspaceController.cpp" />
@@ -94,6 +98,7 @@
   <ItemGroup>
     <ClInclude Include="app\AppProjectionInput.h" />
     <ClInclude Include="app\AppSliceSession.h" />
+    <ClInclude Include="app\UserSettings.h" />
     <ClInclude Include="app\AppVolumeLoadJob.h" />
     <ClInclude Include="app\CudaVolume.h" />
     <ClInclude Include="app\StartupLog.h" />
@@ -103,6 +108,7 @@
     <ClInclude Include="mpr\MprInteractionGeometry.h" />
     <ClInclude Include="mpr\MprSlicePlanner.h" />
     <ClInclude Include="recon\ReconTask.h" />
+    <ClInclude Include="recon\ReconPoseGeometry.h" />
     <ClInclude Include="ui\import\FileDropRouter.h" />
     <ClInclude Include="ui\widgets\FluentControlsStyle.h" />
     <ClInclude Include="ui\widgets\GrayscaleWindowController.h" />

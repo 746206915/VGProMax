@@ -30,6 +30,7 @@ public:
     bool installHost(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference = nullptr,
                      std::optional<MprWorkspaceController::BodyRotation> gridRotation = {});
+    bool installImported(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error);
     bool installCuda(app::CudaVolume candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference,
                      MprWorkspaceController::BodyRotation gridRotation);
@@ -41,6 +42,11 @@ public:
     void clearSliceSession() noexcept;
 
 private:
+    enum class HostVolumeSource { Imported, Reconstructed };
+
+    bool installHostVolume(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error,
+                           HostVolumeSource source, const MprWorkspaceController::ReferenceSnapshot* reference,
+                           std::optional<MprWorkspaceController::BodyRotation> gridRotation);
     void installCuda3D(std::uint64_t revision, float low, float high, int retries);
 
     Volume3DCanvas& canvas3D_;

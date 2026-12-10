@@ -19,9 +19,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRadioButton>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QMessageBox>
 #include <QStyle>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -124,6 +127,60 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     root->addWidget(title);
     root->addWidget(label(QStringLiteral("加载投影后，逐帧点击上球和下球中心。每颗球至少需要 8 帧测量，帧号按原始投影序号计算。"), this));
 
+    auto* frameControls = new QWidget(this);
+    frameControls->setObjectName(QStringLiteral("calibrationFrameControls"));
+    frameControls->setProperty("vgFluentRole", QStringLiteral("command"));
+    auto* frameLayout = new QHBoxLayout(frameControls);
+    frameLayout->setContentsMargins(10, 5, 10, 5);
+    frameLayout->setSpacing(6);
+    auto* frameLabel = label(QStringLiteral("投影帧"), frameControls);
+    previousFrame_ = new QToolButton(frameControls);
+    previousFrame_->setObjectName(QStringLiteral("previousCalibrationFrame"));
+    previousFrame_->setProperty("vgFluentRole", QStringLiteral("nav"));
+    previousFrame_->setAccessibleName(QStringLiteral("上一帧"));
+    previousFrame_->setToolTip(QStringLiteral("上一帧"));
+    vg::ui::fluent_detail::setFontAwesomeIcon(*previousFrame_, QStringLiteral("angle-left"));
+    previousFrame_->setIconSize(QSize(18, 18));
+    previousFrame_->setAutoRaise(true);
+    frame_ = new vg::ui::ParameterSpinBox(frameControls);
+    frame_->setObjectName(QStringLiteral("calibrationFrame"));
+    frame_->setAccessibleName(QStringLiteral("标定投影帧"));
+    frame_->setToolTip(QStringLiteral("输入要标注的投影帧号"));
+    frame_->setRange(1, 1);
+    frame_->setEnabled(false);
+    frame_->setKeyboardTracking(false);
+    frame_->setFixedWidth(78);
+    frameLabel->setBuddy(frame_);
+    frameCount_ = new QLabel(frameControls);
+    frameCount_->setObjectName(QStringLiteral("calibrationFrameCount"));
+    frameCount_->setProperty("vgFluentRole", QStringLiteral("caption"));
+    frameCount_->setAccessibleName(QStringLiteral("投影总帧数"));
+    frameCount_->hide();
+    nextFrame_ = new QToolButton(frameControls);
+    nextFrame_->setObjectName(QStringLiteral("nextCalibrationFrame"));
+    nextFrame_->setProperty("vgFluentRole", QStringLiteral("nav"));
+    nextFrame_->setAccessibleName(QStringLiteral("下一帧"));
+    nextFrame_->setToolTip(QStringLiteral("下一帧"));
+    vg::ui::fluent_detail::setFontAwesomeIcon(*nextFrame_, QStringLiteral("angle-right"));
+    nextFrame_->setIconSize(QSize(18, 18));
+    nextFrame_->setAutoRaise(true);
+    frameSlider_ = new QSlider(Qt::Horizontal, frameControls);
+    frameSlider_->setObjectName(QStringLiteral("calibrationFrameSlider"));
+    frameSlider_->setAccessibleName(QStringLiteral("标定投影帧位置"));
+    frameSlider_->setToolTip(QStringLiteral("拖动切换标定投影帧"));
+    frameSlider_->setRange(1, 1);
+    frameSlider_->setEnabled(false);
+    frameSlider_->setTracking(true);
+    frameSlider_->setMinimumWidth(180);
+    frameLayout->addWidget(frameLabel);
+    frameLayout->addWidget(frame_);
+    frameLayout->addWidget(frameCount_);
+    frameLayout->addSpacing(12);
+    frameLayout->addWidget(previousFrame_);
+    frameLayout->addWidget(frameSlider_, 1);
+    frameLayout->addWidget(nextFrame_);
+    root->addWidget(frameControls);
+
     auto* body = new QHBoxLayout;
     canvas_ = new ProjectionCanvas(this);
     body->addWidget(canvas_, 1);
@@ -135,16 +192,12 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     annotate_->setToolTip(QStringLiteral("打开 UInt16 球点标注与实时分割工具；保留原双球标定流程。"));
     settingsLayout->addWidget(annotate_);
     auto* form = new QFormLayout;
-    frame_ = new vg::ui::ParameterSpinBox(settings);
-    frame_->setRange(1, 1);
-    frame_->setEnabled(false);
     pixelX_ = makeDouble(0.0001, 100.0, 5, 0.139, settings);
     pixelY_ = makeDouble(0.0001, 100.0, 5, 0.139, settings);
     distance_ = makeDouble(0.001, 10000.0, 4, 5.3839, settings);
     angle_ = makeDouble(0.001, 3600.0, 3, 360.0, settings);
     direction_ = new vg::ui::ParameterComboBox(settings);
     direction_->addItems({QStringLiteral("顺时针"), QStringLiteral("逆时针")});
-    form->addRow(QStringLiteral("投影帧"), frame_);
     form->addRow(QStringLiteral("X 像元间距（mm）"), pixelX_);
     form->addRow(QStringLiteral("Y 像元间距（mm）"), pixelY_);
     form->addRow(QStringLiteral("两球中心距（mm）"), distance_);
@@ -179,7 +232,17 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     body->addWidget(settings);
     root->addLayout(body, 1);
 
-    connect(frame_, &QSpinBox::valueChanged, this, [this] { updateFrame(); });
+    connect(frame_, &QSpinBox::valueChanged, this, [this] {
+        updateFrame();
+        updateSampleSummary();
+    });
+    connect(frameSlider_, &QSlider::valueChanged, frame_, &QSpinBox::setValue);
+    connect(previousFrame_, &QToolButton::clicked, this, [this] {
+        frame_->setValue(frame_->value() - 1);
+    });
+    connect(nextFrame_, &QToolButton::clicked, this, [this] {
+        frame_->setValue(frame_->value() + 1);
+    });
     connect(topBall_, &QRadioButton::toggled, this, [this] { updateFrame(); });
     connect(bottomBall, &QRadioButton::toggled, this, [this] { updateFrame(); });
     connect(run_, &QPushButton::clicked, this, &CalibPage::runCalibration);
@@ -204,11 +267,34 @@ void CalibPage::setProjection(vg::app::AppProjectionInput::Ptr projection) {
     samples_.clear();
     hasResult_ = false;
     apply_->setEnabled(false);
-    const bool usable = projection_ && projection_->type() == RawScalarType::UInt16 &&
+    const auto pixels = projection_ ? projection_->uint16Pixels() : std::span<const std::uint16_t>{};
+    const std::size_t framePixelCount = projection_
+        ? static_cast<std::size_t>(projection_->width()) * projection_->height() : 0;
+    const bool hasFrames = projection_ && framePixelCount > 0 && projection_->depth() > 0 &&
+                           pixels.size() / framePixelCount >= projection_->depth();
+    const bool usable = projection_ && projection_->type() == RawScalarType::UInt16 && hasFrames &&
                         projection_->depth() <= static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     frame_->setEnabled(usable);
-    frame_->setRange(1, usable ? static_cast<int>(projection_->depth()) : 1);
-    frame_->setValue(1);
+    {
+        const QSignalBlocker blocker(frame_);
+        frame_->setRange(1, usable ? static_cast<int>(projection_->depth()) : 1);
+        frame_->setValue(1);
+    }
+    {
+        const QSignalBlocker blocker(frameSlider_);
+        frameSlider_->setRange(1, usable ? static_cast<int>(projection_->depth()) : 1);
+        frameSlider_->setValue(1);
+    }
+    frameSlider_->setEnabled(usable && projection_->depth() > 1);
+    previousFrame_->setEnabled(usable && projection_->depth() > 1);
+    nextFrame_->setEnabled(usable && projection_->depth() > 1);
+    if (usable) {
+        frameCount_->setText(QStringLiteral("/ %1").arg(projection_->depth()));
+        frameCount_->show();
+    } else {
+        frameCount_->clear();
+        frameCount_->hide();
+    }
     run_->setEnabled(usable);
     export_->setEnabled(usable && !samples_.empty());
     if (projection_ && !usable)
@@ -220,6 +306,10 @@ void CalibPage::setProjection(vg::app::AppProjectionInput::Ptr projection) {
 }
 
 void CalibPage::updateFrame() {
+    {
+        const QSignalBlocker blocker(frameSlider_);
+        frameSlider_->setValue(frame_->value());
+    }
     if (!projection_ || projection_->type() != RawScalarType::UInt16) {
         canvas_->setFrame({}, 0, 0, samples_, 0, topBall_->isChecked(), {});
         return;
@@ -227,7 +317,11 @@ void CalibPage::updateFrame() {
     const auto pixels = projection_->uint16Pixels();
     const std::size_t frameSize = static_cast<std::size_t>(projection_->width()) * projection_->height();
     const std::size_t frameIndex = static_cast<std::size_t>(frame_->value() - 1);
-    if (pixels.empty() || frameSize > pixels.size() || frameIndex >= projection_->depth()) return;
+    if (pixels.empty() || frameSize == 0 || frameSize > pixels.size() ||
+        projection_->depth() > pixels.size() / frameSize || frameIndex >= projection_->depth()) {
+        canvas_->setFrame({}, 0, 0, samples_, 0, topBall_->isChecked(), {});
+        return;
+    }
     const auto framePixels = pixels.subspan(frameIndex * frameSize, frameSize);
     const auto [minimum, maximum] = std::minmax_element(framePixels.begin(), framePixels.end());
     QImage image(static_cast<int>(projection_->width()), static_cast<int>(projection_->height()), QImage::Format_Grayscale8);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ReconApi.h"
+#include "../../../IterativeRecon/include/IterativeReconApi.h"
 #include "../../../Calib/include/CalibApi.h"
 
 #include <QPointer>
@@ -42,6 +43,10 @@ public:
     struct ReconstructionSettings {
         ReconParam parameters;
         BackendSelection backend = BackendSelection::Automatic;
+        int algorithm = 0; // 0 selects FDK, iterative enum values select IterativeRecon.
+        unsigned int iterations = 20;
+        float relaxation = 1.0f;
+        unsigned int subsetCount = 4;
         BrightFieldInput brightField;
     };
 
@@ -59,6 +64,9 @@ public:
     // supply lightImage only for an explicitly selected and validated file.
     ReconstructionSettings reconstructionSettings() const;
     ReconParam reconstructionParameters() const;
+    std::array<unsigned int, 3> outputGridCounts() const noexcept;
+    std::array<double, 3> outputGridSpacing() const noexcept;
+    bool setOutputGridCounts(const std::array<unsigned int, 3>& counts);
     bool validateParameters(QString* errorMessage = nullptr) const;
     OutputPose outputPose() const noexcept;
     static bool canSetOutputPose(const OutputPose& pose) noexcept;
@@ -121,6 +129,10 @@ private:
         int direction = 0;
         int dataType = RECON_DATA_FLOAT32;
         BackendSelection backend = BackendSelection::Automatic;
+        int algorithm = 0;
+        unsigned int iterations = 20;
+        double relaxation = 1.0;
+        unsigned int subsetCount = 4;
         BrightFieldInput brightField;
 
         ReconstructionSettings snapshot() const;

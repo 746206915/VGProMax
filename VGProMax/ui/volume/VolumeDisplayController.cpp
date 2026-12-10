@@ -107,9 +107,21 @@ bool VolumeDisplayController::hasVolumeLease() const noexcept {
     return cudaVolume_ || hasHostVolume();
 }
 
+bool VolumeDisplayController::installImported(RawVolumeData candidate, MprWorkspaceController& mpr,
+                                              QString& error) {
+    return installHostVolume(std::move(candidate), mpr, error, HostVolumeSource::Imported, nullptr, std::nullopt);
+}
+
 bool VolumeDisplayController::installHost(RawVolumeData candidate, MprWorkspaceController& mpr,
                                           QString& error, const MprWorkspaceController::ReferenceSnapshot* reference,
                                           std::optional<MprWorkspaceController::BodyRotation> gridRotation) {
+    return installHostVolume(std::move(candidate), mpr, error, HostVolumeSource::Reconstructed, reference, gridRotation);
+}
+
+bool VolumeDisplayController::installHostVolume(RawVolumeData candidate, MprWorkspaceController& mpr,
+                                                QString& error, HostVolumeSource source,
+                                                const MprWorkspaceController::ReferenceSnapshot* reference,
+                                                std::optional<MprWorkspaceController::BodyRotation> gridRotation) {
     Q_ASSERT(QThread::currentThread() == thread());
     if (hasVolumeLease()) {
         error = QStringLiteral("旧体数据尚未退役，拒绝安装新体数据。");
@@ -121,7 +133,10 @@ bool VolumeDisplayController::installHost(RawVolumeData candidate, MprWorkspaceC
     }
 
     app::AppSliceSession session;
-    if (!session.install(candidate, &error)) return false;
+    const bool imported = source == HostVolumeSource::Imported;
+    const bool sliceSessionReady = imported ? session.installImported(candidate, &error)
+                                            : session.install(candidate, &error);
+    if (!sliceSessionReady) return false;
     auto prepared = mpr.prepareVolume(hostGeometry(candidate), session, error, reference, gridRotation);
     if (!prepared) return false;
     Q_ASSERT(QThread::currentThread() == canvas3D_.thread());
@@ -136,7 +151,7 @@ bool VolumeDisplayController::installHost(RawVolumeData candidate, MprWorkspaceC
     grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(hostVolume_.type, std::array{std::as_bytes(voxels)}),
                                     QStringLiteral("三向 MPR 共用：从原始体素分段抽样，范围取自样本"));
     mpr.installVolume(std::move(*prepared));
-    volumeInfo_.setText((gridRotation ? QStringLiteral("重建体数据 · %1 MiB") : QStringLiteral("已加载体数据 · %1 MiB"))
+    volumeInfo_.setText((imported ? QStringLiteral("已加载体数据 · %1 MiB") : QStringLiteral("重建体数据 · %1 MiB"))
                             .arg(hostVolume_.bytes.size() / (1024 * 1024)));
     return true;
 }

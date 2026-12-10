@@ -3,6 +3,9 @@
 #if defined(VOLUMESLICE_HAS_CUDA)
 #include "SliceCuda.h"
 #endif
+#if defined(VOLUMESLICE_HAS_VULKAN)
+#include "SliceVulkan.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -18,7 +22,19 @@
 struct SliceHandle {
     vg::mpr::VolumeView volume;
 #if defined(VOLUMESLICE_HAS_CUDA)
+    struct CudaUploadDeleter {
+        void* context = nullptr;
+        int device = -1;
+        void operator()(void* allocation) const noexcept {
+            vg::slice_cuda::ReleaseUpload(allocation, context, device);
+        }
+    };
     void* cudaContext = nullptr;
+    std::unique_ptr<void, CudaUploadDeleter> cudaUpload{nullptr, CudaUploadDeleter{}};
+#endif
+#if defined(VOLUMESLICE_HAS_VULKAN)
+    std::unique_ptr<vg::slice_vulkan::Context, decltype(&vg::slice_vulkan::Destroy)> vulkan{
+        nullptr, vg::slice_vulkan::Destroy};
 #endif
 };
 
@@ -156,12 +172,16 @@ SliceStatus CheckBackend(const SliceBackend& backend) noexcept {
         return SLICE_STATUS_OK;
     case SLICE_BACKEND_CUDA:
 #if defined(VOLUMESLICE_HAS_CUDA)
-        return vg::slice_cuda::Available() ? SLICE_STATUS_OK : SLICE_STATUS_BACKEND_UNAVAILABLE;
+        return SLICE_STATUS_OK;
 #else
         return SLICE_STATUS_BACKEND_UNAVAILABLE;
 #endif
     case SLICE_BACKEND_VULKAN:
+#if defined(VOLUMESLICE_HAS_VULKAN)
+        return SLICE_STATUS_OK;
+#else
         return SLICE_STATUS_BACKEND_UNAVAILABLE;
+#endif
     default:
         return SLICE_STATUS_INVALID_ARGUMENT;
     }
@@ -299,6 +319,18 @@ std::uint16_t ToUInt16(float value) noexcept {
     return static_cast<std::uint16_t>(std::round(value));
 }
 
+#if defined(VOLUMESLICE_HAS_CUDA) || defined(VOLUMESLICE_HAS_VULKAN)
+bool IsGpuHostScalar(SliceScalarType type) noexcept {
+    return type != SLICE_SCALAR_INT32 && type != SLICE_SCALAR_UINT32;
+}
+
+void CopyDeviceSlice(unsigned char* destination, std::size_t pitch, const unsigned char* pixels,
+                     std::size_t rowBytes, std::size_t height) noexcept {
+    for (std::size_t row = 0; row < height; ++row)
+        std::memcpy(destination + row * pitch, pixels + row * rowBytes, rowBytes);
+}
+#endif
+
 SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, const SliceHostOutput& output) {
     if (!output.data || (output.scalarType != SLICE_SCALAR_UINT16 && output.scalarType != SLICE_SCALAR_FLOAT32))
         return SLICE_STATUS_INVALID_ARGUMENT;
@@ -341,7 +373,8 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
         const auto asCuda = [](const vg::mpr::Vec3d& a) { return vg::slice_cuda::Vec3{a.x,a.y,a.z}; };
         const auto& v = handle.volume;
         const vg::slice_cuda::Job job{
-            v.data, v.sizeX, v.sizeY, v.sizeZ, {v.spacingX, v.spacingY, v.spacingZ},
+            handle.cudaUpload ? handle.cudaUpload.get() : v.data,
+            v.sizeX, v.sizeY, v.sizeZ, {v.spacingX, v.spacingY, v.spacingZ},
             asCuda(v.axisX), asCuda(v.axisY), asCuda(v.axisZ), asCuda(slice.plane.center),
             asCuda(slice.plane.u), asCuda(slice.plane.v), asCuda(slice.plane.normal),
             slice.spacingU, slice.width, slice.height, pixels, static_cast<SliceScalarType>(v.scalarType),
@@ -350,8 +383,17 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
         std::vector<unsigned char> staging(bytes);
         const auto status = vg::slice_cuda::Extract(handle.cudaContext, job, staging.data(), bytes);
         if (status != SLICE_STATUS_OK) return status;
-        for (std::size_t row = 0; row < slice.height; ++row)
-            std::memcpy(destinationBytes + row*pitch, staging.data() + row*rowBytes, rowBytes);
+        CopyDeviceSlice(destinationBytes, pitch, staging.data(), rowBytes, slice.height);
+        return SLICE_STATUS_OK;
+    }
+#endif
+#if defined(VOLUMESLICE_HAS_VULKAN)
+    if (handle.vulkan) {
+        std::vector<unsigned char> staging(rowBytes * slice.height);
+        const auto status = vg::slice_vulkan::Extract(*handle.vulkan, handle.volume, slice, prepared.projection,
+            prepared.sampleCount, output.scalarType, staging.data(), pixels);
+        if (status != SLICE_STATUS_OK) return status;
+        CopyDeviceSlice(destinationBytes, pitch, staging.data(), rowBytes, slice.height);
         return SLICE_STATUS_OK;
     }
 #endif
@@ -391,7 +433,10 @@ VOLUMESLICE_API SliceStatus VOLUMESLICE_CALL Slice_Create(SliceBackend backend,
         SliceHandle candidate{};
         const auto& source = info->source;
 #if defined(VOLUMESLICE_HAS_CUDA)
-        if (backend == SLICE_BACKEND_CUDA) {
+        const bool usesCudaUpload = backend == SLICE_BACKEND_CUDA && !source.cuda && !source.vulkan &&
+            (source.host.data || source.host.byteLength);
+        if (backend == SLICE_BACKEND_CUDA && !usesCudaUpload) {
+            if (!vg::slice_cuda::Available()) return SLICE_STATUS_BACKEND_UNAVAILABLE;
             if (!source.cuda || source.vulkan || source.host.data || source.host.byteLength)
                 return SLICE_STATUS_SOURCE_MISMATCH;
             const auto cudaSource = *source.cuda;
@@ -402,14 +447,37 @@ VOLUMESLICE_API SliceStatus VOLUMESLICE_CALL Slice_Create(SliceBackend backend,
                 return SLICE_STATUS_SOURCE_MISMATCH;
             const auto bind = vg::slice_cuda::Bind(cudaSource, candidate.cudaContext);
             if (bind != SLICE_STATUS_OK) return bind;
-            *outHandle = new SliceHandle{candidate};
+            *outHandle = new SliceHandle{std::move(candidate)};
             return SLICE_STATUS_OK;
         }
 #endif
         if (source.cuda || source.vulkan) return SLICE_STATUS_SOURCE_MISMATCH;
+#if defined(VOLUMESLICE_HAS_CUDA) || defined(VOLUMESLICE_HAS_VULKAN)
+        if (backend != SLICE_BACKEND_CPU && !IsGpuHostScalar(info->scalarType))
+            return SLICE_STATUS_INVALID_ARGUMENT;
+#endif
         const auto volumeStatus = ReadVolume(*info, source.host.data, source.host.byteLength, candidate.volume);
         if (volumeStatus != SLICE_STATUS_OK) return volumeStatus;
-        *outHandle = new SliceHandle{candidate};
+#if defined(VOLUMESLICE_HAS_CUDA)
+        if (usesCudaUpload) {
+            void* allocation = nullptr;
+            int device = -1;
+            const auto status = vg::slice_cuda::Upload(candidate.volume.data, candidate.volume.byteLength,
+                allocation, candidate.cudaContext, device);
+            if (status != SLICE_STATUS_OK) return status;
+            candidate.cudaUpload.get_deleter() = {candidate.cudaContext, device};
+            candidate.cudaUpload.reset(allocation);
+        }
+#endif
+#if defined(VOLUMESLICE_HAS_VULKAN)
+        if (backend == SLICE_BACKEND_VULKAN) {
+            vg::slice_vulkan::Context* context = nullptr;
+            const auto status = vg::slice_vulkan::Create(candidate.volume, context);
+            if (status != SLICE_STATUS_OK) return status;
+            candidate.vulkan.reset(context);
+        }
+#endif
+        *outHandle = new SliceHandle{std::move(candidate)};
         return SLICE_STATUS_OK;
     } catch (const std::bad_alloc&) {
         return SLICE_STATUS_OUT_OF_MEMORY;

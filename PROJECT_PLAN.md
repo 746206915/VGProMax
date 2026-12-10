@@ -1,9 +1,26 @@
 # VGProMax 项目计划
 
+### 2026-12-11：迭代重建主应用接入（本轮应用层完成，专项验收待补）
+
+- 重建参数对话框新增独立算法选择：FDK、SIRT、SART、OS-SART、CGLS。迭代次数、松弛因子和 OS-SART 子集数按算法启用；CGLS 松弛固定为 `1.0`。FDK 默认项不受迭代参数校验影响，OS-SART 子集数只在该算法下按投影帧数校验。
+- 主应用使用既有 `IterativeRecon.dll` C ABI 调度四种算法，并接入统一任务进度、取消、Float32 Host 结果校验与应用体安装流程。迭代 API 输入为 UInt16 投影，输出为 Float32；算法计算后端当前只有 CUDA，`Automatic` 对迭代请求实际表示尝试指定 CUDA 设备，不提供迭代 CPU 或 Vulkan Compute。CUDA 不可用或创建失败时显示错误，不回退 FDK、CPU 或 Vulkan。FDK 算法与其 CPU/CUDA/Vulkan 后端策略保持既有独立行为。
+- 迭代结果由应用接收为 Host Float32 体，不是 CUDA 驻留体。`IterativeRecon` 只复用 `ReconParam` 数据结构头文件及 DLL API，不调用 `FDKRecon.dll`；本接入不改变 FDKRecon 与 VolumeSlice 的模块独立边界，也不增加两者耦合。
+- 验证：CUDA `Release|x64` 主应用整包构建曾成功链接 `IterativeRecon.dll`。新增 `VGProMax/tests/reconpanel` 离屏回归通过，覆盖 FDK 默认 OS-SART 子集数不阻断少帧参数、OS-SART 子集数越界拒绝，以及算法和子集数确认保存。该回归及其日志位于 `%TEMP%\vgpro-recon-panel-75ae7b0a136541dab68a2be95c8c8a93`。此前四种算法的 IterativeRecon API CUDA 冒烟测试已通过，属于 DLL 层 API 验证，不代表本轮 GUI 端到端算法重建验收。
+- 后续验收：在独立构建目录重跑主应用整包构建；在支持的 NVIDIA CUDA 设备上，从生产参数界面分别运行四种算法，核对进度、取消、输出数据与切片安装；覆盖 CUDA 不可用、OS-SART 子集边界和结果安装失败。CPU-only 与 Vulkan Compute 迭代不可用属于当前 API 限制，待迭代库提供对应后端后再扩展。
+
+### 2026-12-11：导入体 GPU 切片与 CUDA 设备卷分块
+
+- 导入的主机体数据使用 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16` 或 `Float32`。RAW 和 TIFF 导入拒绝 `Int32`、`UInt32`。`VolumeSlice` C ABI 仍保留这两个标量枚举，CPU 接口继续支持直接传入这两种数据，GPU 主机上传拒绝。应用创建导入切片会话时依次尝试 CUDA、Vulkan Compute、CPU。GPU 不可用时尝试下一后端，显存不足时使用原主机卷切换到 CPU，其他执行错误由应用报告。
+- 独立 `VolumeSlice` 保留四个 C 导出和结构布局。CUDA 和 Vulkan Compute 均可上传主机卷，CUDA 也可借用现有重建设备卷。GPU 以有界二维缓冲分块切片，只同步读回最终 `UInt16` 或 `Float32` 像素。若只有 CUDA 设备卷且切片失败，报告错误并保留设备卷。
+- `VolumeSlice` 的 CPU-only、Vulkan-only、CUDA+Vulkan Release x64 均构建通过。RTX 4060 Laptop 上，Vulkan 与 CUDA 主机上传路径各对照 CPU `12,601,864` 个像素，`Float32` 数值差为 `0`，`UInt16` 逐字节相同。CUDA 借用设备卷另有 `9,008` 个对照像素，差为 `0`。Vulkan 开启 Khronos 同步验证，未报验证错误或同步 hazard。Intel UHD 770 的 `shaderFloat64=false`，仅此卡可用时，当前 Vulkan Compute 切片后端不可用，应用按策略使用 CPU。
+- `SliceEnableVulkan` 与 `ReconEnableVulkan` 解耦。Vulkan SDK 头文件与 `glslc` 同时存在时，切片后端默认启用，`SliceEnableVulkan=false` 可关闭。
+- CUDA 和 CPU-only Release 的默认构建均在 `ReconEnableVulkan=false` 条件下完成，构建日志确认 `SliceVulkan.cpp` 和 Vulkan shader 被编译；两套均为 0 警告、0 错误。
+- 本轮实测覆盖独立 DLL 与应用切片会话。应用回退测试包含内存不足状态注入。真实显存压力、设备丢失和生产桌面完整流程仍待验收。仓外报告 `C:\Users\Administrator\AppData\Local\VGProMax\validation\vulkan-slice-20261211\VULKAN_SLICE_REPORT.md`。
+
 ### 2026-12-10：新增可选 AutoSliceLocator 项目
 
 - `AutoSliceLocator.dll` 已作为可选算法库项目登记到 `VGProMax.slnx`，并建立对 `VolumeSlice` 的项目引用。VGProMax 主应用目前不构建或加载它。
-- 当前交付是 DLL 工程与版本／状态查询 API 骨架，尚未实现自动定位入口。待明确定位算法、切片输入与结果坐标契约后再安排算法实现和验证；旧 AutoSlice Python/YOLO 实验不作为已交付实现。
+- 当前交付是 DLL 工程与版本／状态查询 API 骨架。按用户决定暂缓自动定位算法。恢复后先确认切片输入、结果坐标契约和模型部署，再安排实现和验证。
 
 ### 2026-12-03：MPR 位姿同步与重建采样闭环
 
@@ -14,7 +31,7 @@
 
 **更新日期：2026-12-01。隐藏直方图窗限竖线及描边的版本已在本地发布，是三配置最新有效版本。** 不显示端帽、两条窗限竖线或其描边，不画替代线；蓝柱、橙色映射折线和手动调窗保留。默认 CUDA Release 为 `C7571A04…044DE31F`，替代仅去端帽版 `346E08C5…97297281`。
 
-**11 月 30 日手动调窗版仅替换三个 EXE。** 默认 `FDKRecon.dll` 仍为上一批发布的 FP32 原件（`9793BDE6…8695B`），`VolumeSlice.dll` 未变。旧 FDK `B0664DB8…23058` 只在仓外历史归档；部署 DLL 的合成小样及两组旧／新 DLL 性能对比均属上一批，不是两项目同参测速。物理桌面操作、默认包用户大 RAW GUI、Intel 跨卡与真实压力 OOM 仍未验；正式 Vulkan 切片仍不可用，同设备 `VkBuffer` 输入提案待用户确认，Vulkan FDK 不可选。外部明场仍可选；实体鼠标／资源管理器实拖未验，窄窗底栏容量摘要待优化，Qt `00067` 仍未关闭。
+**11 月 30 日手动调窗版仅替换三个 EXE。** 该发布包沿用上一批 FP32 `FDKRecon.dll`（`9793BDE6…8695B`）和当时的 `VolumeSlice.dll`。旧 FDK `B0664DB8…23058` 只在仓外历史归档。部署 DLL 的合成小样及两组旧／新 DLL 性能对比均属上一批。物理桌面操作、默认包用户大 RAW GUI 和真实压力 OOM 仍未验。外部明场可选。实体鼠标／资源管理器实拖未验，窄窗底栏容量摘要待优化，默认 Qt 仍有 `00067`。
 
 单卷替换与真实读取进度已实现并通过独立验收；**该历史专项不作发布验收**。新规则取代上一轮“整卷候选全部就绪再替换”的承诺：文件选择或预检取消、失败时保留旧卷；即使预检通过，GUI 实际退役前取消也保留旧卷。正式读入或 FDK 分配前须完成退役；退役后取消或失败留空，不回滚。该轮最终桌面仅计 SHA-256 为 `FADED7…` 的冻结 Release EXE，不是后续 CUDA 设备体构建。读取进度验收通过，**全程无卡顿未通过**。Ampere 随后的仓外同版 Release 分段测量确认，所测夹具从 `88%` 到控件 `100%` 的主要耗时是 GUI 整卷范围扫描；已确诊，未优化。
 
@@ -30,7 +47,7 @@ Russell 已完成主窗口 CUDA 驻留、切片、二维呈现与设备体退役
 
 | 模块 | 当前状态与依据 |
 | --- | --- |
-| 数据导入与依赖 | RAW 自读、libtiff 直读 TIFF，保留七种标量类型。主项目与 `RawDataTests` 使用 `Tiff.props` 对接仓库外依赖。历史基线：Pasteur 的 `RawDataTests` 在 x64 Debug、Release 均通过，覆盖 RAW/TIFF 读取、损坏和取消路径；未重编 libtiff。 |
+| 数据导入与依赖 | RAW 自读、libtiff 直读 TIFF，接受 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16`、`Float32`，拒绝 `Int32` 和 `UInt32`。主项目使用 `Tiff.props` 对接仓库外依赖。 |
 | 单卷替换 / 真实读取进度 | **已实现并独立验收。** Hegel 的冻结白盒与 Linnaeus 的最终版桌面验证覆盖退役顺序、取消和失败边界，以及真实读进度。以 GUI 实际退役为界：之前取消保留旧卷，之后取消或失败留空；正式读取或 FDK 分配不得先于退役，不允许不同体数据集共存。全程无卡顿未通过，该次加载专项不含发布验收。 |
 | 加载尾段实测 / 真实投影 FDK | **尾段已确诊，未优化；正式 FDK DLL 本地实测已完成。** 所测夹具 `88%` 到控件 `100%` 的主要耗时是 GUI 整卷范围扫描。Hooke 用 `UInt16 3072×3060×360` 真实投影完成强制 CUDA 流式六球 ROI 重建，结果留在显存，未导出 Host 整卷；Hegel 独立复核首批 GPU 统计及 4 次 D2H。缺实测明暗场，本次不作定量标定；不计为新 GUI 或 `VolumeSlice` 通过。 |
 | 新 GUI / 投影输入所有权 | **消除双投影栈已实施，Ampere 专项通过。** 兼容 RAW 使用单个只读 Host 文件映射；预览与任务共享只读 `AppProjectionInput`，同一投影数据地址传入 `Recon_Run`。本轮 Anscombe 修复测试替身后，原所有权回归通过；不代表真实 360 帧的生产 GUI 导入已验收。 |
@@ -50,23 +67,23 @@ Russell 已完成主窗口 CUDA 驻留、切片、二维呈现与设备体退役
 | MPR 取样 / 厚层 | 方形像素保持物理长宽比；超过像素预算时调整取样步距并显示实际值。UI 单层为 1 层，Mean/Min/Max 为 2–64 个像素层，JSON 保存 `slabPixels`，不再以固定毫米数指定厚层。 |
 | 3D | `Volume3DCanvas` 保留真实 3D 纹理及 ray casting。Curie 的 `65×47×31` 真机专项通过：RTX 渲染、隐藏页替换和销毁正常，Intel 不匹配时在分配前拒绝。Hegel 此轮在生产应用源码小样另观测到一次 `110,484 B` 同卡 Device→Array 整卷拷贝、无整卷 D2H；这不是端到端零拷贝，也不单独证明 3D 出图。3D 纹理仍另需 `4 B/体素`；默认包大体积与 Qt `00067` 仍待验。 |
 | 重建 / 任务控制 | 上一轮 Hegel 用真实 FDK 入口探针核对强制 CPU、RTX CUDA 均先退役旧卷再创建；Hooke 在 RTX 4060 Laptop 实测强制 CUDA 的 `13×11×9 Float32` 默认和分块输出均交付 Host，无回退；Linnaeus 的最终版桌面 CPU FDK 与文件导入双向切换通过。上述是历史证据，不算本轮 CUDA 常驻、GPU 切片、跨卡或大卷峰值验收。 |
-| 投影逐帧预览 | 已接通独立投影页、帧选择和 Vulkan 标量预览。冻结 Release 的最终桌面确认，体数据失败与重新导入不清除原投影及帧位置；投影是输入，不是重建输出体。32 位整数仅在预览路径转为 `Float32`，原始投影不变，FDK 输入仍要求 `UInt16`。 |
+| 投影逐帧预览 | 已接通独立投影页、帧选择和 Vulkan 标量预览。冻结 Release 的最终桌面确认，体数据失败与重新导入保留原投影及帧位置。FDK 输入要求 `UInt16`。 |
 | 源码与应用模块边界 | 已完成。上一轮 Linnaeus 对隔离重建的产物确认 `VGProMax.exe` 导入 `FDKRecon.dll` 与 `VolumeSlice.dll`，两个 DLL 无相互 PE 导入、源码或工程依赖，应用不直传模块专有句柄；本轮 Hegel 的冻结白盒再次确认两 DLL 不互依赖。 |
-| VolumeSlice / 已实现 CPU 与 CUDA | CPU/Host 与 CUDA 设备源切片已实现并独立验证，四导出及布局不变；CUDA 借用设备源，仅二维 D2H。Pasteur 专项每配置 `7,882` 像素、最大差 `0`；本批 Linnaeus 以终版主窗复验 CUDA 双模式旋转、统一复位及单设备源会话。正式 EXE 大卷 GUI 和生产跨卡交接仍未验收。 |
-| VolumeSlice / Vulkan 输入提案（未实现） | 正式 Vulkan `Slice_Create` 返回不可用、不回退；`SliceVulkanSource` 仍仅前置声明。Ampere 的同 `VkDevice`、调用方已有 `VkBuffer` `Float32` 源范围待用户确认；未改 ABI 或实现，不跨卡搬整卷，不使用渲染器私有 `VkImage` 充当标量源。 |
+| VolumeSlice / CPU 与 CUDA | CPU 借用主机卷。CUDA 可上传主机卷，也可借用已有重建设备卷。二维分块和两种输出已完成独立对照，真实显存压力及生产桌面验收待完成。 |
+| VolumeSlice / Vulkan Compute | 已接入导入主机卷。DLL 持有 Vulkan 设备、计算队列与整卷，按块读回最终二维像素。需要 `shaderFloat64`，RTX 4060 Laptop 已通过像素对照及同步验证，Intel UHD 770 的 Vulkan Compute 切片在当前实现上不可用。 |
 
 ## 二、已确认约束
 
 - **UI 与显示：** Qt Widgets 负责交互，Vulkan 负责正式可视化；通过 `QVulkanWindow` 和自定义 renderer 嵌入界面。`MprCanvas` 与 `Volume3DCanvas` 独立；`QImage` 只可保留在兼容或调试接口中。
 - **单卷替换（取代整卷候选事务）：** 文件选择或预检取消、失败，旧卷及其显示保持可用；预检不读取或分配候选整卷。预检通过但 GUI 尚未实际退役时取消，也保留旧卷。须先退役旧卷及仍持有旧卷的应用资源，再开始正式读取新卷或进入 FDK 分配阶段（含分配输出体）。退役后如取消或失败，清理半成品并保持体数据、切片和 3D 为空，不恢复旧卷。
 - **数据集与表示边界：** 不同数据集不得同时驻留为旧卷和新卷，即使新卷尚未显示。当前 FDK 作业所需的投影是输入，不是输出体，也不是同时保留另一卷的理由。同一数据集所需的 CPU 缓冲、GPU 纹理等表示不算不同数据集；验收须区分应用真实持有、必要的同卷表示和测试夹具持有，不能拿其中一项替代另一项的证据。
-- **数据与精度：** RAW 自读，TIFF 绕过 Qt 图像插件。统一类型为 `UInt8/Int8/UInt16/Int16/UInt32/Int32/Float32`，原始缓冲不因显示而降位深。拥有型 `SliceBuffer` 支持 `UInt16/Float32`，本机字节序、行内紧密排列、无行填充；MPR 的 Float32 插值对绝对值超过 `2^24` 的整数不保证逐整数精确。
+- **数据与精度**。RAW 和 TIFF 导入接受 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16`、`Float32`。原始缓冲保留导入位深。拥有型 `SliceBuffer` 支持 `UInt16` 和 `Float32`，采用本机字节序和紧密行布局。
 - **官方上游和仓库外缓存：** [libtiff v4.7.2](https://gitlab.com/libtiff/libtiff/-/tags/v4.7.2) 与 [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0) 固定在官方 tag 和提交；`scripts/Build-ExternalDependencies.ps1` 校验来源与版本。默认缓存 `%LOCALAPPDATA%\VGProMax\external`，可用 `VGProMax_DEPS` 指定仓库外的绝对路径；不使用 vcpkg。Git 可收录范围无第三方源码、头文件、库或其他二进制，旧本地副本由 `.gitignore` 排除。
 - **TIFF 边界：** 支持顶部优先、非 tiled、单样本 `MINISBLACK`，多页的尺寸和标量类型须一致。白名单为无压缩、LZW、PackBits、Deflate/Adobe Deflate；后两种只有在 libtiff 编入相应解码器时可用，默认脚本未启用。
 - **FDK 后端与 GUI 重建输出类型：** 日常 `Automatic` 优先 CUDA，跳过 Vulkan Compute；只有可靠盘点确认没有 NVIDIA 计算硬件，或所有可核实的候选均低于本构建算力门槛，才自动选 CPU。构建缺 CUDA（包括受支持 RTX 上的 CPU-only 构建）、设备被屏蔽或 CUDA 故障均不触发 CPU 回退，详见第五节。强制后端选项仅用于调试，独立于 `Debug/Release`。驻留路径要求 `Float32` **输出**，不改变 `UInt16` 投影**输入**；按策略合法选择 CPU 时可输出 `UInt16`。上一批真实投影测试要求强制 CUDA、失败不回退 CPU；其证据边界不变。
 - **FDK 反投影精度（本地发布批次的生效标准）：** CPU／CUDA 的反投影坐标、插值、权重、逐视角累计及缩放使用 FP32；CUDA 分批不改原角序，不先算独立批和。各后端原有滤波及公开 `Float32`／`UInt16` 语义不变，double 只作误差参考；不要求跨后端普遍逐位相同。严格驻留的 `4 B/体素` 指 FDK 单份结果，不含滤波、批缓冲和应用 3D 表示，不意味着整链零拷贝。
 - **模块独立（用户硬约束）：** `FDKRecon` 与 `VolumeSlice` 必须各自可由外部程序独立调用。两者不得彼此 `#include`、添加项目引用（`ProjectReference`）、链接对方或将任一模块的句柄直接交给另一模块。数据流为重建结果 → 应用持有或借用的数据与几何 → 应用调用切片 → 应用更新二维纹理。资源生命周期、同步、选后端及回退策略由应用管理；GPU 资源交接也只能经应用层，模块不得直接交接，跨设备只中转最终二维切片。
-- **独立切片 DLL：** 调用方在 `Slice_Create` 时显式指定 CPU、CUDA 或 Vulkan；已实现 CPU/Host 和 CUDA 设备源 → Host 二维输出。CUDA 借用应用传入的设备源指针，不回读整卷；Vulkan 切片与 GPU 原生切片输出尚未交付。请求不支持或不可用的后端时创建直接报错；无 `Auto`、无能力或实际后端查询，DLL 内不回退，应用决定是否另发请求。这不改变 FDK 重建的后端选择。公开布局不变，不含结构尺寸元字段和版本机制，仅导出 `Slice_Create`、`Slice_ExtractToHost`、`Slice_Destroy` 和 `Slice_StatusString`，其中 `Slice_StatusString` 只把错误码翻译为文本。调用方须用配套头文件、`VolumeSlice.lib` 和 `VolumeSlice.dll` 重编验证，不混用旧二进制。
+- **独立切片 DLL**。调用方在 `Slice_Create` 时显式指定 CPU、CUDA 或 Vulkan。CUDA 可借用设备卷或上传主机卷，Vulkan 使用主机卷，GPU 只读回最终二维切片。调用方根据返回状态决定是否另发请求。四个导出为 `Slice_Create`、`Slice_ExtractToHost`、`Slice_Destroy` 和 `Slice_StatusString`。调用方使用与 DLL 同一 ABI 的头文件和导入库。
 - **跨设备显示：** RTX 执行 CUDA 重建和切片、Intel 执行 Qt/Vulkan 显示时，可经主存中转的只有最终二维切片，不得隐式回读整卷。仓库外跨卡探针已实测满足这条传输约束，但不等于正式 DLL、应用集成或发布验收。
 - **Windows x64 本地交付（依赖与平台插件验收通过）：** 交付目录随 `VGProMax.exe` 提供 Qt 运行库、Windows 平台插件及所需可再分发文件，不依赖开发机 Qt `PATH`。第三方二进制仅放在 Git 已忽略的输出目录；目标机仍需正常的 Windows UCRT 和支持 Vulkan 的显卡驱动。最新三配置见文末手动灰度直方图发布记录；下列为历史证据。
   - **Pasteur · 默认 Release 正本已部署：** 已随 EXE 放置 Qt 6.12.1 Release 运行库、`platforms/qwindows.dll`、使用相对路径的 `qt.conf` 和 app-local VC 运行库。正本未重链，原 `VGProMax.exe`、`FDKRecon.dll`、`VolumeSlice.dll` 的 SHA-256 均未变。
@@ -160,8 +177,8 @@ foreach ($testName in 'RawDataTests', 'MprCoreTests', 'ReconSmokeTests') {
 4. **（默认包安全可复现范围通过，真实故障待验）扩大真实 3D 体绘制覆盖。** 默认 Release 主窗已实测 Host Float32 从方向深度小体到 `320×240×192` 大体的 3D 出图、替换、缩窗、取消清空与恢复。已核对 Vulkan 图像及 staging 的实际分配和释放，验证超限 extent 在 3D 分配前拒绝，并补齐 `129×97×65 Float32` CUDA 重建驻留体的 RTX 3D 出图与退役。真实 OOM 和设备丢失未触发，进程和显卡的驻留峰值及渲染性能未测。详细证据见下节。
 5. **（DLL 及合成主窗验收通过）Vulkan Compute FDK。** 通过 `ReconEnableVulkan=true` 构建显式后端。Intel UHD 770 和 RTX 4060 Laptop 均通过相同参数的 CPU 数值对照、真实 dispatch、并发和取消检查，另有五组故障注入及 RTX 的 CUDA 同参对照。默认 CUDA 配置的完整解决方案在启用和关闭 Vulkan 时均构建成功。两个 Qt 运行时均在主窗强制 Vulkan、完成 `129×97×65 Float32` 合成重建并安装结果。patched Qt 的 Khronos 同步验证无错误，原版 Qt 仍报告呈现同步错误。`Automatic` 的候选为 CUDA 和 CPU。
 6. **执行目标机器完整验收。** 以届时的代码重新执行矩阵，记录机器、GPU/驱动、构建配置和样本，实测导入、预览、MPR、重建、3D 与错误反馈，不以组件专项或烟测代替。
-7. **确认 Vulkan 切片输入范围，再讨论实现。** `SliceVulkanSource` 可选专用头不是已确认 ABI。先确认同设备 `VkBuffer` `Float32` 合同及调用方责任，再决定是否实现。Vulkan 显示、Vulkan 切片和 Vulkan Compute FDK 是不同验收项。
-8. **新增可选自动切片定位算法 DLL。** `AutoSliceLocator` 独立工程已登记到 `VGProMax.slnx`，建立对 `VolumeSlice` 的项目引用，并通过 CPU-only Release 构建。当前 API 仅提供版本和状态文本；自动定位算法、切片输入／结果坐标契约与模型部署方式待后续确认，再实现并验收。由 VGProMax 界面后续按需调用，不承担插件加载或管理，也不是主应用必需依赖。
+7. **（独立 DLL 与应用会话验证通过）Vulkan 主机体切片。** 独立 DLL 支持六种导入标量与两种输出。应用已接入后端选择及 CPU 回退，Vulkan 需要支持 `shaderFloat64` 的设备。真实显存压力和生产桌面验证待完成。
+8. **（暂缓）自动切片定位算法。** `AutoSliceLocator` 工程已登记到 `VGProMax.slnx`，并通过 CPU-only Release 构建。当前 API 提供版本和状态文本。恢复后确认自动定位算法、切片输入、结果坐标契约及模型部署方式。
 
 ### 2026-12-10 Vulkan Compute FDK 验收
 

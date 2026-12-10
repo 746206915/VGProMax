@@ -177,13 +177,8 @@ bool fitCircle(std::span<const Point> points, Fit& fit) {
 bool pixelAt(FrameView frame, double x, double y, double& value);
 double probabilityAt(const ScoreMap& map, double x, double y);
 
-bool fitMarkerGuidedCircle(FrameView frame, const ScoreMap& map, const Component& component,
-                           std::span<const Peak> peaks, std::size_t peakIndex,
-                           double expectedRadius, Fit& fit) {
-    if (peakIndex >= peaks.size()) return false;
-    const auto peakCell = peaks[peakIndex].cell;
-    const double markerX = static_cast<double>(peakCell % map.width) * map.step;
-    const double markerY = static_cast<double>(peakCell / map.width) * map.step;
+bool fitCircleFromMarkerGray(FrameView frame, const ScoreMap& map, double markerX, double markerY,
+                             double expectedRadius, Fit& fit) {
     const double minimumRadius = expectedRadius * 0.55;
     const double maximumRadius = expectedRadius * 1.65;
     const double searchStep = std::max(2.0, map.step * 0.5);
@@ -200,7 +195,7 @@ bool fitMarkerGuidedCircle(FrameView frame, const ScoreMap& map, const Component
             const double dy = std::sin(angle);
             const double interiorSupport = probabilityAt(
                 map, markerX + radius * 0.72 * dx, markerY + radius * 0.72 * dy);
-            if (component.cells.empty() || interiorSupport < probabilityCutoff) continue;
+            if (interiorSupport < probabilityCutoff) continue;
             double bestGradient = 0.0;
             Point bestPoint;
             for (double offset = -searchStep; offset <= searchStep; offset += searchStep * 0.5) {
@@ -569,63 +564,41 @@ void refineFromGray(FrameView frame, const ScoreMap& map, Fit& fit) {
     fit = refined;
 }
 
-bool fitCircleFromMarkerGray(FrameView frame, const ScoreMap& map, double markerX, double markerY,
-                             double expectedRadius, Fit& fit) {
-    constexpr int angleCount = 72;
-    constexpr double minimumGradient = 10.0;
-    const double minimumRadius = expectedRadius * 0.55;
-    const double maximumRadius = expectedRadius * 1.65;
-    const double radiusStep = std::max(2.0, map.step * 0.5);
-    std::vector<Point> edgePoints;
-    std::vector<double> radii;
-    edgePoints.reserve(angleCount);
-    radii.reserve(angleCount);
 
-    for (int angleIndex = 0; angleIndex < angleCount; ++angleIndex) {
-        const double angle = 2.0 * pi * angleIndex / angleCount;
-        const double dx = std::cos(angle);
-        const double dy = std::sin(angle);
-        double strongestGradient = minimumGradient;
-        double strongestRadius = 0.0;
-        for (double radius = minimumRadius; radius <= maximumRadius; radius += radiusStep) {
-            if (probabilityAt(map, markerX + radius * 0.72 * dx,
-                              markerY + radius * 0.72 * dy) < probabilityCutoff) continue;
-            double inside = 0.0;
-            double outside = 0.0;
-            if (!pixelAt(frame, markerX + (radius - 0.75) * dx,
-                         markerY + (radius - 0.75) * dy, inside) ||
-                !pixelAt(frame, markerX + (radius + 0.75) * dx,
-                         markerY + (radius + 0.75) * dy, outside)) continue;
-            const double gradient = std::abs(outside - inside);
-            if (gradient > strongestGradient) {
-                strongestGradient = gradient;
-                strongestRadius = radius;
+std::vector<std::size_t> markerAssociatedPeaks(const ScoreMap& map, const Component& component,
+                                               std::span<const Peak> peaks,
+                                               std::span<const std::int32_t> componentAt,
+                                               std::size_t componentIndex,
+                                               std::span<const PointLabel> labels,
+                                               double expectedRadius) {
+    std::vector<std::size_t> selected;
+    for (const auto& label : labels) {
+        if (!label.foreground || label.x >= map.width * static_cast<std::uint64_t>(map.step) ||
+            label.y >= map.height * static_cast<std::uint64_t>(map.step)) continue;
+        const auto gx = static_cast<std::uint32_t>(std::min<std::uint64_t>(label.x / map.step, map.width - 1));
+        const auto gy = static_cast<std::uint32_t>(std::min<std::uint64_t>(label.y / map.step, map.height - 1));
+        const auto labelCell = static_cast<std::size_t>(gy) * map.width + gx;
+        if (component.cells.empty() || peaks.empty()) continue;
+        if (labelCell >= componentAt.size() ||
+            componentAt[labelCell] != static_cast<std::int32_t>(componentIndex)) continue;
+
+        double nearestDistance = std::numeric_limits<double>::infinity();
+        std::size_t nearestPeak = peaks.size();
+        for (std::size_t peakIndex = 0; peakIndex < peaks.size(); ++peakIndex) {
+            const auto peakCell = peaks[peakIndex].cell;
+            const double peakX = static_cast<double>(peakCell % map.width) * map.step;
+            const double peakY = static_cast<double>(peakCell / map.width) * map.step;
+            const double distance = std::hypot(peakX - label.x, peakY - label.y);
+            if (distance < nearestDistance && distance <= expectedRadius * 1.25) {
+                nearestDistance = distance;
+                nearestPeak = peakIndex;
             }
         }
-        if (strongestRadius > 0.0) {
-            edgePoints.push_back({markerX + strongestRadius * dx, markerY + strongestRadius * dy});
-            radii.push_back(strongestRadius);
-        }
+        if (nearestPeak < peaks.size() &&
+            std::find(selected.begin(), selected.end(), nearestPeak) == selected.end())
+            selected.push_back(nearestPeak);
     }
-    if (edgePoints.size() < 24) return false;
-    auto sortedRadii = radii;
-    const auto middle = sortedRadii.begin() + static_cast<std::ptrdiff_t>(sortedRadii.size() / 2);
-    std::nth_element(sortedRadii.begin(), middle, sortedRadii.end());
-    const double medianRadius = *middle;
-    std::vector<Point> consistentEdges;
-    consistentEdges.reserve(edgePoints.size());
-    for (std::size_t index = 0; index < edgePoints.size(); ++index) {
-        if (std::abs(radii[index] - medianRadius) <= std::max(10.0, expectedRadius * 0.16))
-            consistentEdges.push_back(edgePoints[index]);
-    }
-    Fit candidate;
-    if (consistentEdges.size() < 24 || !fitCircle(consistentEdges, candidate) ||
-        candidate.radius < minimumRadius || candidate.radius > maximumRadius ||
-        candidate.angularCoverage < 0.25 || candidate.rms > std::max(12.0, expectedRadius * 0.20) ||
-        std::hypot(candidate.x - markerX, candidate.y - markerY) > expectedRadius * 0.45)
-        return false;
-    fit = candidate;
-    return true;
+    return selected;
 }
 
 bool validFit(const Fit& fit, std::uint32_t width, std::uint32_t height,
@@ -700,6 +673,24 @@ std::vector<Candidate> findCirclesImpl(FrameView frame, const ScoreMap& scoreMap
         if (component.touchesGridEdge || component.peak < minimumPeakProbability ||
             component.boundary.size() < 8) continue;
 
+        const auto markerPeakIndices = markerAssociatedPeaks(
+            scoreMap, component, peaksByComponent[componentIndex], componentAt,
+            componentIndex, currentLabels, expectedRadius);
+        if (markerHintsOnly && !markerPeakIndices.empty()) {
+            for (const auto peakIndex : markerPeakIndices) {
+                const auto peakCell = peaksByComponent[componentIndex][peakIndex].cell;
+                const double markerX = static_cast<double>(peakCell % scoreMap.width) * scoreMap.step;
+                const double markerY = static_cast<double>(peakCell / scoreMap.width) * scoreMap.step;
+                Fit fit;
+                if (!fitCircleFromMarkerGray(frame, scoreMap, markerX, markerY, expectedRadius, fit) ||
+                    !validFit(fit, frame.width, frame.height, expectedRadius * 0.55,
+                              expectedRadius * 1.65, std::max(12.0, expectedRadius * 0.20), 0.25)) continue;
+                const double support = geometricScore(scoreMap, component, fit, residualScale);
+                candidates.push_back({fit.x, fit.y, fit.radius, support});
+            }
+            continue;
+        }
+
         std::vector<std::size_t> markers;
         for (const auto& label : currentLabels) {
             if (!label.foreground || label.x >= frame.width || label.y >= frame.height) continue;
@@ -766,8 +757,7 @@ std::vector<Candidate> findCirclesImpl(FrameView frame, const ScoreMap& scoreMap
                 const double markerY = static_cast<double>(markerCell / scoreMap.width) * scoreMap.step;
                 fitted = fitted && std::hypot(fit.x - markerX, fit.y - markerY) <= expectedRadius * 0.75;
                 if (!fitted)
-                    fitted = fitMarkerGuidedCircle(frame, scoreMap, component, peaksByComponent[componentIndex],
-                                                   markers[boundaryIndex], expectedRadius, fit);
+                    fitted = fitCircleFromMarkerGray(frame, scoreMap, markerX, markerY, expectedRadius, fit);
             }
             if (!fitted) continue;
             if (!markerGuided) refineFromGray(frame, scoreMap, fit);
@@ -808,7 +798,23 @@ std::vector<Candidate> findCircles(FrameView frame, const ScoreMap& scoreMap,
 std::vector<Candidate> findCirclesWithHints(FrameView frame, const ScoreMap& scoreMap,
                                             std::span<const PointLabel> centerHints,
                                             const Cancel& cancelled) {
-    return findCirclesImpl(frame, scoreMap, centerHints, cancelled, true);
+    auto candidates = findCirclesImpl(frame, scoreMap, centerHints, cancelled, true);
+    std::vector<bool> overlapping(candidates.size(), false);
+    for (std::size_t first = 0; first < candidates.size(); ++first) {
+        for (std::size_t second = first + 1; second < candidates.size(); ++second) {
+            const double separation = std::hypot(candidates[first].x - candidates[second].x,
+                                                 candidates[first].y - candidates[second].y);
+            if (separation < candidates[first].radius + candidates[second].radius) {
+                overlapping[first] = true;
+                overlapping[second] = true;
+            }
+        }
+    }
+    std::vector<Candidate> isolated;
+    isolated.reserve(candidates.size());
+    for (std::size_t index = 0; index < candidates.size(); ++index)
+        if (!overlapping[index]) isolated.push_back(candidates[index]);
+    return isolated;
 }
 
 } // namespace vg::calibration::ball

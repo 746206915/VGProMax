@@ -29,8 +29,7 @@ class ProjectionPreviewPage;
 struct MainWindowShellBundle {
     QWidget* central = nullptr;
     QStackedWidget* workspacePages = nullptr;
-    QPushButton* loadVolume = nullptr;
-    QPushButton* loadProjection = nullptr;
+    QPushButton* loadData = nullptr;
     QPushButton* calibNavigation = nullptr;
     QPushButton* workspaceNavigation = nullptr;
     QToolButton* appearanceNavigation = nullptr;

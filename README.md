@@ -2,6 +2,10 @@
 
 VGProMax 是面向 Windows x64 的影像重建与 MPR 工作站。桌面界面使用 Qt Widgets，视口使用 Vulkan；重建由独立的 C++ DLL `FDKRecon` 提供。应用使用 Visual Studio/MSBuild；外部 libtiff 使用 CMake 构建。
 
+应用运行时和用户偏好配置统一保存为 JSON，写入 Qt 的应用配置目录并采用原子替换。图像、模型权重和显式导出的业务数据继续使用各自定义的数据格式。
+
+体数据导入支持 UInt8、Int8、UInt16、Int16、Float16 和 Float32。32 位整数 UInt32/Int32 不支持导入，32 位数据仅接受 Float32。该限制同时适用于 RAW 和 TIFF。
+
 ```text
 VGProMax/
 ├── VGProMax.slnx               # Visual Studio 解决方案
@@ -9,6 +13,7 @@ VGProMax/
 ├── Tiff.props                  # 外部 libtiff 和 JSON 依赖路径
 ├── FDKRecon/                   # 重建 DLL
 ├── IterativeRecon/             # CUDA 迭代重建 DLL
+├── VolumeSlice/                # CPU、CUDA 和 Vulkan Compute 切片 DLL
 ├── AutoSliceLocator/           # 可选自动定位切片算法 DLL
 ├── scripts/                    # 依赖、Qt运行库、源码快照、发布与模块边界脚本
 ├── VGProMax/                   # Qt 桌面应用
@@ -90,6 +95,10 @@ msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64 /p:ReconEnable
 该构建输出到 `x64/vulkan-only/Release/`。同时启用 CUDA 时输出到 `x64/cuda-vulkan/Release/`。
 
 在重建参数的「调试」页，将「重建后端策略」设为「强制 Vulkan Compute」。主窗使用设备索引 `0`。DLL 调用方可通过 `deviceId` 指定 Vulkan 物理设备枚举索引。FDK 在 CPU 完成投影校正和 FFT 滤波，在独立 Vulkan 设备上执行反投影，按需读回结果。DLL 支持 Float32 和 UInt16 主机输出，桌面应用的 Vulkan 入口使用 Float32。设备或执行失败会返回错误。
+
+### 导入体切片
+
+应用先尝试 CUDA 切片，再在 CUDA 不可用时尝试 Vulkan Compute。Vulkan Compute 不可用或 GPU 切片显存不足时，应用用导入的原始主机卷执行 CPU 切片。安装 Vulkan SDK 并设置 `VULKAN_SDK` 后，`VolumeSlice` 默认启用 Vulkan 切片，独立于 `ReconEnableVulkan`。可通过 `/p:SliceEnableVulkan=false` 关闭。Vulkan 切片需要设备支持 `shaderFloat64`。已在 RTX 4060 Laptop GPU 上验证，Intel UHD 770 不提供该能力。 [VolumeSlice 调用指南](VolumeSlice/README.md)
 
 生产解决方案和发布源码快照均只包含生产项目。本地任意层级的 `tests/` 目录由 Git 忽略。需要运行测试时，可从相应目录单独构建 `.vcxproj`，例如：
 

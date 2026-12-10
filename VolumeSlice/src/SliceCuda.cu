@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace vg::slice_cuda {
@@ -24,6 +25,9 @@ struct Driver {
     decltype(&cuMemGetAddressRange) range = DriverEntry<decltype(range)>("cuMemGetAddressRange");
     decltype(&cuCtxPushCurrent) push = DriverEntry<decltype(push)>("cuCtxPushCurrent");
     decltype(&cuCtxPopCurrent) pop = DriverEntry<decltype(pop)>("cuCtxPopCurrent");
+    decltype(&cuDeviceGet) getDevice = DriverEntry<decltype(getDevice)>("cuDeviceGet");
+    decltype(&cuDevicePrimaryCtxRetain) retainPrimary = DriverEntry<decltype(retainPrimary)>("cuDevicePrimaryCtxRetain");
+    decltype(&cuDevicePrimaryCtxRelease) releasePrimary = DriverEntry<decltype(releasePrimary)>("cuDevicePrimaryCtxRelease");
 
     bool complete() const noexcept { return attribute && range && push && pop; }
 };
@@ -84,10 +88,11 @@ __device__ float Sample(const Job& j, Vec3 point) {
 }
 
 template<class T>
-__global__ void SliceKernel(Job j, void* output) {
+__global__ void SliceKernel(Job j, void* output, std::size_t firstPixel, std::size_t count) {
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < j.pixels; i += stride) {
+    for (std::size_t local = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         local < count; local += stride) {
+        const auto i = firstPixel + local;
         const double du = (static_cast<double>(i % j.width) - (static_cast<double>(j.width)-1)*0.5) * j.spacing;
         const double dv = (static_cast<double>(i / j.width) - (static_cast<double>(j.height)-1)*0.5) * j.spacing;
         float result;
@@ -109,30 +114,29 @@ __global__ void SliceKernel(Job j, void* output) {
             }
             if (j.projection == SLICE_SLAB_MEAN) result = static_cast<float>(sum / j.samples);
         }
-        if (j.outputType == SLICE_SCALAR_FLOAT32) static_cast<float*>(output)[i] = result;
-        else static_cast<std::uint16_t*>(output)[i] = !(result > 0.f) ? 0 :
+        if (j.outputType == SLICE_SCALAR_FLOAT32) static_cast<float*>(output)[local] = result;
+        else static_cast<std::uint16_t*>(output)[local] = !(result > 0.f) ? 0 :
             (result >= 65535.f ? 65535 : static_cast<std::uint16_t>(roundf(result)));
     }
 }
 
 template<class T>
-cudaError_t Launch(Job& job, void* output, cudaStream_t stream, unsigned blocks) {
-    void* args[] = {&job, &output};
+cudaError_t Launch(Job& job, void* output, std::size_t firstPixel, std::size_t count, cudaStream_t stream) {
+    const auto blocks = static_cast<unsigned>((count + 255) / 256);
+    void* args[] = {&job, &output, &firstPixel, &count};
     return cudaLaunchKernel(reinterpret_cast<const void*>(SliceKernel<T>), blocks, 256, args, 0, stream);
 }
 
-cudaError_t LaunchTyped(Job& job, void* output, cudaStream_t stream) {
-    const auto count = (job.pixels + 255) / 256;
-    const auto blocks = static_cast<unsigned>(count < 65535 ? count : 65535);
+cudaError_t LaunchTyped(Job& job, void* output, std::size_t first, std::size_t count, cudaStream_t stream) {
     switch (job.inputType) {
-    case SLICE_SCALAR_UINT8: return Launch<std::uint8_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_INT8: return Launch<std::int8_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_UINT16: return Launch<std::uint16_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_INT16: return Launch<std::int16_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_UINT32: return Launch<std::uint32_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_INT32: return Launch<std::int32_t>(job, output, stream, blocks);
-    case SLICE_SCALAR_FLOAT32: return Launch<float>(job, output, stream, blocks);
-    case SLICE_SCALAR_FLOAT16: return Launch<__half>(job, output, stream, blocks);
+    case SLICE_SCALAR_UINT8: return Launch<std::uint8_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_INT8: return Launch<std::int8_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_UINT16: return Launch<std::uint16_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_INT16: return Launch<std::int16_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_UINT32: return Launch<std::uint32_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_INT32: return Launch<std::int32_t>(job, output, first, count, stream);
+    case SLICE_SCALAR_FLOAT32: return Launch<float>(job, output, first, count, stream);
+    case SLICE_SCALAR_FLOAT16: return Launch<__half>(job, output, first, count, stream);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -141,6 +145,37 @@ SliceStatus Map(cudaError_t status) noexcept {
     if (status == cudaSuccess) return SLICE_STATUS_OK;
     if (status == cudaErrorMemoryAllocation) return SLICE_STATUS_OUT_OF_MEMORY;
     return SLICE_STATUS_EXTRACT_FAILED;
+}
+
+SliceStatus UploadStatus(cudaError_t status) noexcept {
+    switch (status) {
+    case cudaErrorNoDevice:
+    case cudaErrorInsufficientDriver:
+    case cudaErrorSystemDriverMismatch:
+    case cudaErrorCompatNotSupportedOnDevice:
+    case cudaErrorDevicesUnavailable:
+        return SLICE_STATUS_BACKEND_UNAVAILABLE;
+    default:
+        return Map(status);
+    }
+}
+
+SliceStatus FindUploadDevice(int& ordinal) noexcept {
+    int count = 0;
+    auto status = cudaGetDeviceCount(&count);
+    if (status != cudaSuccess) return UploadStatus(status);
+    for (int index = 0; index < count; ++index) {
+        int major = 0, minor = 0;
+        status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, index);
+        if (status != cudaSuccess) return UploadStatus(status);
+        status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, index);
+        if (status != cudaSuccess) return UploadStatus(status);
+        if (major > 7 || (major == 7 && minor >= 5)) {
+            ordinal = index;
+            return SLICE_STATUS_OK;
+        }
+    }
+    return SLICE_STATUS_BACKEND_UNAVAILABLE;
 }
 
 } // namespace
@@ -179,20 +214,95 @@ SliceStatus Bind(const SliceCudaSource& source, void*& context) noexcept {
     return SLICE_STATUS_OK;
 }
 
+SliceStatus Upload(const void* host, std::size_t bytes, void*& allocation, void*& context, int& device) noexcept {
+    allocation = nullptr;
+    context = nullptr;
+    device = -1;
+    int ordinal = -1;
+    const auto availability = FindUploadDevice(ordinal);
+    if (availability != SLICE_STATUS_OK) return availability;
+
+    const auto& driver = GetDriver();
+    if (!driver.push || !driver.pop || !driver.getDevice || !driver.retainPrimary || !driver.releasePrimary)
+        return SLICE_STATUS_BACKEND_UNAVAILABLE;
+    CUdevice selected = -1;
+    if (driver.getDevice(&selected, ordinal) != CUDA_SUCCESS) return SLICE_STATUS_EXTRACT_FAILED;
+    CUcontext primary = nullptr;
+    const auto retained = driver.retainPrimary(&primary, selected);
+    if (retained != CUDA_SUCCESS)
+        return retained == CUDA_ERROR_OUT_OF_MEMORY ? SLICE_STATUS_OUT_OF_MEMORY : SLICE_STATUS_EXTRACT_FAILED;
+    CurrentContext current(driver, primary);
+    if (!current) {
+        driver.releasePrimary(selected);
+        return SLICE_STATUS_EXTRACT_FAILED;
+    }
+
+    void* gpu = nullptr;
+    cudaStream_t stream = nullptr;
+    auto status = cudaMalloc(&gpu, bytes);
+    if (status == cudaSuccess) status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (status == cudaSuccess) {
+        status = cudaMemcpyAsync(gpu, host, bytes, cudaMemcpyHostToDevice, stream);
+        const auto drained = cudaStreamSynchronize(stream);
+        if (status == cudaSuccess) status = drained;
+    }
+    if (stream) {
+        const auto released = cudaStreamDestroy(stream);
+        if (status == cudaSuccess) status = released;
+    }
+    if (status != cudaSuccess && gpu) {
+        cudaFree(gpu);
+        gpu = nullptr;
+    }
+    const bool restored = current.Leave();
+    if (!restored || status != cudaSuccess) {
+        ReleaseUpload(gpu, primary, selected);
+        return restored ? UploadStatus(status) : SLICE_STATUS_INTERNAL_ERROR;
+    }
+    allocation = gpu;
+    context = primary;
+    device = selected;
+    return SLICE_STATUS_OK;
+}
+
+void ReleaseUpload(void* allocation, void* context, int device) noexcept {
+    const auto& driver = GetDriver();
+    if (allocation) {
+        CurrentContext current(driver, static_cast<CUcontext>(context));
+        if (current) cudaFree(allocation);
+    }
+    driver.releasePrimary(device);
+}
+
 SliceStatus Extract(void* context, const Job& job, void* staging, std::size_t byteCount) noexcept {
     CurrentContext current(GetDriver(), static_cast<CUcontext>(context));
     if (!current) return SLICE_STATUS_EXTRACT_FAILED;
     cudaStream_t stream = nullptr;
     void* gpuPixels = nullptr;
     auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    if (status == cudaSuccess) status = cudaMalloc(&gpuPixels, byteCount);
+    constexpr std::size_t scratchBytes = 4u << 20;
+    const std::size_t pixelBytes = byteCount / job.pixels;
+    std::size_t bandLimit = std::min(job.pixels, scratchBytes / pixelBytes);
     if (status == cudaSuccess) {
+        for (;;) {
+            status = cudaMalloc(&gpuPixels, bandLimit * pixelBytes);
+            if (status != cudaErrorMemoryAllocation || bandLimit == 1) break;
+            bandLimit /= 2;
+        }
+    }
+    if (status == cudaSuccess) {
+        const auto bandPixels = bandLimit >= job.width ? bandLimit / job.width * job.width : bandLimit;
         Job parameters = job;
         // Clear launch errors left from previous uses of this runtime instance.
         cudaGetLastError();
-        status = LaunchTyped(parameters, gpuPixels, stream);
-        if (status == cudaSuccess)
-            status = cudaMemcpyAsync(staging, gpuPixels, byteCount, cudaMemcpyDeviceToHost, stream);
+        for (std::size_t offset = 0; offset < job.pixels; offset += bandPixels) {
+            const auto count = std::min(bandPixels, job.pixels - offset);
+            status = LaunchTyped(parameters, gpuPixels, offset, count, stream);
+            if (status != cudaSuccess) break;
+            status = cudaMemcpyAsync(static_cast<unsigned char*>(staging) + offset * pixelBytes,
+                                     gpuPixels, count * pixelBytes, cudaMemcpyDeviceToHost, stream);
+            if (status != cudaSuccess) break;
+        }
         // Always drain the private stream before freeing scratch/returning staging.
         const auto sync = cudaStreamSynchronize(stream);
         if (status == cudaSuccess) status = sync;

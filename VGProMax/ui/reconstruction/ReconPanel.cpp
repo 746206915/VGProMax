@@ -160,7 +160,7 @@ public:
         buildGeometry(page(QStringLiteral("探测器与扫描几何")));
         buildBrightField(page(QStringLiteral("校正")));
         buildOutput(page(QStringLiteral("输出体")));
-        buildDebug(page(QStringLiteral("调试")));
+        buildAlgorithm(page(QStringLiteral("算法")));
         auto* footer = role(new QFrame(this), "footer");
         auto* footerLayout = new QVBoxLayout(footer);
         footerLayout->setContentsMargins(0, 8, 0, 0);
@@ -440,12 +440,49 @@ private:
         layout->addStretch();
     }
 
-    void buildDebug(QWidget* page) {
+    void buildAlgorithm(QWidget* page) {
         auto* body = new QVBoxLayout(page);
         body->setContentsMargins(2, 8, 8, 8);
         QFrame* card = nullptr;
-        auto* form = formCard(card, page, QStringLiteral("后端策略"));
-        auto* backend = new vg::ui::ParameterComboBox(card);
+        auto* form = formCard(card, page, QStringLiteral("重建算法"));
+        auto* algorithm = new vg::ui::ParameterComboBox(card);
+        algorithm->setObjectName(QStringLiteral("reconParamAlgorithm"));
+        algorithm->addItem(QStringLiteral("FDK 锥束解析重建"), 0);
+        algorithm->addItem(QStringLiteral("SIRT"), ITER_RECON_ALGORITHM_SIRT);
+        algorithm->addItem(QStringLiteral("SART"), ITER_RECON_ALGORITHM_SART);
+        algorithm->addItem(QStringLiteral("OS-SART"), ITER_RECON_ALGORITHM_OS_SART);
+        algorithm->addItem(QStringLiteral("CGLS"), ITER_RECON_ALGORITHM_CGLS);
+        algorithm->setCurrentIndex(algorithm->findData(draft_.algorithm));
+        reads_.push_back([this, algorithm] {
+            draft_.algorithm = algorithm->currentData().toInt();
+        });
+        form->addRow(QStringLiteral("算法"), algorithm);
+        auto* iterations = integer(card, "reconParamIterations", 1, 10000, draft_.iterations);
+        form->addRow(QStringLiteral("迭代次数"), iterations);
+        auto* relaxation = real(card, "reconParamRelaxation", 0.01, 2.0, 3, draft_.relaxation);
+        form->addRow(QStringLiteral("松弛因子"), relaxation);
+        auto* subsets = integer(card, "reconParamSubsetCount", 1, 4096, draft_.subsetCount);
+        form->addRow(QStringLiteral("OS-SART 子集数"), subsets);
+        const auto updateAlgorithmFields = [this, algorithm, iterations, relaxation, subsets] {
+            const int selected = algorithm->currentData().toInt();
+            const bool iterative = selected != 0;
+            iterations->setEnabled(iterative);
+            relaxation->setEnabled(iterative && selected != ITER_RECON_ALGORITHM_CGLS);
+            subsets->setEnabled(selected == ITER_RECON_ALGORITHM_OS_SART);
+            if (selected == ITER_RECON_ALGORITHM_CGLS) {
+                relaxation->setValue(1.0);
+                draft_.relaxation = 1.0;
+            }
+        };
+        connect(algorithm, &QComboBox::currentIndexChanged, this,
+                [updateAlgorithmFields](int) { updateAlgorithmFields(); });
+        updateAlgorithmFields();
+        form->addRow(heading(card, QStringLiteral("四种迭代算法使用 CUDA IterativeRecon，结果为 Float32。后端选择仍独立于算法；当前迭代算法仅提供 CUDA 后端。"), "caption"));
+        body->addWidget(card);
+
+        QFrame* backendCard = nullptr;
+        auto* backendForm = formCard(backendCard, page, QStringLiteral("后端策略"));
+        auto* backend = new vg::ui::ParameterComboBox(backendCard);
         backend->setObjectName(QStringLiteral("reconParamBackend"));
         for (const auto selection : {BackendSelection::Automatic, BackendSelection::ForceCuda,
                                      BackendSelection::ForceVulkanCompute, BackendSelection::ForceCpu}) {
@@ -455,9 +492,9 @@ private:
         }
         backend->setCurrentIndex(backend->findData(static_cast<int>(draft_.backend)));
         reads_.push_back([this, backend] { draft_.backend = static_cast<BackendSelection>(backend->currentData().toInt()); });
-        form->addRow(QStringLiteral("重建后端策略"), backend);
-        form->addRow(heading(card, QStringLiteral("常规重建使用自动选择。调试时可强制指定后端；不可用时不自动回退。"), "caption"));
-        body->addWidget(card);
+        backendForm->addRow(QStringLiteral("重建后端策略"), backend);
+        backendForm->addRow(heading(backendCard, QStringLiteral("常规重建使用自动选择。调试时可强制指定后端；不可用时不自动回退。"), "caption"));
+        body->addWidget(backendCard);
         body->addStretch();
     }
 
@@ -482,7 +519,7 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     auto* title = heading(this, QStringLiteral("重建"), "title");
     title->setObjectName(QStringLiteral("sectionTitle"));
     header->addWidget(title);
-    header->addWidget(heading(this, QStringLiteral("FDK 锥束重建"), "caption"));
+    header->addWidget(heading(this, QStringLiteral("FDK、SIRT、SART、OS-SART、CGLS 重建"), "caption"));
     root->addLayout(header);
     parametersButton_ = role(new QPushButton(QStringLiteral("重建参数…"), this), "command");
     parametersButton_->setObjectName(QStringLiteral("openReconParameters"));
@@ -579,6 +616,18 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
         error = QStringLiteral("旋转方向无效。");
     else if (p.DataType != RECON_DATA_FLOAT32 && p.DataType != RECON_DATA_UINT16)
         error = QStringLiteral("输出数据类型无效。");
+    else if (settings.algorithm < 0 || settings.algorithm > ITER_RECON_ALGORITHM_CGLS)
+        error = QStringLiteral("重建算法无效。");
+    else if (settings.algorithm != 0 && (settings.iterations == 0 || !std::isfinite(settings.relaxation) ||
+             settings.relaxation <= 0 || settings.relaxation > 2))
+        error = QStringLiteral("迭代次数必须大于零，松弛因子必须在 0 到 2 之间。");
+    else if (settings.algorithm == ITER_RECON_ALGORITHM_OS_SART &&
+             (!settings.subsetCount || settings.subsetCount > p.ImageQuantity))
+        error = QStringLiteral("OS-SART 子集数必须在 1 到投影帧数之间。");
+    else if (settings.algorithm != 0 && p.DataType != RECON_DATA_FLOAT32)
+        error = QStringLiteral("迭代重建只支持 Float32 输出。");
+    else if (settings.algorithm == ITER_RECON_ALGORITHM_CGLS && settings.relaxation != 1.0f)
+        error = QStringLiteral("CGLS 的松弛因子必须为 1.0。");
     else if (!finite(p.StartAngle) || !finite(p.AngleExtent) || !finite(p.DetectorOffsetV) ||
              !finite(p.DetectorOffsetH) || !finite(p.AxisRotateX) || !finite(p.AxisRotateY) ||
              !finite(p.AxisOffsetH) || !finite(p.VoxelxOffset) || !finite(p.VoxelyOffset) ||
@@ -633,6 +682,10 @@ ReconPanel::ReconstructionSettings ReconPanel::ParameterValues::snapshot() const
     p.VoxelxOffset = static_cast<float>(pose.offsetMm[0]); p.VoxelyOffset = static_cast<float>(pose.offsetMm[1]); p.VoxelzOffset = static_cast<float>(pose.offsetMm[2]);
     p.VoxelxRotate = static_cast<float>(pose.rotationDegrees[0]); p.VoxelyRotate = static_cast<float>(pose.rotationDegrees[1]); p.VoxelzRotate = static_cast<float>(pose.rotationDegrees[2]);
     result.backend = backend;
+    result.algorithm = algorithm;
+    result.iterations = iterations;
+    result.relaxation = static_cast<float>(relaxation);
+    result.subsetCount = subsetCount;
     result.brightField = brightField;
     return result;
 }
@@ -644,6 +697,20 @@ ReconPanel::ReconstructionSettings ReconPanel::reconstructionSettings() const {
     return settings;
 }
 ReconParam ReconPanel::reconstructionParameters() const { return reconstructionSettings().parameters; }
+std::array<unsigned int, 3> ReconPanel::outputGridCounts() const noexcept { return values_.counts; }
+std::array<double, 3> ReconPanel::outputGridSpacing() const noexcept { return values_.spacing; }
+
+bool ReconPanel::setOutputGridCounts(const std::array<unsigned int, 3>& counts) {
+    if (running_ || std::any_of(counts.begin(), counts.end(), [](unsigned int count) {
+            return count == 0 || count > 16384;
+        }))
+        return false;
+    if (values_.counts == counts) return true;
+    values_.counts = counts;
+    publishParameters();
+    return true;
+}
+
 bool ReconPanel::validateParameters(QString* errorMessage) const {
     const auto error = parametersError(values_);
     if (errorMessage) *errorMessage = error;

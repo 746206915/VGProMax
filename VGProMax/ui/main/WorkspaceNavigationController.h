@@ -30,8 +30,7 @@ private:
     void showWorkspace();
     void showCalibration();
     void selectInspectorMode(int mode);
-    void openVolumeImport();
-    void openProjectionImport();
+    void openDataImport();
     FileDropRouter::Kind defaultDropKind() const;
     void beginImport(FileDropRouter::Kind kind, const QString& path);
     void reportDropError(const QString& error);
@@ -40,8 +39,7 @@ private:
     QWidget& workspace_;
     QWidget& calibration_;
     QStackedWidget& inspector_;
-    QPushButton& loadVolume_;
-    QPushButton& loadProjection_;
+    QPushButton& loadData_;
     QPushButton& sliceMode_;
     QPushButton& reconMode_;
     QStatusBar& footer_;

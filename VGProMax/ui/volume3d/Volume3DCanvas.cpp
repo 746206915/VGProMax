@@ -533,7 +533,8 @@ private:
     void recordUpload(VkCommandBuffer commandBuffer, const VkExtent3D& extent);
     void syncVolume(VkCommandBuffer commandBuffer);
     void drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area);
-    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera, float width, float height);
+    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
+                 const std::optional<roi::VolumePose>& pose, float width, float height);
     bool releaseVolumeAfterIdle();
     void destroyStaging();
     void destroyTexture();
@@ -1151,9 +1152,26 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         return;
     fitted.projection[0] = std::max(original.projection[0], original.projection[1] * aspect) * 1.1f;
     fitted.projection[1] = fitted.projection[0] / aspect;
-    if (std::abs(fitted.center[0]) > fitted.projection[0] + projectedHalfSpan(fitted, 0) ||
-        std::abs(fitted.center[1]) > fitted.projection[1] + projectedHalfSpan(fitted, 1))
-        return;
+    if (display.showReconstructionRoi && display.pose && display.pose->halfLengthsMm) {
+        const std::array halfLengths{
+            (*display.pose->halfLengthsMm)[0] / volumeFrame_.unitMm,
+            (*display.pose->halfLengthsMm)[1] / volumeFrame_.unitMm,
+            (*display.pose->halfLengthsMm)[2] / volumeFrame_.unitMm};
+        const auto projectedRoiHalfSpan = [&](std::size_t component) {
+            return std::abs(fitted.axisX[component]) * halfLengths[0] +
+                   std::abs(fitted.axisY[component]) * halfLengths[1] +
+                   std::abs(fitted.axisZ[component]) * halfLengths[2];
+        };
+        const double horizontal = std::max(projectedRoiHalfSpan(0),
+            static_cast<double>(std::abs(fitted.center[0]) + projectedHalfSpan(fitted, 0)));
+        const double vertical = std::max(projectedRoiHalfSpan(1),
+            static_cast<double>(std::abs(fitted.center[1]) + projectedHalfSpan(fitted, 1)));
+        fitted.projection[0] = static_cast<float>(std::max<double>(fitted.projection[0],
+            std::max(horizontal, vertical * aspect) * 1.1));
+        fitted.projection[1] = fitted.projection[0] / aspect;
+    }
+    const bool volumeFitsView = std::abs(fitted.center[0]) <= fitted.projection[0] + projectedHalfSpan(fitted, 0) &&
+                                std::abs(fitted.center[1]) <= fitted.projection[1] + projectedHalfSpan(fitted, 1);
 
     VkViewport viewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
     functions_->vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
@@ -1161,16 +1179,22 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     functions_->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
     functions_->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                        0, 1, &descriptorSet_, 0, nullptr);
-    functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
-    functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
-    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, width, height);
+    if (volumeFitsView) {
+        functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
+        functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+    }
+    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, display.pose, width, height);
 }
 
-void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera, float width, float height) {
-    const auto halfAxis = [](const std::array<float, 4>& axis) {
-        return roi::Vec3{axis[0], axis[1], axis[2]} * axis[3];
+void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
+                                     const std::optional<roi::VolumePose>& pose, float width, float height) {
+    const auto halfAxis = [&](std::size_t index, const std::array<float, 4>& axis) {
+        const double halfLength = pose && pose->halfLengthsMm
+            ? (*pose->halfLengthsMm)[index] / volumeFrame_.unitMm : axis[3];
+        return roi::Vec3{axis[0], axis[1], axis[2]} * halfLength;
     };
-    const auto corners = roi::boxCorners({halfAxis(camera.axisX), halfAxis(camera.axisY), halfAxis(camera.axisZ)});
+    const auto corners = roi::boxCorners({halfAxis(0, camera.axisX), halfAxis(1, camera.axisY),
+                                          halfAxis(2, camera.axisZ)});
     const auto pixel = [&](roi::Vec3 offset) -> roi::Vec2 {
         return {0.5 * width * (1.0 + (offset.x + camera.center[0]) / camera.projection[0]),
                 0.5 * height * (1.0 - (offset.y + camera.center[1]) / camera.projection[1])};
@@ -1286,7 +1310,7 @@ bool Volume3DCanvas::setVolume(const vg::mpr::VolumeView& volume, const QByteArr
 }
 
 void Volume3DCanvas::setDisplayPose(std::optional<roi::VolumePose> pose, bool showReconstructionRoi) {
-    if (pose && !roi::validPose(*pose)) return;
+    if (pose && (!roi::validPose(*pose) || !pose->halfLengthsMm)) return;
     {
         QMutexLocker locker(&volumeMutex_);
         display_ = {std::move(pose), showReconstructionRoi};

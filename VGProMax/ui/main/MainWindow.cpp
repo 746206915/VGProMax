@@ -179,7 +179,7 @@ bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectio
         reconstruction_->setProjection(projection);
         grayWindow_->installProjectionHistogram(*projection);
         dataTabs_->setCurrentWidget(projectionPage_);
-    } else if (!volumeDisplay_->installHost(std::move(volume), *mprWorkspace_, error)) {
+    } else if (!volumeDisplay_->installImported(std::move(volume), *mprWorkspace_, error)) {
         return false;
     }
 

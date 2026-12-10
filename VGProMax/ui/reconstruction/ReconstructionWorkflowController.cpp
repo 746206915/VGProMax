@@ -61,6 +61,10 @@ bool ReconstructionWorkflowController::importIsBusy() const noexcept {
 
 void ReconstructionWorkflowController::beforeStart(ReconController::StartStage stage,
     const ReconParam& submitted, ReconBackend) {
+    if (stage == ReconController::StartStage::Settled) {
+        installPermit_.reset();
+        return;
+    }
     installPermit_.reset();
     if (shuttingDown_ || importIsBusy())
         throw std::runtime_error("Data import is active; reconstruction cannot start.");
@@ -75,7 +79,7 @@ void ReconstructionWorkflowController::beforeStart(ReconController::StartStage s
     auto viewReference = mpr_.referenceSnapshot();
     QString error;
     if (!volumeDisplay_.retire(mpr_, error)) throw std::runtime_error(error.toUtf8().constData());
-    qCDebug(reconstructionLifecycle) << "FDK: old volume retired; output allocation permitted";
+    qCDebug(reconstructionLifecycle) << "Reconstruction: old volume retired; output allocation permitted";
     installPermit_ = InstallPermit{
         {submitted.Rxn, submitted.Ryn, submitted.Rzn},
         {submitted.RxStep, submitted.RyStep, submitted.RzStep},

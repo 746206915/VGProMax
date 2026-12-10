@@ -1,9 +1,11 @@
 #include "AppSliceSession.h"
+#include "../imaging/RawData.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
-#include "../imaging/RawData.h"
+#include <QLoggingCategory>
 
 #include <array>
 #include <cmath>
@@ -14,6 +16,8 @@
 
 namespace vg::app {
 namespace {
+
+Q_LOGGING_CATEGORY(sliceBackendLog, "vgpromax.slice.backend")
 
 void appendMprDiagnostic(const QString& line) {
     const QString directory = QCoreApplication::applicationDirPath() + QStringLiteral("/log");
@@ -48,6 +52,23 @@ bool MapScalar(RawScalarType input, SliceScalarType& output) noexcept {
     case RawScalarType::Float16: output = SLICE_SCALAR_FLOAT16; return true;
     }
     return false;
+}
+
+QString BackendName(SliceBackend backend) {
+    switch (backend) {
+    case SLICE_BACKEND_CUDA: return QStringLiteral("CUDA");
+    case SLICE_BACKEND_VULKAN: return QStringLiteral("Vulkan Compute");
+    case SLICE_BACKEND_CPU: return QStringLiteral("CPU");
+    }
+    return QStringLiteral("未知");
+}
+
+std::optional<SliceBackend> FallbackBackend(SliceBackend current, SliceStatus failure) noexcept {
+    if (current == SLICE_BACKEND_CPU) return std::nullopt;
+    if (failure == SLICE_STATUS_OUT_OF_MEMORY) return SLICE_BACKEND_CPU;
+    if (failure == SLICE_STATUS_BACKEND_UNAVAILABLE)
+        return current == SLICE_BACKEND_CUDA ? SLICE_BACKEND_VULKAN : SLICE_BACKEND_CPU;
+    return std::nullopt;
 }
 
 bool RequiredVolumeBytes(const RawVolumeData& volume, std::uint64_t& required) noexcept {
@@ -104,17 +125,31 @@ void AppSliceSession::clear() noexcept {
     if (handle_) Slice_Destroy(std::exchange(handle_, nullptr));
     cudaVolume_.reset();
     QByteArray{}.swap(bytes_);
+    hostInfo_ = {};
+    backend_ = SLICE_BACKEND_CPU;
+    fallbackReason_.clear();
 }
 
 void AppSliceSession::swap(AppSliceSession& other) noexcept {
     bytes_.swap(other.bytes_);
     std::swap(cudaVolume_, other.cudaVolume_);
     std::swap(handle_, other.handle_);
+    std::swap(hostInfo_, other.hostInfo_);
+    std::swap(backend_, other.backend_);
+    fallbackReason_.swap(other.fallbackReason_);
 }
 
 bool AppSliceSession::install(const RawVolumeData& volume, QString* error) {
+    return installHost(volume, SLICE_BACKEND_CPU, error);
+}
+
+bool AppSliceSession::installImported(const RawVolumeData& volume, QString* error) {
+    return installHost(volume, SLICE_BACKEND_CUDA, error);
+}
+
+bool AppSliceSession::installHost(const RawVolumeData& volume, SliceBackend firstBackend, QString* error) {
     SliceCreateInfo info{};
-    if (!MapScalar(volume.type, info.scalarType))
+    if (!IsSupportedImportScalarType(volume.type) || !MapScalar(volume.type, info.scalarType))
         return Fail(error, QStringLiteral("Unsupported Host volume scalar type."));
 
     std::uint64_t required = 0;
@@ -144,14 +179,38 @@ bool AppSliceSession::install(const RawVolumeData& volume, QString* error) {
         return Fail(error, QStringLiteral("Unable to retain Host volume bytes."));
     }
     info.source.host = {candidate.bytes_.constData(), required};
-    const SliceStatus status = Slice_Create(SLICE_BACKEND_CPU, &info, &candidate.handle_);
-    if (status != SLICE_STATUS_OK)
-        return FailSlice(error, QStringLiteral("Unable to create CPU slice session"), status);
-    if (!candidate.handle_)
-        return Fail(error, QStringLiteral("VolumeSlice returned no CPU slice session."));
+    candidate.hostInfo_ = info;
+    candidate.backend_ = firstBackend;
+    if (!candidate.createHostHandle(error)) return false;
     swap(candidate);
     if (error) error->clear();
     return true;
+}
+
+bool AppSliceSession::createHostHandle(QString* error) const {
+    while (!handle_) {
+        const auto status = Slice_Create(backend_, &hostInfo_, &handle_);
+        if (status == SLICE_STATUS_OK) {
+            if (!handle_) return Fail(error, QStringLiteral("VolumeSlice returned no slice session."));
+            qCInfo(sliceBackendLog).noquote() << "Host volume slice backend:" << BackendName(backend_);
+            return true;
+        }
+        const auto next = FallbackBackend(backend_, status);
+        if (!next)
+            return FailSlice(error, QStringLiteral("Unable to create %1 slice session").arg(BackendName(backend_)), status);
+        switchBackend(*next, status);
+    }
+    return true;
+}
+
+void AppSliceSession::switchBackend(SliceBackend next, SliceStatus reason) const {
+    if (handle_) Slice_Destroy(std::exchange(handle_, nullptr));
+    const auto detail = QStringLiteral("%1 → %2 (%3)")
+        .arg(BackendName(backend_), BackendName(next), QString::fromLatin1(Slice_StatusString(reason)));
+    backend_ = next;
+    if (!fallbackReason_.isEmpty()) fallbackReason_ += QStringLiteral(" / ");
+    fallbackReason_ += detail;
+    qCInfo(sliceBackendLog).noquote() << "Host slice backend fallback" << detail;
 }
 
 bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
@@ -201,6 +260,7 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
     info.source.cuda = &cuda;
     AppSliceSession candidate;
     candidate.cudaVolume_ = volume;
+    candidate.backend_ = SLICE_BACKEND_CUDA;
     const SliceStatus status = Slice_Create(SLICE_BACKEND_CUDA, &info, &candidate.handle_);
     if (status != SLICE_STATUS_OK)
         return FailSlice(error, QStringLiteral("Unable to create resident CUDA slice session"), status);
@@ -214,7 +274,7 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
 bool AppSliceSession::extract(const ::SliceRequest& request, vg::imaging::SliceBuffer* output,
                               QString* error) const {
     if (!output) return Fail(error, QStringLiteral("Missing slice output buffer."));
-    if (!handle_) return Fail(error, QStringLiteral("No volume is installed for slicing."));
+    if (!hasVolume()) return Fail(error, QStringLiteral("No volume is installed for slicing."));
     if (!request.width || !request.height)
         return Fail(error, QStringLiteral("Slice dimensions must be positive."));
 
@@ -234,10 +294,15 @@ bool AppSliceSession::extract(const ::SliceRequest& request, vg::imaging::SliceB
         return Fail(error, QStringLiteral("Unable to allocate the Float32 slice buffer."));
     const SliceHostOutput hostOutput{SLICE_SCALAR_FLOAT32, pending.data(),
         static_cast<std::uint64_t>(pending.byteSize()), static_cast<std::uint64_t>(pending.stride())};
-    const SliceStatus status = Slice_ExtractToHost(handle_, &request, &hostOutput);
-    if (status != SLICE_STATUS_OK)
-        return FailSlice(error, cudaVolume_ ? QStringLiteral("CUDA slice extraction failed")
-                                            : QStringLiteral("CPU slice extraction failed"), status);
+    for (;;) {
+        if (!handle_ && !createHostHandle(error)) return false;
+        const auto status = Slice_ExtractToHost(handle_, &request, &hostOutput);
+        if (status == SLICE_STATUS_OK) break;
+        const auto next = hostInfo_.source.host.data ? FallbackBackend(backend_, status) : std::nullopt;
+        if (!next)
+            return FailSlice(error, QStringLiteral("%1 slice extraction failed").arg(BackendName(backend_)), status);
+        switchBackend(*next, status);
+    }
     *output = std::move(pending);
     if (error) error->clear();
     return true;

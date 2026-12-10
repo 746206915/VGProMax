@@ -29,6 +29,23 @@ bool isTiffPath(const QString& path) {
     const auto suffix = QFileInfo(path).suffix().toLower();
     return suffix == QStringLiteral("tif") || suffix == QStringLiteral("tiff");
 }
+
+QString rawScalarAlias(const QString& path) {
+    static const QRegularExpression scalarAlias(
+        QStringLiteral(R"((?:^|[^A-Za-z0-9])(unsigned8|signed8|uint8|int8|u8|s8|i8|byte|sbyte|unsigned16|signed16|uint16|int16|u16|s16|i16|ushort|short|unsigned32|signed32|uint32|int32|u32|s32|i32|float32|f32|single|float)(?:$|[^A-Za-z0-9]))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return scalarAlias.match(QFileInfo(path).completeBaseName()).captured(1).toLower();
+}
+
+bool isInteger32Alias(const QString& alias) {
+    return alias == QStringLiteral("unsigned32") || alias == QStringLiteral("uint32") ||
+           alias == QStringLiteral("u32") || alias == QStringLiteral("signed32") ||
+           alias == QStringLiteral("int32") || alias == QStringLiteral("s32") || alias == QStringLiteral("i32");
+}
+
+QString integer32ImportError() {
+    return QStringLiteral("32 位整数 RAW 导入不受支持，请将数据转换为 Float32。");
+}
 }
 
 RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, int initialKind)
@@ -255,13 +272,15 @@ void RawImportDialog::accept() {
     updateFilenameDimensions();
     QWidget* first = nullptr;
     QString message;
-    const bool pathMissing = path_->text().trimmed().isEmpty();
+    const auto path = path_->text().trimmed();
+    const bool pathMissing = path.isEmpty();
     vg::ui::setInputInvalid(*path_, pathMissing);
     if (pathMissing) { first = path_; message = QStringLiteral("请选择一个 RAW 或 TIFF 数据文件。"); }
-    const bool tiff = isTiffPath(path_->text().trimmed());
-    if (!pathMissing && unsupportedInteger32Hint_ && !tiff) {
+    const bool tiff = isTiffPath(path);
+    if (!pathMissing && !tiff && isInteger32Alias(rawScalarAlias(path))) {
         first = path_;
-        message = QStringLiteral("32 位整数 RAW 导入不受支持，请将数据转换为 Float32。");
+        message = integer32ImportError();
+        vg::ui::setInputInvalid(*path_, true);
     }
     const auto checkField = [&](QAbstractSpinBox* field) {
         const auto error = vg::ui::numberInputError(*field);
@@ -290,6 +309,7 @@ vg::app::AppVolumeLoadJob::Request RawImportDialog::loadRequest() const {
     const auto path = path_->text().trimmed();
     if (path.isEmpty()) return {};
     const bool tiff = isTiffPath(path);
+    if (!tiff && isInteger32Alias(rawScalarAlias(path))) return {};
     const bool projection = isProjection();
     const auto acceptable = [](const auto& fields) {
         for (const auto* field : fields) if (!field->hasAcceptableInput()) return false;
@@ -381,26 +401,16 @@ void RawImportDialog::updateFilenameDimensions() {
     const auto path = path_->text().trimmed();
     if (path == lastInferredPath_ && !filenameHint_->text().isEmpty()) return;
     lastInferredPath_ = path;
-    unsupportedInteger32Hint_ = false;
     if (isTiffPath(path)) {
         filenameHint_->setText(QStringLiteral("TIFF 的尺寸、数据类型和页数由文件元数据确定。"));
         return;
     }
     const QString name = QFileInfo(path).completeBaseName();
-    static const QRegularExpression scalarAlias(
-        QStringLiteral(R"((?:^|[^A-Za-z0-9])(unsigned8|signed8|uint8|int8|u8|s8|i8|byte|sbyte|unsigned16|signed16|uint16|int16|u16|s16|i16|ushort|short|unsigned32|signed32|uint32|int32|u32|s32|i32|float32|f32|single|float)(?:$|[^A-Za-z0-9]))"),
-        QRegularExpression::CaseInsensitiveOption);
-    const auto scalarMatch = scalarAlias.match(name);
+    const auto alias = rawScalarAlias(path);
     QString scalarHint;
-    if (scalarMatch.hasMatch()) {
-        const auto alias = scalarMatch.captured(1).toLower();
-        const bool unsupportedInteger32 = alias == QStringLiteral("unsigned32") || alias == QStringLiteral("uint32") ||
-            alias == QStringLiteral("u32") || alias == QStringLiteral("signed32") ||
-            alias == QStringLiteral("int32") || alias == QStringLiteral("s32") || alias == QStringLiteral("i32");
-        if (unsupportedInteger32) {
-            unsupportedInteger32Hint_ = true;
-            scalarHint = QStringLiteral("32 位整数导入不受支持，请将数据转换为 Float32。");
-        } else {
+    if (isInteger32Alias(alias)) {
+        scalarHint = integer32ImportError();
+    } else if (!alias.isEmpty()) {
         RawScalarType inferred = RawScalarType::UInt16;
         if (alias == QStringLiteral("unsigned8") || alias == QStringLiteral("uint8") || alias == QStringLiteral("u8") || alias == QStringLiteral("byte"))
             inferred = RawScalarType::UInt8;
@@ -419,7 +429,6 @@ void RawImportDialog::updateFilenameDimensions() {
         const int index = scalarType_->findData(static_cast<int>(inferred));
         if (index >= 0) scalarType_->setCurrentIndex(index);
         scalarHint = QStringLiteral("文件名提示数据类型：%1。请核对。").arg(scalarType_->currentText());
-        }
     }
     static const QRegularExpression threeDimensions(QStringLiteral(R"((\d+)[xX](\d+)[xX](\d+))"));
     static const QRegularExpression twoDimensions(QStringLiteral(R"((\d+)[xX](\d+))"));

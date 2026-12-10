@@ -17,7 +17,7 @@
     <CudaMSBuildDir>$(CudaToolkitDir)extras\visual_studio_integration\MSBuildExtensions\</CudaMSBuildDir>
     <SliceEnableCuda Condition="'$(SliceEnableCuda)' == '' and '$(ReconEnableCuda)' != 'false' and Exists('$(CudaMSBuildDir)CUDA $(CudaVersion).props')">true</SliceEnableCuda>
     <SliceEnableCuda Condition="'$(SliceEnableCuda)' == ''">false</SliceEnableCuda>
-    <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == '' and '$(ReconEnableVulkan)' == 'true' and Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h')">true</SliceEnableVulkan>
+    <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == '' and '$(VULKAN_SDK)' != '' and Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h') and Exists('$(VULKAN_SDK)\Bin\glslc.exe')">true</SliceEnableVulkan>
     <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == ''">false</SliceEnableVulkan>
     <CudaToolkitCustomDir Condition="'$(SliceEnableCuda)' == 'true'">$(CudaToolkitDir)</CudaToolkitCustomDir>
   </PropertyGroup>
@@ -80,10 +80,6 @@
       <PreprocessorDefinitions>VOLUMESLICE_HAS_VULKAN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
-    <Link>
-      <AdditionalLibraryDirectories>$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
-    </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\SliceApi.cpp" />
@@ -97,7 +93,7 @@
   <ItemGroup Condition="'$(SliceEnableVulkan)' == 'true'">
     <CustomBuild Include="src\SliceVulkan.comp">
       <Message>Compiling VolumeSlice Vulkan slicing shader</Message>
-      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 -O -mfmt=c -o "$(IntDir)SliceVulkanSpirv.inc" "%(FullPath)"</Command>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.0 -O -mfmt=c -o "$(IntDir)SliceVulkanSpirv.inc" "%(FullPath)"</Command>
       <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
       <Outputs>$(IntDir)SliceVulkanSpirv.inc</Outputs>
       <LinkObjects>false</LinkObjects>

@@ -47,11 +47,10 @@ struct RawFileInfo {
 Status InspectRawFile(QFile& file, const RawVolumeLayout& layout, RawFileInfo& info, QString* error) {
     if (!layout.width || !layout.height || !layout.depth)
         return Fail(error, QStringLiteral("数据尺寸必须为正数。"));
-    if (!IsSupportedImportScalarType(layout.type))
-        return Fail(error, QStringLiteral("RAW 导入不支持 UInt32 或 Int32；32 位数据仅支持 Float32。"));
-
     const uint64_t voxelBytes = RawScalarSize(layout.type);
     if (!voxelBytes) return Fail(error, QStringLiteral("不支持的数据类型。"));
+    if (!IsSupportedImportScalarType(layout.type))
+        return Fail(error, QStringLiteral("RAW 导入不支持 UInt32 或 Int32。32 位数据仅支持 Float32。"));
     const uint64_t rowBytes = layout.width * voxelBytes;
     if (layout.height > kMaxPayloadBytes / rowBytes / layout.depth)
         return Fail(error, QStringLiteral("数据尺寸超出当前进程可寻址范围。"));
@@ -156,7 +155,7 @@ Status InspectTiffPage(TIFF* handle, TiffPageInfo& page, QString* error) {
     else if (sampleFormat == SAMPLEFORMAT_UINT && bits == 16) page.type = RawScalarType::UInt16;
     else if (sampleFormat == SAMPLEFORMAT_INT && bits == 16) page.type = RawScalarType::Int16;
     else if ((sampleFormat == SAMPLEFORMAT_UINT || sampleFormat == SAMPLEFORMAT_INT) && bits == 32)
-        return Fail(error, QStringLiteral("TIFF 导入不支持 UInt32 或 Int32；32 位数据仅支持 Float32。"));
+        return Fail(error, QStringLiteral("TIFF 导入不支持 UInt32 或 Int32。32 位数据仅支持 Float32。"));
     else if (sampleFormat == SAMPLEFORMAT_IEEEFP && bits == 16) page.type = RawScalarType::Float16;
     else if (sampleFormat == SAMPLEFORMAT_IEEEFP && bits == 32) page.type = RawScalarType::Float32;
     else return Fail(error, QStringLiteral("TIFF 仅支持 8/16 位整数和 16/32 位 IEEE 浮点灰度数据。"));

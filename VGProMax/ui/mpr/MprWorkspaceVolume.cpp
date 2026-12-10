@@ -1,4 +1,5 @@
 #include "MprWorkspaceController.h"
+#include "../reconstruction/ReconPanel.h"
 
 #include "../../app/AppSliceSession.h"
 #include "../../app/StartupLog.h"
@@ -42,8 +43,7 @@ std::optional<MprWorkspaceController::PreparedVolume> MprWorkspaceController::pr
     PreparedVolume next;
     next.maxLayer_ = static_cast<int>(depth - 1);
     next.view_.layer = next.maxLayer_ / 2;
-    const bool reuseReference = previous && previous->geometry_.sizeXYZ == geometry.sizeXYZ &&
-        previous->geometry_.spacingMm == geometry.spacingMm &&
+    const bool reuseReference = previous &&
         std::all_of(previous->view_.rasters.begin(), previous->view_.rasters.end(), [](const Raster& raster) {
             return raster.width > 0 && raster.height > 0 && raster.spacing > 0;
         });
@@ -81,7 +81,7 @@ MprSlicePlanResult MprWorkspaceController::prepareReconstructionVolume(const app
     initial = previous.view_;
     initial.orientation.setObjectRotation({});
     initial.sourceShift = {};
-    initial.fixedRoiGrid = previous.view_.fixedRoiGrid.value_or(mprGrid(previous.geometry_));
+    initial.fixedRoiGrid = mprGrid(geometry);
 
     // The new output grid already includes the submitted pose. Keep the old
     // preview's sampling centers in absolute world coordinates. VolumeSlice
@@ -109,8 +109,8 @@ MprSlicePlanResult MprWorkspaceController::prepareReconstructionVolume(const app
             .arg(offset.x, 0, 'f', 9).arg(offset.y, 0, 'f', 9).arg(offset.z, 0, 'f', 9));
     }
     auto plan = prepareMprSlices(geometry, candidate,
-        reconstructionSampleFrames(geometry, previous.view_.orientation, initial.samplingCenters), sliceRequest(),
-        allMprViews, initial.rasters, true);
+        reconstructionSampleFrames(geometry, initial.orientation, initial.samplingCenters), sliceRequest(),
+        allMprViews, initial.rasters);
     productLog::event(plan.success ? productLog::Level::Info : productLog::Level::Error,
                       plan.success ? "slice.mpr.reconstruction-reference.ready" : "error.slice.mpr.reconstruction-reference");
     return plan;
@@ -126,6 +126,13 @@ void MprWorkspaceController::installVolume(PreparedVolume&& prepared) {
     }
     view_ = std::move(prepared.view_);
     syncBodyAngles(view_.orientation, true);
+    const auto counts = reconPanel_.outputGridCounts();
+    const auto spacing = reconPanel_.outputGridSpacing();
+    if (view_.fixedRoiGrid) {
+        view_.fixedRoiGrid->sizeXYZ = counts;
+        view_.fixedRoiGrid->spacingMm = spacing;
+    }
+    syncBodyRoiGrid();
     syncOffsetFields(true);
     showSlices(prepared.slices_);
     tabs_.setCurrentWidget(views_.page);

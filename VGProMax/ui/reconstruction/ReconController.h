@@ -17,7 +17,7 @@ class QTimer;
 
 class ReconController final : public QObject {
 public:
-    enum class StartStage { CheckAvailability, BeforeOutputAllocation };
+    enum class StartStage { CheckAvailability, BeforeOutputAllocation, Settled };
     using StartCallback = std::function<void(StartStage, const ReconParam&, ReconBackend)>;
     using ResultCallback = std::function<void(RawVolumeData)>;
     using DeviceResultCallback = std::function<void(vg::app::CudaVolume)>;
@@ -62,6 +62,8 @@ private:
     ReconParam request_{};
     ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;
     bool convertResidentOutputToUInt16_ = false;
+    bool iterativeRequest_ = false;
+    IterReconOptions iterativeOptions_{};
     QString probeCpuReason_;
     QElapsedTimer reconTimer_;
 };

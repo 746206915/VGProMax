@@ -2,7 +2,6 @@
 #include <QEvent>
 #include <QPointer>
 #include <QScopedValueRollback>
-#include <QSettings>
 
 #include <atomic>
 
@@ -14,6 +13,7 @@
 #include "../ui/main/MainWindow.h"
 #include "../ui/mpr/MprCanvas.h"
 #include "StartupLog.h"
+#include "UserSettings.h"
 
 void initializeFontAwesomeResources() {
     Q_INIT_RESOURCE(fontawesome);
@@ -133,9 +133,8 @@ int runApplication() {
     QCoreApplication::setOrganizationName(QStringLiteral("VGProMax"));
     QCoreApplication::setApplicationName(QStringLiteral("VGProMax"));
     vg::startup::mark("stage QApplication.ready");
-    QSettings appearanceSettings;
     app.setProperty(vg::ui::fluent_detail::appearanceProperty,
-                    appearanceSettings.value(QStringLiteral("appearanceMode"), 0).toInt());
+                    vg::app::loadAppearanceMode());
     vg::ui::applyFluentControlsStyle(app);
     vg::startup::mark("stage shell.construct.begin");
     MainWindow window;

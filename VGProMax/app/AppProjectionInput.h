@@ -23,6 +23,10 @@ public:
     // retain a pointer acquired through data() before transferring ownership.
     // In particular a fromRawData() buffer does not own its bytes and is rejected.
     static Ptr fromOwned(RawVolumeData&& data, QString* error = nullptr) {
+        if (!IsSupportedImportScalarType(data.type)) {
+            if (error) *error = QStringLiteral("投影数据类型不受支持。32 位数据仅支持 Float32。");
+            return {};
+        }
         const auto size = static_cast<std::size_t>(data.bytes.size());
         if (!size || data.bytes.capacity() <= 0 || payloadBytes(data) != size) {
             if (error) *error = QStringLiteral("投影必须持有尺寸匹配的连续数据，不能引用外部缓冲区。");
