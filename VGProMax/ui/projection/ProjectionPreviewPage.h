@@ -1,0 +1,44 @@
+#pragma once
+
+#include "../../app/AppProjectionInput.h"
+
+#include <QWidget>
+
+class QLabel;
+class QSlider;
+class QSpinBox;
+class QStatusBar;
+class QVulkanInstance;
+class QToolButton;
+class MprCanvas;
+
+namespace vg::ui {
+
+class ProjectionPreviewPage final : public QWidget {
+public:
+    ProjectionPreviewPage(QVulkanInstance* instance, QStatusBar& statusBar, QWidget* parent = nullptr);
+    ~ProjectionPreviewPage() override;
+
+    bool setProjection(app::AppProjectionInput::Ptr projection, QString& error);
+    void releaseProjection();
+
+    MprCanvas& canvas() const noexcept;
+    QSpinBox& frameEditor() const noexcept;
+
+private:
+    void changeFrame(int frameNumber);
+    void showRendererError(const QString& reason);
+
+    QStatusBar& statusBar_;
+    QToolButton* previousFrame_ = nullptr;
+    QToolButton* nextFrame_ = nullptr;
+    QSpinBox* frame_ = nullptr;
+    QSlider* frameSlider_ = nullptr;
+    QLabel* frameCount_ = nullptr;
+    QLabel* info_ = nullptr;
+    QLabel* error_ = nullptr;
+    MprCanvas* canvas_ = nullptr;
+    app::AppProjectionInput::Ptr projection_;
+};
+
+} // namespace vg::ui

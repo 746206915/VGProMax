@@ -361,3 +361,18 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Local external dependency cache and generated remnants.
+/VGProMax/third_party/libtiff/installed/
+/VGProMax/third_party/nlohmann/
+/external/
+/external/libtiff/
+/external/nlohmann-json/
+/external/libtiff-build/
+/external/cache/
+/third_party/nlohmann/
+/third_party/libtiff/
+/VP_VULKANINFO_*.json
+/ui-preview.html
+
+# Keep local test directories out of version control.
+[Tt][Ee][Ss][Tt][Ss]/

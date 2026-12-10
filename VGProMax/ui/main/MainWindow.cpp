@@ -1,0 +1,217 @@
+#include "MainWindow.h"
+#include "MainWindowModules.h"
+#include "WorkspaceNavigationController.h"
+
+#include "../../app/StartupLog.h"
+#include "../calibration/CalibrationWorkflowController.h"
+#include "../import/ImportWorkflowController.h"
+#include "../mpr/MprCanvas.h"
+#include "../mpr/MprWorkspaceController.h"
+#include "../projection/ProjectionPreviewPage.h"
+#include "../reconstruction/ReconPanel.h"
+#include "../reconstruction/ReconstructionWorkflowController.h"
+#include "../volume/VolumeDisplayController.h"
+#include "../volume3d/Volume3DCanvas.h"
+#include "../widgets/GrayscaleWindowController.h"
+
+#include <QCloseEvent>
+#include <QCoreApplication>
+#include <QMessageBox>
+#include <QScreen>
+#include <QStatusBar>
+#include <QTabWidget>
+#include <QVersionNumber>
+#include <QVulkanFunctions>
+
+#include <functional>
+#include <memory>
+#include <utility>
+
+namespace productLog = vg::startup;
+using vg::ui::CalibrationWorkflowController;
+using vg::ui::MprWorkspaceController;
+using vg::ui::ReconstructionWorkflowController;
+using vg::ui::VolumeDisplayController;
+using vg::ui::WorkspaceNavigationController;
+
+static QString withLogLocation(QString reason) {
+    const wchar_t* notice = productLog::locationNotice();
+    if (*notice) reason += QStringLiteral("\n\n") + QString::fromWCharArray(notice);
+    return reason;
+}
+
+MainWindow::MainWindow() {
+    setProperty("vgFluentForm", true);
+    setProperty("vgFluentRole", QStringLiteral("shell"));
+    vulkanReady_ = initializeVulkan();
+    if (!vulkanReady_) return;
+    setWindowTitle("VGProMax");
+    const QSize preferredSize(1500, 920);
+    // QWidget sizes are logical pixels. Leave room for the native frame on
+    // small/high-DPI desktops; the viewport minima still come from layout.
+    const auto* initialScreen = screen();
+    resize(initialScreen ? preferredSize.boundedTo(initialScreen->availableGeometry().size() - QSize(24, 56))
+                         : preferredSize);
+
+    auto& footer = *statusBar();
+    const auto shell = vg::ui::makeMainWindowShell(footer, QString::fromWCharArray(productLog::locationNotice()));
+    const auto workspace = vg::ui::makeMainWindowWorkspace(&vulkanInstance_, ReconParam{}.deviceId, footer);
+    const auto panels = vg::ui::makeMainWindowInspector(shell.central, &vulkanInstance_);
+    vulkanIndicator_ = shell.vulkanIndicator;
+    dataTabs_ = workspace.dataTabs;
+    projectionPage_ = workspace.projectionPage;
+    reconPanel_ = panels.reconPanel;
+
+    importController_ = new ImportWorkflowController(this, shell.importContext, shell.importProgress, shell.importCancel, this);
+    calibration_ = std::make_unique<CalibrationWorkflowController>(*panels.calibPage, *reconPanel_, footer);
+    grayWindow_ = std::make_unique<vg::ui::GrayscaleWindowController>(
+        *panels.grayPanel, *panels.graySource, *dataTabs_, workspace.mpr.canvases, *projectionPage_);
+    volumeDisplay_ = std::make_unique<VolumeDisplayController>(*workspace.volume3DCanvas, *workspace.volume3DSurface,
+        *workspace.volume3DUnavailable, *shell.volumeInfo, *grayWindow_);
+
+    vg::ui::installMainWindowModules(*this, shell, workspace, panels);
+    setVulkanIndicator(true);
+    for (auto* canvas : workspace.mpr.canvases)
+        canvas->setVulkanFailureHandler(std::bind_front(&MainWindow::handleMprVulkanFailure, this));
+    workspace.projectionPage->canvas().setVulkanFailureHandler(
+        std::bind_front(&MainWindow::handleMprVulkanFailure, this));
+    mprWorkspace_ = std::make_unique<MprWorkspaceController>(
+        *this, footer, *dataTabs_, workspace.mpr, panels.mpr, volumeDisplay_->sliceSession(), *reconPanel_,
+        workspace.volume3DCanvas, *grayWindow_,
+        std::bind_front(&VolumeDisplayController::currentGeometry, volumeDisplay_.get()),
+        std::bind_front(&MainWindow::canBeginImport, this));
+    reconstruction_ = std::make_unique<ReconstructionWorkflowController>(
+        *reconPanel_, *importController_, *volumeDisplay_, *mprWorkspace_,
+        std::bind_front(&MainWindow::updateVolumeActions, this));
+    navigation_ = std::make_unique<WorkspaceNavigationController>(
+        *this, shell, workspace, panels, *importController_, std::bind_front(&MainWindow::canBeginImport, this));
+
+    connectImportWorkflow(footer);
+    updateVolumeActions();
+    footer.showMessage(QStringLiteral("Vulkan 初始化中  |  仅内存工作"));
+}
+
+MainWindow::~MainWindow() {
+    stopVolumeOperations();
+    navigation_.reset();
+    calibration_.reset();
+    reconstruction_.reset();
+    mprWorkspace_.reset();
+    grayWindow_.reset();
+    if (volumeDisplay_) volumeDisplay_->clearSliceSession();
+    delete takeCentralWidget();
+    volumeDisplay_.reset();
+    vulkanInstance_.destroy();
+}
+
+bool MainWindow::initializeVulkan() {
+    vulkanInstance_.setApiVersion(QVersionNumber(1, 1));
+    if (!vulkanInstance_.create()) {
+        const auto error = vulkanInstance_.errorCode();
+        productLog::mark("error.vulkan.instance.create", error);
+        QMessageBox::critical(nullptr, QStringLiteral("Vulkan 初始化失败"), withLogLocation(
+            QStringLiteral("无法创建 Vulkan 实例（VkResult=%1）。请确认显卡驱动和 Vulkan Runtime 已安装。").arg(error)));
+        return false;
+    }
+    auto* functions = vulkanInstance_.functions();
+    uint32_t deviceCount = 0;
+    const auto result = functions ? functions->vkEnumeratePhysicalDevices(vulkanInstance_.vkInstance(), &deviceCount, nullptr)
+                                  : VK_ERROR_INITIALIZATION_FAILED;
+    if (result != VK_SUCCESS || !deviceCount) {
+        productLog::mark("error.vulkan.physical-devices", result);
+        QMessageBox::critical(nullptr, QStringLiteral("Vulkan 初始化失败"), withLogLocation(
+            QStringLiteral("无法枚举可用 Vulkan 物理设备（VkResult=%1，设备数=%2）。请检查显卡驱动。").arg(result).arg(deviceCount)));
+        return false;
+    }
+    productLog::mark("stage vulkan.devices.ready", deviceCount);
+    return true;
+}
+
+void MainWindow::handleMprVulkanFailure(const QString& reason) {
+    if (vulkanFailureReported_) return;
+    vulkanFailureReported_ = true;
+    productLog::mark("error.mpr.exit-requested");
+    vulkanReady_ = false;
+    setVulkanIndicator(false);
+    QMessageBox::critical(this, QStringLiteral("Vulkan 渲染失败"), withLogLocation(reason));
+    QCoreApplication::exit(2);
+}
+
+void MainWindow::setVulkanIndicator(bool ready) {
+    if (!vulkanIndicator_) return;
+    vg::ui::setIndicatorState(*vulkanIndicator_, ready, QStringLiteral("Vulkan 已加载"),
+                              QStringLiteral("Vulkan 未加载"));
+}
+
+void MainWindow::connectImportWorkflow(QStatusBar& footer) {
+    importController_->setCanBeginCallback(std::bind_front(&MainWindow::canBeginImport, this));
+    importController_->setReconActiveCallback(std::bind_front(&ReconstructionWorkflowController::isActive, reconstruction_.get()));
+    importController_->setHasVolumeCallback(std::bind_front(&VolumeDisplayController::hasHostVolume, volumeDisplay_.get()));
+    importController_->setRetireCallback(std::bind_front(&MainWindow::retireDisplayedVolume, this));
+    importController_->setInstallCallback(std::bind_front(&MainWindow::installImportedData, this));
+    importController_->setRefreshActionsCallback(std::bind_front(&MainWindow::updateVolumeActions, this));
+    connect(importController_, &ImportWorkflowController::statusMessage, &footer, &QStatusBar::showMessage);
+}
+
+bool MainWindow::canBeginImport() const noexcept {
+    return importController_ && !closing_ && !importController_->hasDialog() && !importController_->isActive() &&
+           (!reconstruction_ || !reconstruction_->isActive());
+}
+
+void MainWindow::updateVolumeActions() {
+    const bool canImport = canBeginImport();
+    navigation_->setImportAllowed(canImport);
+    reconPanel_->setEnabled(!closing_ && !importController_->hasDialog() && !importController_->isActive());
+    mprWorkspace_->setEditingAllowed(canImport);
+}
+
+bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error) {
+    const auto width = projection ? projection->width() : volume.width;
+    const auto height = projection ? projection->height() : volume.height;
+    const auto depth = projection ? projection->depth() : volume.depth;
+    const auto type = projection ? projection->type() : volume.type;
+    const bool bigEndian = projection ? projection->sourceBigEndian() : volume.sourceBigEndian;
+
+    if (projection) {
+        Q_ASSERT(!reconstruction_->isActive());
+        if (!projectionPage_->setProjection(projection, error)) return false;
+        calibration_->setProjection(projection);
+        reconstruction_->setProjection(projection);
+        grayWindow_->installProjectionHistogram(*projection);
+        dataTabs_->setCurrentWidget(projectionPage_);
+    } else if (!volumeDisplay_->installHost(std::move(volume), *mprWorkspace_, error)) {
+        return false;
+    }
+
+    const auto description = QStringLiteral("%1  |  %2 × %3 × %4  |  %5  |  %6")
+        .arg(projection ? QStringLiteral("投影") : QStringLiteral("体数据"))
+        .arg(width).arg(height).arg(depth)
+        .arg(RawScalarTypeName(type), bigEndian ? QStringLiteral("大端序") : QStringLiteral("小端序"));
+    statusBar()->showMessage(description);
+    return true;
+}
+
+bool MainWindow::retireDisplayedVolume(QString& error) {
+    return volumeDisplay_->retire(*mprWorkspace_, error);
+}
+
+void MainWindow::stopVolumeOperations() {
+    if (closing_) return;
+    closing_ = true;
+    if (volumeDisplay_) volumeDisplay_->stopForShutdown();
+    if (grayWindow_) grayWindow_->stopEditing();
+    if (mprWorkspace_) mprWorkspace_->setEditingAllowed(false);
+    if (importController_) importController_->stopForShutdown();
+    if (reconstruction_) reconstruction_->stopForShutdown();
+    // Task cancellation/join precedes unmapping its input.
+    if (projectionPage_) projectionPage_->releaseProjection();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    stopVolumeOperations();
+    QMainWindow::closeEvent(event);
+}
+
+bool MainWindow::isVulkanReady() const noexcept {
+    return vulkanReady_;
+}

@@ -5,6 +5,7 @@
     <Filter Include="公开接口"><UniqueIdentifier>{B626110B-5A95-4A77-9914-E1C55B918155}</UniqueIdentifier></Filter>
     <Filter Include="核心源码"><UniqueIdentifier>{D6B10E62-5B77-4E3F-B539-7201964B3019}</UniqueIdentifier></Filter>
     <Filter Include="CUDA源码"><UniqueIdentifier>{468FC912-A944-416C-9C4C-8533A134F27C}</UniqueIdentifier></Filter>
+    <Filter Include="Vulkan Compute"><UniqueIdentifier>{76A71123-AC5D-43B7-95E2-CF82DF984FB2}</UniqueIdentifier></Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\ReconApi.h"><Filter>公开接口</Filter></ClInclude>
@@ -14,5 +15,8 @@
     <ClCompile Include="core\ReconApi.cpp"><Filter>核心源码</Filter></ClCompile>
     <ClCompile Include="core\ReconGeometry.cpp"><Filter>核心源码</Filter></ClCompile>
     <CudaCompile Include="cuda\ReconCuda.cu"><Filter>CUDA源码</Filter></CudaCompile>
+    <ClInclude Include="vulkan\ReconVulkanBackprojector.h"><Filter>Vulkan Compute</Filter></ClInclude>
+    <ClCompile Include="vulkan\ReconVulkanBackprojector.cpp"><Filter>Vulkan Compute</Filter></ClCompile>
+    <CustomBuild Include="vulkan\ReconBackproject.comp"><Filter>Vulkan Compute</Filter></CustomBuild>
   </ItemGroup>
 </Project>

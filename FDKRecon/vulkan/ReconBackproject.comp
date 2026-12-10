@@ -1,0 +1,74 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer FilteredProjection {
+    float pixels[];
+} projection;
+
+layout(set = 0, binding = 1, std430) buffer AccumulatedVolume {
+    float voxels[];
+} volume;
+
+layout(push_constant) uniform Backprojection {
+    vec4 beam;
+    vec4 horizontal;
+    vec4 vertical;
+    uvec4 dimensions; // Volume X/Y, detector width/height.
+    vec4 detector;    // Ideal distance, column/row origins, column spacing.
+    float rowSpacing;
+    float axisDistance;
+    uint first;
+    uint count;
+} parameters;
+
+float affine(vec4 coefficients, vec3 voxel) {
+    precise float value = coefficients.x + coefficients.y * voxel.x
+        + coefficients.z * voxel.y + coefficients.w * voxel.z;
+    return value;
+}
+
+float interpolate(float col, float row) {
+    const float epsilon = 2e-4;
+    uint width = parameters.dimensions.z;
+    uint height = parameters.dimensions.w;
+    float maxCol = float(width - 1);
+    float maxRow = float(height - 1);
+    if (!(col >= -epsilon && row >= -epsilon && col <= maxCol + epsilon && row <= maxRow + epsilon)) {
+        return 0.0;
+    }
+    col = clamp(col, 0.0, maxCol);
+    row = clamp(row, 0.0, maxRow);
+    uint x = min(uint(col), width - 1);
+    uint y = min(uint(row), height - 1);
+    uint nextX = min(x + 1, width - 1);
+    uint nextY = min(y + 1, height - 1);
+    precise float fx = x < nextX ? col - float(x) : 0.0;
+    precise float fy = y < nextY ? row - float(y) : 0.0;
+    precise float top = projection.pixels[y * width + x] * (1.0 - fx)
+        + projection.pixels[y * width + nextX] * fx;
+    precise float bottom = projection.pixels[nextY * width + x] * (1.0 - fx)
+        + projection.pixels[nextY * width + nextX] * fx;
+    precise float sampleValue = top * (1.0 - fy) + bottom * fy;
+    return sampleValue;
+}
+
+void main() {
+    uint offset = gl_GlobalInvocationID.x;
+    if (offset >= parameters.count) return;
+
+    uint index = parameters.first + offset;
+    uint yz = index / parameters.dimensions.x;
+    vec3 voxel = vec3(index % parameters.dimensions.x,
+        yz % parameters.dimensions.y, yz / parameters.dimensions.y);
+    float distance = affine(parameters.beam, voxel);
+    if (!(distance > 1e-9)) return;
+
+    precise float col = (parameters.detector.x * affine(parameters.horizontal, voxel) / distance
+        - parameters.detector.y) / parameters.detector.w;
+    precise float row = (parameters.detector.x * affine(parameters.vertical, voxel) / distance
+        - parameters.detector.z) / parameters.rowSpacing;
+    precise float weight = parameters.axisDistance / distance;
+    precise float sum = volume.voxels[index] + interpolate(col, row) * weight * weight;
+    volume.voxels[index] = sum;
+}

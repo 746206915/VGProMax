@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>QtVS_v304</Keyword>
+    <ProjectGuid>{32E4AE8B-64E2-42E9-B4B7-B02BE1C4ED29}</ProjectGuid>
+    <RootNamespace>VGProMax</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <QtMsBuild Condition="'$(QtMsBuild)' == ''">$(LOCALAPPDATA)\Microsoft\VisualStudio\18.0_9070b738\Extensions\rhixz5s1.akc\QtMSBuild</QtMsBuild>
+    <QtVsProjectSettings>true</QtVsProjectSettings>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="$(QtMsBuild)\qt_defaults.props" />
+  <ImportGroup Label="PropertySheets"><Import Project="..\VGProMax.props" /></ImportGroup>
+  <Import Project="$(VGProMaxProjectRoot)Tiff.props" />
+  <PropertyGroup>
+    <QtInstall>C:\Qt\6.12.1\msvc2022_64</QtInstall>
+    <QtModules>core;gui;widgets</QtModules>
+    <QtBuildConfig>release</QtBuildConfig>
+    <QMakeCodeLines>$(QMakeCodeLines);win32:CONFIG -= entrypoint</QMakeCodeLines>
+    <CudaVersion Condition="'$(CudaVersion)' == ''">13.5</CudaVersion>
+    <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
+    <Volume3DCudaInclude>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))include</Volume3DCudaInclude>
+    <Volume3DEnableCudaInterop Condition="'$(Volume3DEnableCudaInterop)' == '' and '$(ReconEnableCuda)' != 'false' and Exists('$(Volume3DCudaInclude)\cuda.h')">true</Volume3DEnableCudaInterop>
+    <Volume3DEnableCudaInterop Condition="'$(Volume3DEnableCudaInterop)' == ''">false</Volume3DEnableCudaInterop>
+    <TargetName>VGProMax</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(ProjectDir)..\FDKRecon\include;$(ProjectDir)..\IterativeRecon\include;$(ProjectDir)..\Calib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;QT_NO_KEYWORDS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <SubSystem>Windows</SubSystem>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Volume3DEnableCudaInterop)' == 'true'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(Volume3DCudaInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>VGPRO_VOLUME3D_CUDA_INTEROP;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="app\AppSliceSession.cpp" />
+    <ClCompile Include="app\AppVolumeLoadJob.cpp" />
+    <ClCompile Include="app\main.cpp" />
+    <ClCompile Include="imaging\RawData.cpp" />
+    <ClCompile Include="mpr\MprCore.cpp" />
+    <ClCompile Include="mpr\MprSlicePlanner.cpp" />
+    <ClCompile Include="recon\ReconTask.cpp" />
+    <ClCompile Include="ui\widgets\GrayHistogramPlot.cpp" />
+    <ClCompile Include="ui\widgets\GrayscaleWindowController.cpp" />
+    <ClCompile Include="ui\calibration\CalibPage.cpp" />
+    <ClCompile Include="ui\calibration\BallAnnotationDialog.cpp" />
+    <ClCompile Include="calibration\BallSegmentation.cpp" />
+    <ClCompile Include="calibration\BallCircleFit.cpp" />
+    <ClCompile Include="ui\calibration\CalibrationWorkflowController.cpp" />
+    <ClCompile Include="ui\main\MainWindow.cpp" />
+    <ClCompile Include="ui\main\MainWindowModules.cpp" />
+    <ClCompile Include="ui\main\WorkspaceNavigationController.cpp" />
+    <ClCompile Include="ui\mpr\MprCanvas.cpp" />
+    <ClCompile Include="ui\mpr\MprWorkspaceController.cpp" />
+    <ClCompile Include="ui\mpr\MprWorkspaceGestures.cpp" />
+    <ClCompile Include="ui\mpr\MprWorkspaceVolume.cpp" />
+    <ClCompile Include="ui\projection\ProjectionPreviewPage.cpp" />
+    <ClCompile Include="ui\import\ImportWorkflowController.cpp" />
+    <ClCompile Include="ui\import\RawImportDialog.cpp" />
+    <ClCompile Include="ui\reconstruction\ReconController.cpp" />
+    <ClCompile Include="ui\reconstruction\ReconPanel.cpp" />
+    <ClCompile Include="ui\reconstruction\ReconstructionWorkflowController.cpp" />
+    <ClCompile Include="ui\volume\VolumeDisplayController.cpp" />
+    <ClCompile Include="ui\volume3d\Volume3DCanvas.cpp" />
+    <ClCompile Include="ui\volume3d\Volume3DCudaInterop.cpp" />
+    <QtRcc Include="ui\resources\fontawesome.qrc" />
+    <QtMoc Include="ui\widgets\GrayHistogramPlot.h" />
+    <QtMoc Include="ui\calibration\CalibPage.h" />
+    <QtMoc Include="ui\calibration\BallAnnotationDialog.h" />
+    <QtMoc Include="ui\import\ImportWorkflowController.h" />
+    <QtMoc Include="ui\reconstruction\ReconPanel.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="app\AppProjectionInput.h" />
+    <ClInclude Include="app\AppSliceSession.h" />
+    <ClInclude Include="app\AppVolumeLoadJob.h" />
+    <ClInclude Include="app\CudaVolume.h" />
+    <ClInclude Include="app\StartupLog.h" />
+    <ClInclude Include="imaging\RawData.h" />
+    <ClInclude Include="imaging\ScalarType.h" />
+    <ClInclude Include="mpr\MprCore.h" />
+    <ClInclude Include="mpr\MprInteractionGeometry.h" />
+    <ClInclude Include="mpr\MprSlicePlanner.h" />
+    <ClInclude Include="recon\ReconTask.h" />
+    <ClInclude Include="ui\import\FileDropRouter.h" />
+    <ClInclude Include="ui\widgets\FluentControlsStyle.h" />
+    <ClInclude Include="ui\widgets\GrayscaleWindowController.h" />
+    <ClInclude Include="ui\widgets\GrayscaleWindowPanel.h" />
+    <ClInclude Include="ui\widgets\ManualGraySampling.h" />
+    <ClInclude Include="ui\reconstruction\ReconController.h" />
+    <ClInclude Include="ui\calibration\CalibrationWorkflowController.h" />
+    <ClInclude Include="calibration\BallSegmentation.h" />
+    <ClInclude Include="calibration\BallCircleFit.h" />
+    <ClInclude Include="ui\main\MainWindow.h" />
+    <ClInclude Include="ui\main\MainWindowModules.h" />
+    <ClInclude Include="ui\main\WorkspaceNavigationController.h" />
+    <ClInclude Include="ui\mpr\MprCanvas.h" />
+    <ClInclude Include="ui\mpr\MprCanvasFit.h" />
+    <ClInclude Include="ui\mpr\MprCanvasShaders.h" />
+    <ClInclude Include="ui\mpr\MprWorkspaceController.h" />
+    <ClInclude Include="ui\mpr\MprWorkspaceWidgets.h" />
+    <ClInclude Include="ui\projection\ProjectionPreviewPage.h" />
+    <ClInclude Include="ui\import\RawImportDialog.h" />
+    <ClInclude Include="ui\reconstruction\ReconstructionRoiGeometry.h" />
+    <ClInclude Include="ui\reconstruction\ReconstructionRoiLines.h" />
+    <ClInclude Include="ui\reconstruction\ReconstructionRoiShaders.h" />
+    <ClInclude Include="ui\reconstruction\ReconstructionWorkflowController.h" />
+    <ClInclude Include="ui\volume\VolumeDisplayController.h" />
+    <ClInclude Include="ui\volume3d\Volume3DCanvas.h" />
+    <ClInclude Include="ui\volume3d\Volume3DCanvasShaders.h" />
+    <ClInclude Include="ui\volume3d\Volume3DCudaInterop.h" />
+    <ClInclude Include="ui\widgets\WheelNeutralEditors.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="ui\mpr\MprCanvas.frag" />
+    <None Include="ui\mpr\MprCanvas.vert" />
+    <None Include="ui\reconstruction\ReconstructionRoi.frag" />
+    <None Include="ui\reconstruction\ReconstructionRoi.vert" />
+    <None Include="ui\volume3d\Volume3DCanvas.frag" />
+    <None Include="ui\volume3d\Volume3DCanvas.vert" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\FDKRecon\FDKRecon.vcxproj">
+      <Project>{7473d278-8e3f-4384-a716-2a43d882fa46}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="..\IterativeRecon\IterativeRecon.vcxproj">
+      <Project>{4b04e5c5-4df1-4b95-ad5e-ed4cbb5d9d11}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="..\Calib\Calib.vcxproj">
+      <Project>{5a7b2ce1-c48c-4930-a42d-6d30a9d1bb38}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="..\VolumeSlice\VolumeSlice.vcxproj">
+      <Project>{71488d0a-af8e-4203-8f39-d49d2105489b}</Project>
+      <LinkLibraryDependencies>true</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="$(QtMsBuild)\qt.targets" />
+  <Import Project="$(VGProMaxProjectRoot)QtVarsCache.targets" />
+  <Target Name="DeployVGProMaxQtRelease" AfterTargets="Build"
+          Condition="'$(Configuration)|$(Platform)' == 'Release|x64' and '$(DesignTimeBuild)' != 'true' and '$(VGProMaxDeployQt)' != 'false'">
+    <Error Condition="'$(QtToolsPath)' == '' or '$(VCToolsRedistInstallDir)' == ''"
+           Text="Qt Release deployment needs the selected Qt kit and the Visual C++ Redistributable files from the selected toolset." />
+    <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Deploy-QtRelease.ps1&quot; -QtToolsPath &quot;$(QtToolsPath)/.&quot; -TargetPath &quot;$(TargetPath)&quot; -TargetDir &quot;$(TargetDir).&quot; -VCRedistRoot &quot;$(VCToolsRedistInstallDir)/.&quot; -PlatformToolset &quot;$(PlatformToolset)&quot;" />
+  </Target>
+</Project>
+

@@ -1,0 +1,602 @@
+diff --git a/src/gui/vulkan/qvulkanwindow.cpp b/src/gui/vulkan/qvulkanwindow.cpp
+index b19356f84c34fb08f0af808d64e1518866a5baa0..8f22f20d255235e350016c21bcd72514f6549633 100644
+--- a/src/gui/vulkan/qvulkanwindow.cpp
++++ b/src/gui/vulkan/qvulkanwindow.cpp
+@@ -932,6 +932,9 @@ void QVulkanWindowPrivate::init()
+ 
+ void QVulkanWindowPrivate::reset()
+ {
++    swapChainRetryTimer.stop();
++    swapChainRetryDelayMs = initialSwapChainRetryDelayMs;
++
+     if (!dev) // do not rely on 'status', a half done init must be cleaned properly too
+         return;
+ 
+@@ -969,6 +972,8 @@ void QVulkanWindowPrivate::reset()
+     }
+ 
+     surface = VK_NULL_HANDLE;
++    if (!awaitingSurfaceRecreation)
++        swapChainRecovery = SwapChainRecovery::None;
+ 
+     status = StatusUninitialized;
+ }
+@@ -1030,6 +1035,20 @@ bool QVulkanWindowPrivate::createDefaultRenderPass()
+     rpInfo.subpassCount = 1;
+     rpInfo.pSubpasses = &subPassDesc;
+ 
++    // Delay the swapchain layout transition until the acquire semaphore wait.
++    // Also order the shared depth attachment against its previous store.
++    const VkSubpassDependency incomingDependency = {
++        VK_SUBPASS_EXTERNAL, 0,
++        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
++        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
++        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
++                | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++        0
++    };
++    rpInfo.dependencyCount = 1;
++    rpInfo.pDependencies = &incomingDependency;
++
+     if (msaa) {
+         colorRef.attachment = 2;
+         subPassDesc.pResolveAttachments = &resolveRef;
+@@ -1045,15 +1064,38 @@ bool QVulkanWindowPrivate::createDefaultRenderPass()
+     return true;
+ }
+ 
+-void QVulkanWindowPrivate::recreateSwapChain()
++bool QVulkanWindowPrivate::canRecreateSwapChain() const
++{
++    Q_Q(const QVulkanWindow);
++    return q->isVisible() && q->isExposed() && q->visibility() != QWindow::Minimized
++            && !awaitingSurfaceRecreation && swapChainRecovery != SwapChainRecovery::SurfaceLost;
++}
++
++void QVulkanWindowPrivate::scheduleSwapChainRetry()
++{
++    swapChainRecovery = SwapChainRecovery::Recreate;
++    if (swapChainRetryTimer.isActive() || !canRecreateSwapChain())
++        return;
++
++    Q_Q(QVulkanWindow);
++    // Delay update requests when creation keeps failing (for example, on OOM).
++    swapChainRetryTimer.start(std::chrono::milliseconds(swapChainRetryDelayMs), Qt::PreciseTimer, q);
++    swapChainRetryDelayMs = qMin(swapChainRetryDelayMs * 2, 5000);
++}
++
++bool QVulkanWindowPrivate::recreateSwapChain()
+ {
+     Q_Q(QVulkanWindow);
+     Q_ASSERT(status >= StatusDeviceReady);
++    if (swapChainRetryTimer.isActive() || !canRecreateSwapChain())
++        return false;
+ 
+-    swapChainImageSize = q->size() * q->devicePixelRatio(); // note: may change below due to surfaceCaps
++    QSize newImageSize = q->size() * q->devicePixelRatio(); // may change below due to surfaceCaps
+ 
+-    if (swapChainImageSize.isEmpty()) // handle null window size gracefully
+-        return;
++    if (newImageSize.isEmpty()) { // handle null window size gracefully
++        scheduleSwapChainRetry();
++        return false;
++    }
+ 
+     QVulkanInstance *inst = q->vulkanInstance();
+     QVulkanFunctions *f = inst->functions();
+@@ -1071,8 +1113,15 @@ void QVulkanWindowPrivate::recreateSwapChain()
+     VkSurfaceCapabilitiesKHR surfaceCaps = {};
+     VkResult err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physDev, surface, &surfaceCaps);
+     if (err != VK_SUCCESS) {
++        if (err == VK_ERROR_SURFACE_LOST_KHR) {
++            awaitingSurfaceRecreation = true;
++            swapChainRecovery = SwapChainRecovery::SurfaceLost;
++            releaseSwapChain();
++        } else {
++            scheduleSwapChainRetry();
++        }
+         qWarning("QVulkanWindow: Failed to get surface capabilities: %d", err);
+-        return;
++        return false;
+     }
+     uint32_t reqBufferCount;
+     if (surfaceCaps.maxImageCount == 0)
+@@ -1083,10 +1132,14 @@ void QVulkanWindowPrivate::recreateSwapChain()
+     VkExtent2D bufferSize = surfaceCaps.currentExtent;
+     if (bufferSize.width == uint32_t(-1)) {
+         Q_ASSERT(bufferSize.height == uint32_t(-1));
+-        bufferSize.width = swapChainImageSize.width();
+-        bufferSize.height = swapChainImageSize.height();
++        bufferSize.width = newImageSize.width();
++        bufferSize.height = newImageSize.height();
+     } else {
+-        swapChainImageSize = QSize(bufferSize.width, bufferSize.height);
++        newImageSize = QSize(bufferSize.width, bufferSize.height);
++    }
++    if (newImageSize.isEmpty()) {
++        scheduleSwapChainRetry();
++        return false;
+     }
+ 
+     VkSurfaceTransformFlagBitsKHR preTransform =
+@@ -1107,8 +1160,8 @@ void QVulkanWindowPrivate::recreateSwapChain()
+     }
+ 
+     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+-    swapChainSupportsReadBack = (surfaceCaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+-    if (swapChainSupportsReadBack)
++    const bool supportsReadBack = (surfaceCaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++    if (supportsReadBack)
+         usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+ 
+     VkSwapchainKHR oldSwapChain = swapChain;
+@@ -1133,25 +1186,37 @@ void QVulkanWindowPrivate::recreateSwapChain()
+ 
+     VkSwapchainKHR newSwapChain;
+     err = vkCreateSwapchainKHR(dev, &swapChainInfo, nullptr, &newSwapChain);
++    // The old swapchain is retired by vkCreateSwapchainKHR even on failure.
++    if (oldSwapChain)
++        releaseSwapChain();
+     if (err != VK_SUCCESS) {
+         qWarning("QVulkanWindow: Failed to create swap chain: %d", err);
+-        return;
++        if (err == VK_ERROR_SURFACE_LOST_KHR) {
++            awaitingSurfaceRecreation = true;
++            swapChainRecovery = SwapChainRecovery::SurfaceLost;
++        } else {
++            scheduleSwapChainRetry();
++        }
++        return false;
+     }
+ 
+-    if (oldSwapChain)
+-        releaseSwapChain();
+-
+     swapChain = newSwapChain;
++    swapChainImageSize = newImageSize;
++    swapChainSupportsReadBack = supportsReadBack;
+ 
+     if (!createSwapChainResources()) {
+         destroySwapChainResources();
+-        return;
++        scheduleSwapChainRetry();
++        return false;
+     }
+ 
+     if (renderer)
+         renderer->initSwapChainResources();
+ 
++    swapChainRecovery = SwapChainRecovery::None;
++    swapChainRetryDelayMs = initialSwapChainRetryDelayMs;
+     status = StatusReady;
++    return true;
+ }
+ 
+ bool QVulkanWindowPrivate::createSwapChainResources()
+@@ -1204,17 +1269,22 @@ bool QVulkanWindowPrivate::createSwapChainResources()
+         {
+             return false;
+         }
++        for (int i = 0; i < swapChainBufferCount; ++i) {
++            imageRes[i].msaaImage = msaaImages[i];
++            imageRes[i].msaaImageView = msaaViews[i];
++        }
+     }
+ 
+     VkFenceCreateInfo fenceInfo = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT };
++    VkSemaphoreCreateInfo semInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0 };
+ 
+     for (int i = 0; i < swapChainBufferCount; ++i) {
+         ImageResources &image(imageRes[i]);
+         image.image = swapChainImages[i];
+ 
+         if (msaa) {
+-            image.msaaImage = msaaImages[i];
+-            image.msaaImageView = msaaViews[i];
++            Q_ASSERT(image.msaaImage == msaaImages[i]);
++            Q_ASSERT(image.msaaImageView == msaaViews[i]);
+         }
+ 
+         VkImageViewCreateInfo imgViewInfo;
+@@ -1253,7 +1323,20 @@ bool QVulkanWindowPrivate::createSwapChainResources()
+             return false;
+         }
+ 
++        // The next acquire of this image guarantees that presentation has
++        // consumed its previous semaphore wait. A frame fence only covers
++        // the graphics submission and cannot provide that guarantee.
++        err = devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &image.drawSem);
++        if (err != VK_SUCCESS) {
++            qWarning("QVulkanWindow: Failed to create draw semaphore: %d", err);
++            return false;
++        }
+         if (gfxQueueFamilyIdx != presQueueFamilyIdx) {
++            err = devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &image.presTransSem);
++            if (err != VK_SUCCESS) {
++                qWarning("QVulkanWindow: Failed to create present transfer semaphore: %d", err);
++                return false;
++            }
+             // pre-build the static image-acquire-on-present-queue command buffer
+             VkCommandBufferAllocateInfo cmdBufInfo = {
+                 VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, presCmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+@@ -1273,7 +1356,6 @@ bool QVulkanWindowPrivate::createSwapChainResources()
+             VkImageMemoryBarrier presTrans;
+             memset(&presTrans, 0, sizeof(presTrans));
+             presTrans.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+-            presTrans.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+             presTrans.oldLayout = presTrans.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+             presTrans.srcQueueFamilyIndex = gfxQueueFamilyIdx;
+             presTrans.dstQueueFamilyIndex = presQueueFamilyIdx;
+@@ -1295,17 +1377,17 @@ bool QVulkanWindowPrivate::createSwapChainResources()
+ 
+     currentImage = 0;
+ 
+-    VkSemaphoreCreateInfo semInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0 };
+     for (int i = 0; i < frameLag; ++i) {
+         FrameResources &frame(frameRes[i]);
+ 
+         frame.imageAcquired = false;
+         frame.imageSemWaitable = false;
+ 
+-        devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &frame.imageSem);
+-        devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &frame.drawSem);
+-        if (gfxQueueFamilyIdx != presQueueFamilyIdx)
+-            devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &frame.presTransSem);
++        err = devFuncs->vkCreateSemaphore(dev, &semInfo, nullptr, &frame.imageSem);
++        if (err != VK_SUCCESS) {
++            qWarning("QVulkanWindow: Failed to create image acquire semaphore: %d", err);
++            return false;
++        }
+ 
+         err = devFuncs->vkCreateFence(dev, &fenceInfo, nullptr, &frame.cmdFence);
+         if (err != VK_SUCCESS) {
+@@ -1369,6 +1451,27 @@ bool QVulkanWindowPrivate::createTransientImage(VkFormat format,
+     VkResult err;
+ 
+     Q_ASSERT(count > 0);
++    *mem = VK_NULL_HANDLE;
++    for (int i = 0; i < count; ++i) {
++        images[i] = VK_NULL_HANDLE;
++        views[i] = VK_NULL_HANDLE;
++    }
++    const auto releasePartialResources = [this, images, mem, views, count] {
++        for (int i = 0; i < count; ++i) {
++            if (views[i])
++                devFuncs->vkDestroyImageView(dev, views[i], nullptr);
++            views[i] = VK_NULL_HANDLE;
++        }
++        for (int i = 0; i < count; ++i) {
++            if (images[i])
++                devFuncs->vkDestroyImage(dev, images[i], nullptr);
++            images[i] = VK_NULL_HANDLE;
++        }
++        if (*mem) {
++            devFuncs->vkFreeMemory(dev, *mem, nullptr);
++            *mem = VK_NULL_HANDLE;
++        }
++    };
+     for (int i = 0; i < count; ++i) {
+         VkImageCreateInfo imgInfo;
+         memset(&imgInfo, 0, sizeof(imgInfo));
+@@ -1383,11 +1486,14 @@ bool QVulkanWindowPrivate::createTransientImage(VkFormat format,
+         imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+         imgInfo.usage = usage | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+ 
+-        err = devFuncs->vkCreateImage(dev, &imgInfo, nullptr, images + i);
++        VkImage image = VK_NULL_HANDLE;
++        err = devFuncs->vkCreateImage(dev, &imgInfo, nullptr, &image);
+         if (err != VK_SUCCESS) {
+             qWarning("QVulkanWindow: Failed to create image: %d", err);
++            releasePartialResources();
+             return false;
+         }
++        images[i] = image;
+ 
+         // Assume the reqs are the same since the images are same in every way.
+         // Still, call GetImageMemReq for every image, in order to prevent the
+@@ -1405,16 +1511,21 @@ bool QVulkanWindowPrivate::createTransientImage(VkFormat format,
+         memInfo.memoryTypeIndex = chooseTransientImageMemType(images[0], startIndex);
+         if (memInfo.memoryTypeIndex == uint32_t(-1)) {
+             qWarning("QVulkanWindow: No suitable memory type found");
++            releasePartialResources();
+             return false;
+         }
+         startIndex = memInfo.memoryTypeIndex + 1;
+         qCDebug(lcGuiVk, "Allocating %u bytes for transient image (memtype %u)",
+                 uint32_t(memInfo.allocationSize), memInfo.memoryTypeIndex);
+-        err = devFuncs->vkAllocateMemory(dev, &memInfo, nullptr, mem);
++        VkDeviceMemory memory = VK_NULL_HANDLE;
++        err = devFuncs->vkAllocateMemory(dev, &memInfo, nullptr, &memory);
+         if (err != VK_SUCCESS && err != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+             qWarning("QVulkanWindow: Failed to allocate image memory: %d", err);
++            releasePartialResources();
+             return false;
+         }
++        if (err == VK_SUCCESS)
++            *mem = memory;
+     } while (err != VK_SUCCESS);
+ 
+     VkDeviceSize ofs = 0;
+@@ -1422,6 +1533,7 @@ bool QVulkanWindowPrivate::createTransientImage(VkFormat format,
+         err = devFuncs->vkBindImageMemory(dev, images[i], *mem, ofs);
+         if (err != VK_SUCCESS) {
+             qWarning("QVulkanWindow: Failed to bind image memory: %d", err);
++            releasePartialResources();
+             return false;
+         }
+         ofs += aligned(memReq.size, memReq.alignment);
+@@ -1439,11 +1551,14 @@ bool QVulkanWindowPrivate::createTransientImage(VkFormat format,
+         imgViewInfo.subresourceRange.aspectMask = aspectMask;
+         imgViewInfo.subresourceRange.levelCount = imgViewInfo.subresourceRange.layerCount = 1;
+ 
+-        err = devFuncs->vkCreateImageView(dev, &imgViewInfo, nullptr, views + i);
++        VkImageView view = VK_NULL_HANDLE;
++        err = devFuncs->vkCreateImageView(dev, &imgViewInfo, nullptr, &view);
+         if (err != VK_SUCCESS) {
+             qWarning("QVulkanWindow: Failed to create image view: %d", err);
++            releasePartialResources();
+             return false;
+         }
++        views[i] = view;
+     }
+ 
+     return true;
+@@ -1481,14 +1596,6 @@ void QVulkanWindowPrivate::destroySwapChainResources()
+             devFuncs->vkDestroySemaphore(dev, frame.imageSem, nullptr);
+             frame.imageSem = VK_NULL_HANDLE;
+         }
+-        if (frame.drawSem) {
+-            devFuncs->vkDestroySemaphore(dev, frame.drawSem, nullptr);
+-            frame.drawSem = VK_NULL_HANDLE;
+-        }
+-        if (frame.presTransSem) {
+-            devFuncs->vkDestroySemaphore(dev, frame.presTransSem, nullptr);
+-            frame.presTransSem = VK_NULL_HANDLE;
+-        }
+         if (frame.cmdFence) {
+             if (frame.cmdFenceWaitable)
+                 devFuncs->vkWaitForFences(dev, 1, &frame.cmdFence, VK_TRUE, UINT64_MAX);
+@@ -1500,6 +1607,14 @@ void QVulkanWindowPrivate::destroySwapChainResources()
+ 
+     for (int i = 0; i < swapChainBufferCount; ++i) {
+         ImageResources &image(imageRes[i]);
++        if (image.drawSem) {
++            devFuncs->vkDestroySemaphore(dev, image.drawSem, nullptr);
++            image.drawSem = VK_NULL_HANDLE;
++        }
++        if (image.presTransSem) {
++            devFuncs->vkDestroySemaphore(dev, image.presTransSem, nullptr);
++            image.presTransSem = VK_NULL_HANDLE;
++        }
+         if (image.fb) {
+             devFuncs->vkDestroyFramebuffer(dev, image.fb, nullptr);
+             image.fb = VK_NULL_HANDLE;
+@@ -1558,6 +1673,7 @@ void QVulkanWindow::exposeEvent(QExposeEvent *)
+     if (isExposed()) {
+         d->ensureStarted();
+     } else {
++        d->swapChainRetryTimer.stop();
+         if (!d->flags.testFlag(PersistentResources)) {
+             d->releaseSwapChain();
+             d->reset();
+@@ -1568,13 +1684,14 @@ void QVulkanWindow::exposeEvent(QExposeEvent *)
+ void QVulkanWindowPrivate::ensureStarted()
+ {
+     Q_Q(QVulkanWindow);
++    if (awaitingSurfaceRecreation)
++        return;
+     if (status == QVulkanWindowPrivate::StatusFailRetry)
+         status = QVulkanWindowPrivate::StatusUninitialized;
+-    if (status == QVulkanWindowPrivate::StatusUninitialized) {
++    if (status == StatusUninitialized)
+         init();
+-        if (status == QVulkanWindowPrivate::StatusDeviceReady)
+-            recreateSwapChain();
+-    }
++    if (status == StatusDeviceReady)
++        recreateSwapChain();
+     if (status == QVulkanWindowPrivate::StatusReady)
+         q->requestUpdate();
+ }
+@@ -1600,6 +1717,16 @@ bool QVulkanWindow::event(QEvent *e)
+         d->beginFrame();
+         break;
+ 
++    case QEvent::Timer:
++        if (d->swapChainRetryTimer.isActive()
++                && static_cast<QTimerEvent *>(e)->id() == d->swapChainRetryTimer.id()) {
++            d->swapChainRetryTimer.stop();
++            if (d->status >= QVulkanWindowPrivate::StatusDeviceReady && d->canRecreateSwapChain())
++                requestUpdate();
++            return true;
++        }
++        break;
++
+     // The swapchain must be destroyed before the surface as per spec. This is
+     // not ideal for us because the surface is managed by the QPlatformWindow
+     // which may be gone already when the unexpose comes, making the validation
+@@ -1608,6 +1735,12 @@ bool QVulkanWindow::event(QEvent *e)
+         if (static_cast<QPlatformSurfaceEvent *>(e)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+             d->releaseSwapChain();
+             d->reset();
++        } else if (static_cast<QPlatformSurfaceEvent *>(e)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
++            d->awaitingSurfaceRecreation = false;
++            if (d->swapChainRecovery == QVulkanWindowPrivate::SwapChainRecovery::SurfaceLost)
++                d->swapChainRecovery = QVulkanWindowPrivate::SwapChainRecovery::Recreate;
++            if (isExposed())
++                d->ensureStarted();
+         }
+         break;
+ 
+@@ -1948,13 +2081,19 @@ QSize QVulkanWindowPrivate::surfacePixelSize() const
+ 
+ void QVulkanWindowPrivate::beginFrame()
+ {
+-    if (status != StatusReady || framePending)
++    if (status < StatusDeviceReady || framePending || swapChainRetryTimer.isActive())
++        return;
++
++    if (swapChainRecovery == SwapChainRecovery::SurfaceLost) {
++        // Let Qt's platform surface lifecycle make the next surface available.
++        releaseSwapChain();
+         return;
++    }
+ 
+     Q_Q(QVulkanWindow);
+-    if (swapChainImageSize != surfacePixelSize()) {
+-        recreateSwapChain();
+-        if (status != StatusReady)
++    if (status == StatusDeviceReady || swapChainRecovery == SwapChainRecovery::Recreate
++            || swapChainImageSize != surfacePixelSize()) {
++        if (!recreateSwapChain())
+             return;
+     }
+ 
+@@ -1974,9 +2113,14 @@ void QVulkanWindowPrivate::beginFrame()
+             frame.imageSemWaitable = true;
+             frame.imageAcquired = true;
+         } else if (err == VK_ERROR_OUT_OF_DATE_KHR) {
+-            recreateSwapChain();
++            swapChainRecovery = SwapChainRecovery::Recreate;
+             q->requestUpdate();
+             return;
++        } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
++            awaitingSurfaceRecreation = true;
++            swapChainRecovery = SwapChainRecovery::SurfaceLost;
++            releaseSwapChain();
++            return;
+         } else {
+             if (!checkDeviceLost(err))
+                 qWarning("QVulkanWindow: Failed to acquire next swapchain image: %d", err);
+@@ -2061,7 +2205,7 @@ void QVulkanWindowPrivate::endFrame()
+         VkImageMemoryBarrier presTrans;
+         memset(&presTrans, 0, sizeof(presTrans));
+         presTrans.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+-        presTrans.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++        presTrans.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+         presTrans.oldLayout = presTrans.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+         presTrans.srcQueueFamilyIndex = gfxQueueFamilyIdx;
+         presTrans.dstQueueFamilyIndex = presQueueFamilyIdx;
+@@ -2103,7 +2247,7 @@ void QVulkanWindowPrivate::endFrame()
+     }
+     if (!frameGrabbing) {
+         submitInfo.signalSemaphoreCount = 1;
+-        submitInfo.pSignalSemaphores = &frame.drawSem;
++        submitInfo.pSignalSemaphores = &image.drawSem;
+     }
+     VkPipelineStageFlags psf = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+     submitInfo.pWaitDstStageMask = &psf;
+@@ -2132,13 +2276,20 @@ void QVulkanWindowPrivate::endFrame()
+ 
+     if (gfxQueueFamilyIdx != presQueueFamilyIdx) {
+         // Submit the swapchain image acquire to the present queue.
+-        submitInfo.pWaitSemaphores = &frame.drawSem;
+-        submitInfo.pSignalSemaphores = &frame.presTransSem;
++        VkPipelineStageFlags presentWaitStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        submitInfo.waitSemaphoreCount = 1;
++        submitInfo.pWaitSemaphores = &image.drawSem;
++        submitInfo.pWaitDstStageMask = &presentWaitStages;
++        submitInfo.pSignalSemaphores = &image.presTransSem;
+         submitInfo.pCommandBuffers = &image.presTransCmdBuf; // must be USAGE_SIMULTANEOUS
+         err = devFuncs->vkQueueSubmit(presQueue, 1, &submitInfo, VK_NULL_HANDLE);
+         if (err != VK_SUCCESS) {
+-            if (!checkDeviceLost(err))
++            if (!checkDeviceLost(err)) {
+                 qWarning("QVulkanWindow: Failed to submit to present queue: %d", err);
++                // Graphics already signaled drawSem. Do not render this acquired image again.
++                swapChainRecovery = SwapChainRecovery::Recreate;
++                scheduleSwapChainRetry();
++            }
+             return;
+         }
+     }
+@@ -2151,23 +2302,27 @@ void QVulkanWindowPrivate::endFrame()
+     presInfo.pSwapchains = &swapChain;
+     presInfo.pImageIndices = &currentImage;
+     presInfo.waitSemaphoreCount = 1;
+-    presInfo.pWaitSemaphores = gfxQueueFamilyIdx == presQueueFamilyIdx ? &frame.drawSem : &frame.presTransSem;
++    presInfo.pWaitSemaphores = gfxQueueFamilyIdx == presQueueFamilyIdx ? &image.drawSem : &image.presTransSem;
+ 
+     // Do platform-specific WM notification. F.ex. essential on Wayland in
+     // order to circumvent driver frame callbacks
+     inst->presentAboutToBeQueued(q);
+ 
+     err = vkQueuePresentKHR(presQueue, &presInfo);
+-    if (err != VK_SUCCESS) {
+-        if (err == VK_ERROR_OUT_OF_DATE_KHR) {
+-            recreateSwapChain();
+-            q->requestUpdate();
+-            return;
+-        } else if (err != VK_SUBOPTIMAL_KHR) {
+-            if (!checkDeviceLost(err))
+-                qWarning("QVulkanWindow: Failed to present: %d", err);
++    if (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR) {
++        if (checkDeviceLost(err))
+             return;
++        if (err != VK_ERROR_OUT_OF_DATE_KHR)
++            qWarning("QVulkanWindow: Failed to present: %d", err);
++        // The presentation wait is not guaranteed to have been queued.
++        if (err == VK_ERROR_SURFACE_LOST_KHR) {
++            awaitingSurfaceRecreation = true;
++            swapChainRecovery = SwapChainRecovery::SurfaceLost;
++            q->requestUpdate();
++        } else {
++            scheduleSwapChainRetry();
+         }
++        return;
+     }
+ 
+     frame.imageAcquired = false;
+diff --git a/src/gui/vulkan/qvulkanwindow_p.h b/src/gui/vulkan/qvulkanwindow_p.h
+index f90830c2e7350d4086238de869fd6bc97c277c68..236f241ea0b5506b349e3e83fc9ced7d07d10fd8 100644
+--- a/src/gui/vulkan/qvulkanwindow_p.h
++++ b/src/gui/vulkan/qvulkanwindow_p.h
+@@ -11,6 +11,7 @@
+ 
+ #include "qvulkanwindow.h"
+ #include <QtCore/QHash>
++#include <QtCore/qbasictimer.h>
+ #include <private/qwindow_p.h>
+ 
+ //
+@@ -38,7 +39,9 @@ public:
+     void reset();
+     bool createDefaultRenderPass();
+     QSize surfacePixelSize() const;
+-    void recreateSwapChain();
++    bool canRecreateSwapChain() const;
++    bool recreateSwapChain();
++    void scheduleSwapChainRetry();
+     uint32_t chooseTransientImageMemType(VkImage img, uint32_t startIndex);
+     bool createTransientImage(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspectMask,
+                               VkImage *images, VkDeviceMemory *mem, VkImageView *views, int count);
+@@ -109,11 +112,19 @@ public:
+     QSize swapChainImageSize;
+     VkSwapchainKHR swapChain = VK_NULL_HANDLE;
+     bool swapChainSupportsReadBack = false;
++    enum class SwapChainRecovery { None, Recreate, SurfaceLost };
++    SwapChainRecovery swapChainRecovery = SwapChainRecovery::None;
++    bool awaitingSurfaceRecreation = false;
++    static constexpr int initialSwapChainRetryDelayMs = 250;
++    QBasicTimer swapChainRetryTimer;
++    int swapChainRetryDelayMs = initialSwapChainRetryDelayMs;
+ 
+     struct ImageResources {
+         VkImage image = VK_NULL_HANDLE;
+         VkImageView imageView = VK_NULL_HANDLE;
+         VkFramebuffer fb = VK_NULL_HANDLE;
++        VkSemaphore drawSem = VK_NULL_HANDLE;
++        VkSemaphore presTransSem = VK_NULL_HANDLE;
+         VkCommandBuffer presTransCmdBuf = VK_NULL_HANDLE;
+         VkImage msaaImage = VK_NULL_HANDLE;
+         VkImageView msaaImageView = VK_NULL_HANDLE;
+@@ -125,8 +136,6 @@ public:
+ 
+     struct FrameResources {
+         VkSemaphore imageSem = VK_NULL_HANDLE;
+-        VkSemaphore drawSem = VK_NULL_HANDLE;
+-        VkSemaphore presTransSem = VK_NULL_HANDLE;
+         VkFence cmdFence = VK_NULL_HANDLE;
+         VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+         bool imageAcquired = false;

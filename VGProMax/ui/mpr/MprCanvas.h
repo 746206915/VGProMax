@@ -1,0 +1,157 @@
+#pragma once
+
+#include <QColor>
+#include <QImage>
+#include <QMutex>
+#include <QPointF>
+#include <QSize>
+#include <QString>
+#include <QVulkanWindow>
+
+#include "../../imaging/ScalarType.h"
+#include "MprCanvasFit.h"
+#include "../reconstruction/ReconstructionRoiGeometry.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+
+class QMouseEvent;
+class QWheelEvent;
+
+class MprCanvas final : public QVulkanWindow {
+public:
+    explicit MprCanvas(QColor accent, QVulkanInstance* instance);
+    ~MprCanvas() override;
+
+    // Moves ownership of a tightly packed UInt16 or Float32 slice into the
+    // canvas, with square pixels (including resampled VolumeSlice output).
+    // An empty slice clears the display.
+    void setSlice(vg::imaging::SliceBuffer slice);
+    // Only supply spacing for sources with trustworthy column/row calibration.
+    // An invalid pair falls back to square pixels; it doesn't affect sampling.
+    void setSlice(vg::imaging::SliceBuffer slice, double pixelSpacingX, double pixelSpacingY);
+    // WL (center) first, WW (positive width) second, in source scalar units;
+    // not min/max. Updating these fragment parameters does not upload a slice.
+    void setWindowLevel(float level, float width);
+    void setWindowEndpoints(float low, float high);
+    // Legacy source-compatibility only. QImage is not accepted as MPR input.
+    void setImage(QImage image);
+
+    // On the GUI thread; off by default (e.g. projection preview). Enables MPR gestures.
+    void setWheelZoomEnabled(bool enabled);
+    // Call before the first non-empty slice of a different volume if the
+    // caller does not clear first. Resets the pan and zoom, not the MPR plane.
+    // Ordinary slice updates preserve both pan and zoom.
+    void resetZoomToFit();
+
+    struct RightDragEvent {
+        enum class Phase { Begin, Update, End };
+        Phase phase = Phase::Begin;
+        QPointF previousPosition;
+        QPointF position;     // QWindow-local logical pixels, +x right, +y down.
+        QPointF previousUv;   // Both UVs use the same current view transform.
+        QPointF uv;           // Display-image UV after pan/zoom: (0,0) top-left,
+                              // (1,1) bottom-right. Not clamped during drag.
+                              // Texture sampling uses (u, 1-v).
+        QPointF viewportDelta; // Step displacement / whole viewport size, +y down.
+        bool canceled = false; // True on End if the mouse capture/view was lost.
+    };
+    using RightDragHandler = std::function<void(const RightDragEvent&)>;
+    // GUI-thread callback. An empty handler disables right dragging.
+    void setRightDragHandler(RightDragHandler handler);
+
+    struct CenterDragEvent {
+        enum class Phase { Begin, Update, End, Cancel };
+        Phase phase = Phase::Begin;
+        QPointF previousPosition;
+        QPointF position;   // QWindow-local logical pixels.
+        QPointF previousUv;
+        QPointF uv;         // Display UV, +x right/+y down; not clamped.
+        QPointF uvDelta;    // uv - previousUv, using the same current view transform.
+        Qt::MouseButton button = Qt::NoButton;
+    };
+    using CenterDragHandler = std::function<void(const CenterDragEvent&)>;
+    // GUI-thread callback. An enabled MPR can start this gesture within 8
+    // logical pixels of a visible crossing of two bound lines. The initial
+    // press locks its type; an empty handler leaves the usual action per button.
+    void setCenterDragHandler(CenterDragHandler handler);
+    void setCenterDragButton(Qt::MouseButton button);
+
+    struct CrosshairOverlay {
+        QPointF centerUv;                 // Same top-down display UV as RightDragEvent.
+        QPointF firstDirectionUv{1, 0};   // Direction vectors in that UV space.
+        QPointF secondDirectionUv{0, 1};  // Magnitude ignored; zero hides that line.
+        QColor firstColor{};              // RGB assigned by the other plane's identity.
+        QColor secondColor{};             // Invalid QColor means unbound/hidden.
+    };
+    // Colors aren't tied to the slot index. Lines are clipped to the visible image.
+    // nullopt hides both; clearing the slice also discards the overlay.
+    void setCrosshairOverlay(std::optional<CrosshairOverlay> overlay);
+
+    void setReconstructionRoiOverlay(std::optional<vg::reconstruction_roi::SliceOutline> outline);
+
+    QVulkanWindowRenderer* createRenderer() override;
+    void setVulkanFailureHandler(std::function<void(const QString&)> handler);
+    void dispatchVulkanFailure(const QString& reason);
+
+protected:
+    bool event(QEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+
+private:
+    friend class MprCanvasRenderer;
+
+    struct View {
+        double zoom = 1.0; // Relative to the aspect-preserving fit.
+        QPointF centerUv{0.5, 0.5}; // Image coordinate at framebuffer center.
+    };
+    struct InputViewport {
+        QSize framebuffer;
+        vg::mpr_display::ImageRect fit;
+        double maxZoom = 1.0;
+    };
+    struct DragCoordinates {
+        QPointF previousUv;
+        QPointF uv;
+        QPointF viewportDelta;
+    };
+
+    void requestSliceRedraw();
+    bool updateDrag(QPointF position);
+    void endDrag(QPointF position, bool canceled);
+    std::optional<DragCoordinates> dragCoordinates(QPointF from, QPointF to, bool requireCenterHit);
+    std::optional<RightDragEvent> rightDragStep(RightDragEvent::Phase phase, QPointF from, QPointF to);
+    std::optional<CenterDragEvent> centerDragStep(CenterDragEvent::Phase phase, QPointF from, QPointF to,
+                                                 Qt::MouseButton button);
+
+    QColor accent_;
+    std::function<void(const QString&)> failureHandler_;
+    mutable QMutex sliceMutex_;
+    vg::imaging::SliceBuffer slice_;
+    vg::mpr_display::PixelSpacing slicePixelSpacing_;
+    float windowCenter_ = 0.0f;
+    float windowWidth_ = 1.0f;
+    std::array<float, 4> endpointWindow_{};
+    std::uint64_t sliceGeneration_ = 0;
+    bool wheelZoomEnabled_ = false;
+    View view_;
+    InputViewport inputViewport_;
+    std::optional<CrosshairOverlay> crosshair_;
+    std::optional<vg::reconstruction_roi::SliceOutline> reconstructionRoi_;
+
+    // Native input and the callback are accessed only on the GUI thread.
+    RightDragHandler rightDragHandler_;
+    CenterDragHandler centerDragHandler_;
+    Qt::MouseButton centerDragButton_ = Qt::LeftButton;
+    Qt::MouseButton dragButton_ = Qt::NoButton;
+    bool dragCenter_ = false;
+    QPointF dragPosition_;
+    QPointF dragUv_;
+    bool mouseGrabbed_ = false;
+};

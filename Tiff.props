@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <VGProMaxDepsRoot Condition="'$(VGProMaxDepsRoot)' == '' and '$(VGProMax_DEPS)' != ''">$(VGProMax_DEPS)</VGProMaxDepsRoot>
+    <VGProMaxDepsRoot Condition="'$(VGProMaxDepsRoot)' == ''">$(LOCALAPPDATA)/VGProMax/external</VGProMaxDepsRoot>
+    <VGProMaxTiffInstallDir>$(VGProMaxDepsRoot)/install/libtiff/$(Platform)/$(Configuration)</VGProMaxTiffInstallDir>
+    <VGProMaxJsonIncludeDir>$(VGProMaxDepsRoot)/sources/nlohmann-json/single_include</VGProMaxJsonIncludeDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(VGProMaxTiffInstallDir)/include;$(VGProMaxJsonIncludeDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(VGProMaxTiffInstallDir)/lib/tiff.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

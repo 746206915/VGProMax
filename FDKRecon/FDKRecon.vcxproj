@@ -11,6 +11,7 @@
     <RootNamespace>FDKRecon</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ReconEnableCuda Condition="'$(ReconEnableCuda)' == ''">true</ReconEnableCuda>
+    <ReconEnableVulkan Condition="'$(ReconEnableVulkan)' == ''">false</ReconEnableVulkan>
     <CudaVersion Condition="'$(CudaVersion)' == ''">13.5</CudaVersion>
     <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
     <CudaToolkitDir>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))</CudaToolkitDir>
@@ -29,7 +30,7 @@
   <ImportGroup Label="ExtensionSettings">
     <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).props" Condition="'$(ReconEnableCuda)' == 'true'" />
   </ImportGroup>
-  <ImportGroup Label="PropertySheets"><Import Project="..\VGPro.props" /></ImportGroup>
+  <ImportGroup Label="PropertySheets"><Import Project="..\VGProMax.props" /></ImportGroup>
   <PropertyGroup><TargetName>FDKRecon</TargetName></PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -41,6 +42,16 @@
       <ImportLibrary>$(OutDir)$(TargetName).lib</ImportLibrary>
       <AdditionalDependencies>kernel32.lib</AdditionalDependencies>
     </Link>
+  </ItemDefinitionGroup>
+  <!-- Private validation switch; the default path uses the shorter detector-sized FFT. -->
+  <ItemDefinitionGroup Condition="'$(FDKReconLegacyFftPadding)' == 'true'">
+    <ClCompile><PreprocessorDefinitions>FDKRECON_LEGACY_FFT_PADDING;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(ReconEnableVulkan)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>FDKRECON_HAS_VULKAN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(ReconEnableCuda)' == 'true'">
     <ClCompile><PreprocessorDefinitions>FDKRECON_HAS_CUDA=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
@@ -69,7 +80,7 @@
     </CudaCompile>
     <Link>
       <!-- 覆盖 CUDA 默认的动态 cudart.lib，保证运行时只需一个重建 DLL。 -->
-      <AdditionalDependencies>cudart_static.lib;kernel32.lib;user32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>cufft.lib;cudart_static.lib;kernel32.lib;user32.lib;advapi32.lib</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -80,9 +91,29 @@
     <ClCompile Include="core\ReconApi.cpp" />
     <ClCompile Include="core\ReconGeometry.cpp" />
   </ItemGroup>
+  <ItemGroup Condition="'$(ReconEnableVulkan)' == 'true'">
+    <ClInclude Include="vulkan\ReconVulkanBackprojector.h" />
+    <ClCompile Include="vulkan\ReconVulkanBackprojector.cpp" />
+    <CustomBuild Include="vulkan\ReconBackproject.comp">
+      <Message>Compiling FDK Vulkan backprojection shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.0 -O -mfmt=c -o "$(IntDir)ReconBackprojectSpirv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)ReconBackprojectSpirv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
+  </ItemGroup>
   <ItemGroup Condition="'$(ReconEnableCuda)' == 'true'"><CudaCompile Include="cuda\ReconCuda.cu" /></ItemGroup>
+  <Target Name="CheckFdkVulkanSdk" BeforeTargets="CustomBuild;ClCompile" Condition="'$(ReconEnableVulkan)' == 'true'">
+    <Error Condition="!Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h') Or !Exists('$(VULKAN_SDK)\Bin\glslc.exe')"
+           Text="ReconEnableVulkan requires VULKAN_SDK to point to an SDK with headers and glslc.exe." />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).targets" Condition="'$(ReconEnableCuda)' == 'true'" />
   </ImportGroup>
+  <Target Name="DeployFdkCudaRuntime" AfterTargets="Build" Condition="'$(ReconEnableCuda)' == 'true'">
+    <Error Condition="!Exists('$(CudaToolkitDir)bin\x64\cufft64_12.dll')"
+           Text="CUDA FDKRecon requires cufft64_12.dll from CUDA Toolkit $(CudaVersion)." />
+    <Copy SourceFiles="$(CudaToolkitDir)bin\x64\cufft64_12.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

@@ -31,7 +31,7 @@ struct ReconParam
 
     float PxSize = 0.0f; // 探测器列方向像素间距，毫米。
     float PySize = 0.0f; // 探测器行方向像素间距，毫米。
-    int DataType = 0;    // 输出：0 为单精度浮点数，1 为无符号十六位整数。
+    int DataType = 0;    // 输出：0 为 Float32，1 为自动窗 UInt16 灰度量化。
 
     // 围绕体数据中心的重建网格。
     unsigned int Rxn = 0; // X 方向体素数，必须大于零。
@@ -46,14 +46,19 @@ struct ReconParam
     float VoxelxRotate = 0.0f; // 网格绕体心、名义 X 轴旋转，度，与转轴倾斜独立。
     float VoxelyRotate = 0.0f; // 网格绕体心、名义 Y 轴旋转，度。
     float VoxelzRotate = 0.0f; // 网格绕体心、名义 Z 轴旋转，度。
-    int deviceId = 0; // CUDA 设备索引，CPU 时忽略。
+    int deviceId = 0; // CUDA ordinal 或显式 Vulkan 物理设备枚举索引，CPU 时忽略。
 };
 #pragma pack(pop)
 
 #if defined(_WIN32)
 #define RECON_CALL __stdcall
 #if defined(FDKRECON_EXPORTS)
+#if defined(_MSC_VER) && defined(_M_X64)
+// ReconApi.cpp assigns stable export ordinals for the Windows x64 DLL.
+#define RECON_API
+#else
 #define RECON_API __declspec(dllexport)
+#endif
 #else
 #define RECON_API __declspec(dllimport)
 #endif
@@ -67,13 +72,29 @@ typedef struct ReconContext* ReconHandle;
 enum ReconResult {
     RECON_SUCCESS = 0,          // 操作成功。
     RECON_INVALID_ARGUMENT = 1, // 参数为空、数值非法或几何退化。
-    RECON_OUT_OF_MEMORY = 2,    // 主机内存分配失败。
-    RECON_BUFFER_TOO_SMALL = 3, // 保留的错误码；当前接口不检查调用方缓冲区容量。
+    RECON_OUT_OF_MEMORY = 2,    // 主机或 Vulkan 设备内存分配失败。
+    RECON_BUFFER_TOO_SMALL = 3, // 后端预检的设备名缓冲区过小；体数据复制接口不检查容量。
     RECON_INPUT_ERROR = 4,      // 保留的旧输入错误码。
     RECON_CANCELLED = 5,        // 任务被取消。
     RECON_CUDA_ERROR = 6,       // 显卡、CUDA 执行或构建支持不可用。
     RECON_BUSY = 7,             // 同一句柄已有重建任务正在运行。
-    RECON_INTERNAL_ERROR = 8    // 内部处理出现异常。
+    RECON_INTERNAL_ERROR = 8,   // 内部处理出现异常。
+    RECON_BACKEND_UNAVAILABLE = 9 // 请求的后端不可探测、初始化或安全执行。
+};
+
+// 后端选择策略。RECON_BACKEND_NONE 仅表示创建/执行失败时没有实际后端。
+enum ReconBackend {
+    RECON_BACKEND_NONE = -1,
+    RECON_BACKEND_AUTOMATIC = 0,
+    RECON_BACKEND_CUDA = 1,
+    RECON_BACKEND_VULKAN_COMPUTE = 2,
+    RECON_BACKEND_CPU = 3
+};
+
+// Stable ABI values for ReconParam::DataType. Keep the numeric values unchanged.
+enum ReconDataType {
+    RECON_DATA_FLOAT32 = 0,
+    RECON_DATA_UINT16 = 1
 };
 
 extern "C" {
@@ -88,18 +109,69 @@ extern "C" {
 RECON_API ReconResult RECON_CALL Recon_Create(
     const ReconParam* param, bool useCuda, ReconHandle* outHandle);
 /**
- * @brief 同步重建连续存放的全部投影；校验指针后清空上一轮状态，返回时任务已结束。
+ * @brief 按指定策略创建重建任务。
+ * @param[in] backend Automatic 优先指定 CUDA ordinal；仅确认不存在受支持的 CUDA 硬件时选 CPU
+ *                     （无 NVIDIA GPU/计算加速器，或所有物理候选已核实低于本构建的最低算力）。
+ *                     CUDA 不可用但硬件可能存在、设备被屏蔽、初始化或资源失败均不回退。
+ *                     不替换调用方指定的 CUDA ordinal；无硬件时仅默认 deviceId=0 允许选 CPU。
+ *                     CUDA 驻留约束由调用方通过 Recon_RequireDeviceOutput 启用，与选择策略独立。
+ *                     显式 Vulkan Compute 需启用该构建选项并指定可用 Vulkan 物理设备。
+ *                     Automatic 只考虑 CUDA 和 CPU。
+ * @return 成功时句柄已固定实际后端；Automatic 选 CPU 时可查询原因。失败时不返回句柄。
+ */
+RECON_API ReconResult RECON_CALL Recon_CreateWithBackend(
+    const ReconParam* param, ReconBackend backend, ReconHandle* outHandle);
+/**
+ * @brief 预检设备可见性、CUDA 内核或 Vulkan compute pipeline 的可加载性。
+ *        可初始化计算设备，不分配重建体或验证体参数及后续可驻留性。
+ * @param[in] requested 与创建相同的后端枚举；deviceId 为 CUDA runtime ordinal 或显式 Vulkan 物理设备枚举索引。
+ * @param[out] selected 必需；失败置 RECON_BACKEND_NONE。成功时使用传入的设备索引，CPU 忽略该参数。
+ * @param[out] deviceName 可选；不需要时传 nullptr/0，否则接收以 NUL 结尾的 UTF-8 名称（CPU 为 "CPU"），
+ *                       256 字节足够。
+ *                       缓冲区太小返回 RECON_BUFFER_TOO_SMALL，不截断；失败时清空可写缓冲区。
+ * @return 使用返回码和 selected 枚举控制流程；失败或 Auto 选 CPU 时，同线程立即复制
+ *         Recon_GetLastError(nullptr) 的 UTF-8 诊断（最多 1023 字节，不含 NUL）。文本仅供显示。
+ *         预检不是资源保证，创建后以 Recon_GetSelectedBackend 为实际结果。
+ */
+RECON_API ReconResult RECON_CALL Recon_ProbeBackend(
+    ReconBackend requested, int deviceId, ReconBackend* selected, char* deviceName, size_t nameCapacity);
+/**
+ * @brief 要求此句柄仅生成完整、连续驻留 CUDA 设备的 Float32 或 UInt16 体，不允许主机整卷输出。
+ *        Float32 要求整卷累加缓冲能连续驻留。UInt16 先对全体积采样估计自动窗，再重放投影，
+ *        逐 Z 块转换并写入预先分配的连续 UInt16 输出，因此允许 Z 分块。
+ *        在首次 Recon_Run / Recon_PushProjections 之前调用；建议先显式以 RECON_BACKEND_CUDA 创建，
+ *        并且仅在本函数成功后才启动重建。不会更改已选后端，也不会尝试回退。
+ * @return 支持当前设备计划时返回 RECON_SUCCESS。非 CUDA，或 Float32 需分 Z 块时返回
+ *         RECON_BACKEND_UNAVAILABLE；此时约束仍已锁存，调用方应读取错误并放弃该句柄。
+ *         竞争同一句柄时可返回 RECON_BUSY；首个 Run / Push 已取得运行锁（即使后来失败）或
+ *         句柄为空时返回 RECON_INVALID_ARGUMENT。这两种返回不新设约束。
+ * @note 约束与句柄同寿命，不会被 Recon_Reset 撤销；重建入口再次验证设备计划，
+ *       Recon_GetOutput / Recon_CopyOutput 会拒绝整卷主机访问。UInt16 驻留输出只支持 Recon_Run，
+ *       不支持逐批 Recon_PushProjections。选择 Automatic 不会自动启用约束。
+ */
+RECON_API ReconResult RECON_CALL Recon_RequireDeviceOutput(ReconHandle handle);
+/** @brief 查询创建时请求的后端；无效句柄返回 RECON_BACKEND_NONE。 */
+RECON_API ReconBackend RECON_CALL Recon_GetRequestedBackend(ReconHandle handle);
+/** @brief 查询实际已选中的可执行后端；无效句柄返回 RECON_BACKEND_NONE。 */
+RECON_API ReconBackend RECON_CALL Recon_GetSelectedBackend(ReconHandle handle);
+/**
+ * @brief 查询 Automatic 的回退原因；成功选择首选后端或强制模式时通常为空字符串。
+ *        返回的字符串由库持有，仅在下一次操作或销毁前有效。
+ */
+RECON_API const char* RECON_CALL Recon_GetBackendFallbackReason(ReconHandle handle);
+/** @brief 查询当前运行进度 [0,1]；失败时返回已完成比例，完成时返回 1，无效句柄返回 0。 */
+RECON_API float RECON_CALL Recon_GetProgress(ReconHandle handle);
+/**
+ * @brief 同步重建连续存放的全部投影；结果由句柄持有，之后可按需访问或复制。
  * @param[in] handle 已创建且未销毁的重建句柄；同一句柄不允许并发或重入运行。
  * @param[in] projections 无符号十六位强度投影首地址，不可为空；按帧、行、列连续排列，列最快。
  *                       调用方须提供至少 ImageQuantity*ImageHeight*ImageWidth 个元素，
  *                       调用期间保持有效且不修改，不要求调用方预先取负对数。
- * @param[out] output 调用方分配的输出缓冲区，不可为空，不得与输入重叠；DataType=0 时按 float 解释，
- *                    DataType=1 时按 uint16_t 解释；须容纳至少 Rxn*Ryn*Rzn 个对应类型的元素，
- *                    体素按 X 最快、Z 最慢排列。输入与输出的实际内存容量由调用方保证。
- * @return 成功返回 RECON_SUCCESS；失败或取消时不得将输出视为完整重建结果。
+ * @return 成功返回 RECON_SUCCESS；失败或取消时结果不可用。成功结果在 Recon_Run、Recon_Reset 或
+ *         Recon_Destroy 后失效。
  */
 RECON_API ReconResult RECON_CALL Recon_Run(
-    ReconHandle handle, const uint16_t* projections, void* output);
+    ReconHandle handle, const uint16_t* projections);
 /**
  * @brief 按扫描顺序推入一帧或连续多帧投影，返回时本批已完成滤波和整卷累加，可复用输入内存。
  * @param[in] handle 已创建且未销毁的重建句柄；自动从上批末尾继续，同一句柄不可并发调用。
@@ -110,21 +182,61 @@ RECON_API ReconResult RECON_CALL Recon_Run(
  *                      帧角度由累计帧号和均匀扫描参数推算；每张投影仅需推入一次。
  * @return 成功返回 RECON_SUCCESS，表示本批已累加；累计达到 ImageQuantity 才是完整扫描。
  *         非法指针或数量不改变已接收状态；取消或执行失败使本轮失效，须清空后重新推入。
+ *         继续推入会更新当前结果，之前取得的主机结果指针不应继续使用。
  */
 RECON_API ReconResult RECON_CALL Recon_PushProjections(
     ReconHandle handle, const uint16_t* projections, unsigned int imageCount);
 /**
- * @brief 同步复制当前累计体数据；不结束本轮、不清空累加器，可在两批推入之间读取预览。
+ * @brief 获取当前累计体数据的主机只读指针；需要时在首次获取时生成并缓存输出。
  * @param[in] handle 已至少成功推入一帧或完成 Recon_Run 的有效句柄；同一句柄不可并发调用。
  *                   不足 ImageQuantity 帧时输出为部分角度结果，仍使用整次扫描的角步距和重建尺度。
- * @param[out] output 调用方分配的输出缓冲区，不可为空；须容纳 Rxn*Ryn*Rzn 个对应类型的元素，
- *                    实际容量由调用方保证。DataType=0 为 float，DataType=1 为 uint16_t，X 最快、Z 最慢。
- *                    无符号十六位输出每次按当前整卷估计自动灰度窗，预览窗可能随新增投影变化。
- * @return 成功返回 RECON_SUCCESS；未推入任何帧或本轮失效时返回错误，失败输出不得作为完整结果。
+ * @param[out] output 接收只读体数据指针，不可为空；Float32 为 float，UInt16 为 uint16_t，
+ *                    X 最快、Z 最慢。指针由句柄持有，在继续推入投影、Recon_Run、Recon_Reset 或
+ *                    Recon_Destroy 后失效。
+ * @return 成功返回 RECON_SUCCESS；未推入任何帧或本轮失效时返回错误。
+ *         锁存仅设备约束后返回 RECON_BACKEND_UNAVAILABLE，不分配输出，并将 *output 置为 nullptr。
  */
-RECON_API ReconResult RECON_CALL Recon_GetOutput(ReconHandle handle, void* output);
+RECON_API ReconResult RECON_CALL Recon_GetOutput(ReconHandle handle, const void** output);
 /**
- * @brief 清空累计体数据、帧号和取消状态，开始下一轮；保留创建时的参数和 CPU/CUDA 选择。
+ * @brief 将当前累计体数据复制到调用方缓冲区，供调用方自行管理结果生命周期。
+ * @param[in] handle 已至少成功推入一帧或完成 Recon_Run 的有效句柄。
+ * @param[out] output 调用方分配的缓冲区，须容纳 Rxn*Ryn*Rzn 个 DataType 对应元素；X 最快、Z 最慢。
+ * @return 成功返回 RECON_SUCCESS；未推入帧、无效状态或参数错误时返回相应错误码。
+ *         读回过程中取消或执行失败时，调用方缓冲区内容无效。
+ *         锁存仅设备约束后返回 RECON_BACKEND_UNAVAILABLE，不写入调用方缓冲区。
+ */
+RECON_API ReconResult RECON_CALL Recon_CopyOutput(ReconHandle handle, void* output);
+/**
+ * @brief 获取完整 CUDA 体数据的只读设备指针，供同一 CUDA 设备上的切片内核直接读取。
+ * @param[in] handle 已完成全部投影的 CUDA 重建句柄；指针类型由创建参数 DataType 决定，
+ *                   Float32 为 float*，UInt16 为 uint16_t*。
+ * @param[out] output 接收设备指针；需与重建使用同一 CUDA 设备，指针在继续推入、Recon_Run、
+ *                    Recon_Reset 或销毁句柄后失效。
+ * @return 连续体数据无法完整驻留显存、未使用 CUDA 或重建未完成时返回错误。
+ *         检测到本轮已取消时返回 RECON_CANCELLED，并将 *output 置为 nullptr。
+ */
+RECON_API ReconResult RECON_CALL Recon_GetDeviceOutput(ReconHandle handle, const void** output);
+/**
+ * @brief 获取 CUDA 设备输出并同时返回其标量类型和字节长度。
+ * @param[out] output 设备指针接收地址，必需。
+ * @param[out] dataType 可选，接收 RECON_DATA_FLOAT32 或 RECON_DATA_UINT16。
+ * @param[out] byteLength 可选，接收完整输出体所占字节数。
+ * @return 与 Recon_GetDeviceOutput 相同。
+ */
+RECON_API ReconResult RECON_CALL Recon_GetDeviceOutputInfo(
+    ReconHandle handle, const void** output, ReconDataType* dataType, size_t* byteLength);
+/**
+ * @brief 将完整、连续驻留 CUDA 的 Float32 重建结果在设备端转换为自动窗 UInt16。
+ *        转换窗沿用全体积最多 1<<20 个均匀样本估计的 P99.9 窗，映射到 [0,65535]。
+ *        成功后 Recon_GetDeviceOutput[Info] 返回 UInt16 指针和 2N 字节输出；句柄持有该输出。
+ * @param[in] handle 已通过 Recon_RequireDeviceOutput 并成功完成 Float32 Recon_Run 的 CUDA 句柄。
+ * @return 需要同时驻留 FP32 源体和 UInt16 目标，峰值约为 6N 字节加重建工作区及自动窗样本缓冲。
+ *         整卷 FP32 无法连续驻留时请使用 RECON_DATA_UINT16 的原生 Z 分块重建路径。
+ *         转换期间或输出失败时不会发布部分 UInt16 结果；取消、重置、再次 Run 或销毁句柄后指针失效。
+ */
+RECON_API ReconResult RECON_CALL Recon_ConvertDeviceOutputToUInt16(ReconHandle handle);
+/**
+ * @brief 清空累计体数据、帧号和取消状态，开始下一轮；保留创建参数、后端及仅设备约束。
  * @param[in] handle 要重置的有效句柄，不可为空；须等待正在运行的函数返回，不可与同句柄操作并发。
  * @return 成功返回 RECON_SUCCESS；正在运行返回 RECON_BUSY。清空后下一批从第零帧开始。
  */
@@ -138,7 +250,7 @@ RECON_API ReconResult RECON_CALL Recon_Reset(ReconHandle handle);
 RECON_API void RECON_CALL Recon_Cancel(ReconHandle handle);
 /**
  * @brief 查询最近一次错误或成功后的提示信息；不得在该句柄运行期间并发读取。
- * @param[in] handle 有效句柄；nullptr 时读取当前线程最近一次创建任务的错误信息。
+ * @param[in] handle 有效句柄；nullptr 时读取当前线程最近一次创建任务或后端预检的诊断信息。
  * @return 库持有的只读字符串，不得释放；下一次操作或销毁可能使该指针失效，需长期保存时自行复制。
  *         成功时可能包含自动灰度窗等提示，应以函数返回的 ReconResult 判断是否失败。
  */

@@ -1,51 +1,123 @@
-# VGPro
+# VGProMax
 
-`VGPro.slnx` 是解决方案入口，重建功能由独立的 C++ DLL 工程 `FDKRecon` 提供。
-当前解决方案仅包含重建模块，后续应用或其他模块可作为独立工程加入。
+VGProMax 是面向 Windows x64 的影像重建与 MPR 工作站。桌面界面使用 Qt Widgets，视口使用 Vulkan；重建由独立的 C++ DLL `FDKRecon` 提供。应用使用 Visual Studio/MSBuild；外部 libtiff 使用 CMake 构建。
 
 ```text
-VGPro/
-├── VGPro.slnx                  # Visual Studio 解决方案
-├── VGPro.props                 # 公共 C++ 编译设置和输出目录
-├── FDKRecon/
-│   ├── FDKRecon.vcxproj        # 重建 DLL 工程
-│   ├── FDKRecon.vcxproj.filters
-│   ├── include/ReconApi.h      # 唯一公开接口
-│   ├── core/                   # CPU 重建、几何和内部 CUDA 接口
-│   └── cuda/ReconCuda.cu       # CUDA 实现，链接在同一个 DLL 内
-└── x64/
-    ├── Debug/                  # FDKRecon.dll、FDKRecon.lib、FDKRecon.pdb
-    ├── Release/
-    ├── cpu-only/               # 禁用 CUDA 时的独立输出目录
-    └── obj/FDKRecon/           # 模块中间文件
+VGProMax/
+├── VGProMax.slnx               # Visual Studio 解决方案
+├── VGProMax.props              # 公共 C++ 编译设置和输出目录
+├── Tiff.props                  # 外部 libtiff 和 JSON 依赖路径
+├── FDKRecon/                   # 重建 DLL
+├── IterativeRecon/             # CUDA 迭代重建 DLL
+├── AutoSliceLocator/           # 可选自动定位切片算法 DLL
+├── scripts/                    # 依赖、Qt运行库、源码快照、发布与模块边界脚本
+├── VGProMax/                   # Qt 桌面应用
+│   ├── app/                    # 应用入口和运行时会话
+│   ├── imaging/                # 影像导入与体数据
+│   ├── mpr/                    # MPR 状态和切片逻辑
+│   ├── recon/                  # 重建任务
+│   └── ui/                     # 按界面职责组织的组件
+│       ├── main/               # 主窗装配
+│       ├── import/             # 导入对话框和拖放
+│       ├── reconstruction/     # 重建面板、控制器和 ROI
+│       ├── calibration/        # 几何标定页面
+│       ├── mpr/                # MPR 视图和着色器
+│       ├── volume3d/           # 3D 视图和 CUDA 互操作
+│       └── widgets/            # 直方图、灰度和通用控件
+└── x64/                        # 生成的构建输出
 ```
 
 ## 构建
 
-使用 Visual Studio 2026 的 C++ 工具集 `v145`、Windows SDK 和 CUDA 13.5。
-打开 `VGPro.slnx`，选择 `Debug|x64` 或 `Release|x64`，生成解决方案即可。
-也可在 Visual Studio 开发者命令提示符中运行：
+以下工具和系统 SDK 需要预先安装，不由依赖脚本下载：
+
+- 安装 Visual Studio 2026（18.x）的 C++ 桌面开发组件、`v145` x64 工具集及 Windows SDK。
+- 安装 Qt 6.12.1 MSVC x64 和 Visual Studio 的 Qt VS Tools 扩展。若工程内的 QtMsBuild 默认路径与本机不符，将环境变量 `QtMsBuild` 设为扩展中包含 `qt_defaults.props` 和 `qt.targets` 的目录（在启动 Visual Studio 前设置），或在命令行传入 `/p:QtMsBuild="<QtMSBuild 目录>"`。Qt SDK 默认路径为 `C:\Qt\6.12.1\msvc2022_64`；命令行可用 `/p:QtInstall="<Qt SDK 目录>"` 覆盖。参见 [Qt 官方包仓库](https://download.qt.io/online/qtsdkrepository/)。
+- 安装 Vulkan SDK 并确认 `VULKAN_SDK` 指向其安装目录。即使只构建 CPU 重建，桌面应用仍使用 Vulkan 渲染。参见 [Khronos Vulkan 工具](https://www.vulkan.org/tools) 和 [LunarG Vulkan SDK 下载](https://vulkan.lunarg.com/sdk/home#windows)。
+- 默认启用 CUDA 重建，需要带 Visual Studio 集成文件的 CUDA Toolkit 13.5；只构建 CPU 重建时无需安装 CUDA。参见 [NVIDIA CUDA Toolkit 下载归档](https://developer.nvidia.com/cuda-toolkit-archive)。
+
+### 准备外部依赖
+
+依赖脚本只从官方上游获取 [libtiff v4.7.2](https://gitlab.com/libtiff/libtiff/-/tags/v4.7.2) 和 [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)。脚本校验固定的 Git commit，不使用 vcpkg，也不把第三方源码或构建产物放入仓库。
+
+默认缓存根目录为 `%LOCALAPPDATA%\VGProMax\external`；如需换位置，将 `VGProMax_DEPS` 设为仓库外的绝对路径。尚无匹配的外部依赖时，先安装 Git 和支持 `Visual Studio 18 2026` 生成器的 CMake（4.2 或更新版本，可用 Visual Studio 随附的 CMake），再从仓库根目录对所需配置执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDependencies.ps1 -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDependencies.ps1 -Configuration Debug
+```
+
+缓存根目录下的布局如下：
+
+| 路径 | 用途 |
+| --- | --- |
+| `sources/libtiff/`、`sources/nlohmann-json/` | 两个配置共用的上游源码缓存 |
+| `build/libtiff/x64/<配置>/` | libtiff 的 CMake 构建目录 |
+| `install/libtiff/x64/<配置>/` | libtiff 安装目录，包含 `include/tiffio.h` 和静态库 `lib/tiff.lib` |
+
+首次准备完成后，MSBuild 直接使用匹配配置的外部 libtiff 安装及 `sources/nlohmann-json/single_include`，不重新下载或编译依赖。已有符合该布局的依赖可直接复用；libtiff 需匹配 `v145`、x64 和 `/MT`。
+
+默认构建支持无压缩、LZW 和 PackBits TIFF。Deflate（含 Adobe Deflate）在导入白名单中，但仅当所用 libtiff 编入了对应解码器时才可用；默认脚本未启用该解码器。
+
+### 生成解决方案
+
+准备好对应配置的依赖后，打开 `VGProMax.slnx`，选择 `Debug|x64` 或 `Release|x64` 并生成。也可在 Visual Studio 开发者命令提示符中运行：
 
 ```bat
-msbuild VGPro.slnx /m /p:Configuration=Release /p:Platform=x64
+msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64
 ```
+
+桌面应用的 `Debug|x64` 构建生成调试符号，并按 `QtBuildConfig=release` 使用 Qt 的 Release DLL。从命令行运行 Debug 版应用前，将 `QtInstall` 指定目录下的 `bin` 加入当前终端的 `PATH`。
 
 默认包含 CUDA，并静态链接 CUDA 运行库。只编译 CPU 实现时：
 
 ```bat
-msbuild VGPro.slnx /m /p:Configuration=Release /p:Platform=x64 /p:ReconEnableCuda=false
+msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64 /p:ReconEnableCuda=false
 ```
 
-CPU 版本输出到 `x64/cpu-only/Release/`，调用 `Recon_Create` 时使用 `useCuda=false`。
-可通过 `CudaVersion` 和 `CudaToolkitDir` 属性指定其他 CUDA 安装。
+仅 CPU 重建的 Release 产物位于 `x64/cpu-only/Release/`。桌面应用默认通过 `Recon_CreateWithBackend` 请求 `Automatic`。该模式优先使用 CUDA，只有硬件盘点确认没有受支持的 CUDA 设备时才选择 CPU。Vulkan Compute 通过显式后端选择使用。
 
-## 其他工程调用重建模块
+`IterativeRecon` 是独立 CUDA DLL，提供 SIRT、SART、OS-SART 和 CGLS，使用与 FDK 相同的 `ReconParam` 投影及几何约定。该模块要求 `ReconEnableCuda=true`，不生成 CPU 后端。SIRT、SART 和 OS-SART 使用逐射线锥束体素遍历算子，CGLS 使用同一线积分算子及其伴随更新。结果为 Float32 线性衰减系数，单位为 mm⁻¹。通过 `IterReconOptions::algorithm` 选择算法，使用 `iterations` 设置迭代次数和 `relaxation` 设置更新松弛因子。OS-SART 另外使用 `subsetCount` 设置交错角度子集数。CGLS 要求 `relaxation=1`。
 
-在同一解决方案的调用工程中添加对 `FDKRecon/FDKRecon.vcxproj` 的项目引用，
-并把 `$(SolutionDir)FDKRecon\include` 加入头文件搜索路径。
-项目引用负责构建依赖和导入库链接，调用方包含 `ReconApi.h` 即可使用现有 `Recon_*` 接口。
-调用方不要定义 `FDKRECON_EXPORTS`，该宏仅供 DLL 本身导出接口使用。
-部署时将对应配置的 `FDKRecon.dll` 放到调用程序所在目录。
+### 启用 Vulkan Compute FDK
 
-模块调整保留原有参数结构、函数名和调用约定。原来手工链接 `VGPro.lib` 或加载
-`VGPro.dll` 的调用方，需要分别改为 `FDKRecon.lib` 和 `FDKRecon.dll`。
+`ReconEnableVulkan` 默认关闭。安装 Vulkan SDK 并设置 `VULKAN_SDK` 后，可生成不依赖 CUDA 的 Vulkan 构建。
+
+```bat
+msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64 /p:ReconEnableCuda=false /p:ReconEnableVulkan=true
+```
+
+该构建输出到 `x64/vulkan-only/Release/`。同时启用 CUDA 时输出到 `x64/cuda-vulkan/Release/`。
+
+在重建参数的「调试」页，将「重建后端策略」设为「强制 Vulkan Compute」。主窗使用设备索引 `0`。DLL 调用方可通过 `deviceId` 指定 Vulkan 物理设备枚举索引。FDK 在 CPU 完成投影校正和 FFT 滤波，在独立 Vulkan 设备上执行反投影，按需读回结果。DLL 支持 Float32 和 UInt16 主机输出，桌面应用的 Vulkan 入口使用 Float32。设备或执行失败会返回错误。
+
+生产解决方案和发布源码快照均只包含生产项目。本地任意层级的 `tests/` 目录由 Git 忽略。需要运行测试时，可从相应目录单独构建 `.vcxproj`，例如：
+
+```bat
+msbuild VGProMax/tests/mpr/MprCoreTests.vcxproj /m /p:Configuration=Release /p:Platform=x64
+msbuild VGProMax/tests/raw/RawDataTests.vcxproj /m /p:Configuration=Release /p:Platform=x64
+msbuild VGProMax/recon/tests/ReconSmokeTests.vcxproj /m /p:Configuration=Release /p:Platform=x64
+msbuild IterativeRecon/tests/IterativeReconSmokeTests.vcxproj /m /p:Configuration=Release /p:Platform=x64
+```
+
+生成的可执行文件位于 `x64/Release/`。以 `*Tests.exe` 命名的程序可直接运行；`RawDataTests` 需要 `QtInstall\bin` 中的 Qt DLL，`ReconSmokeTests` 需要同目录下的 `FDKRecon.dll`。运行各功能目录提供的 PowerShell 脚本，可按需编译生产源码小样并开启 Vulkan、桌面交互或应用边界检查，例如 `VGProMax/tests/appprojection/Test-AppProjectionInput.ps1`、`VGProMax/tests/volume3d/Test-Volume3DCanvas.ps1` 和 `VGProMax/tests/filedrop/Test-FileDrop.ps1`。Qt 与 Vulkan 桌面测试应在 Visual Studio x64 Developer PowerShell 中运行。
+
+### Qt Vulkan 呈现修复运行库
+
+Qt 6.12.1 `QVulkanWindow` 呈现同步补丁保存在 `scripts/patches/qtbase-6.12.1-qvulkanwindow-present.patch`。在 Visual Studio 2026 x64 Developer PowerShell 中执行下列命令，可将 QtBase 固定版本补丁应用到仓库外的新源码目录，并构建专用 QtGui DLL 和 Windows 平台插件：
+
+```powershell
+.\scripts\Build-QtPresentRuntime.ps1 -OutputDirectory "$env:LOCALAPPDATA\VGProMax\validation\qt-6.12.1-present"
+```
+
+构建脚本校验 QtBase 标签解析出的固定提交和补丁可应用状态。输出的 runtime 目录含 DLL、校验清单以及版本化补丁的来源信息。将 `-QtPresentRuntime <runtime目录>` 传给现有的 `New-WindowsQaRelease.ps1` 参数可发布候选包，windeployqt 部署完成后脚本会验证并覆盖 QtGui 与平台插件，同时把 DLL 来源和 SHA-256 写入运行库来源清单。QtBase 按 [Qt 官方许可说明](https://www.qt.io/licensing/open-source-lgpl-obligations) 分发，QA 包须保留相应许可证文本和源码获取信息。
+
+## 重建模块调用
+
+调用工程可引用 `FDKRecon/FDKRecon.vcxproj`，并将 `FDKRecon/include` 加入头文件搜索路径。项目引用负责构建依赖和导入库链接，调用方包含 `ReconApi.h` 即可使用 `Recon_*` 接口。调用方不要定义 `FDKRECON_EXPORTS`，该宏仅供 DLL 本身导出接口使用。部署时将对应配置的 `FDKRecon.dll` 放到调用程序所在目录。
+
+迭代重建调用工程可引用 `IterativeRecon/IterativeRecon.vcxproj`，并将 `IterativeRecon/include` 与 `FDKRecon/include` 加入头文件路径。包含 `IterativeReconApi.h` 后，在 `ReconParam` 中提供 FDK 风格的输入几何。使用 `IterRecon_ProbeCuda` 检查设备后，以 `IterRecon_Create` 创建所选算法任务，通过 `IterRecon_Run` 执行重建，再使用 `IterRecon_CopyOutput` 复制 Float32 结果。`IterReconOptions` 默认使用 20 次迭代、松弛因子 1.0 和 4 个 OS-SART 子集。CUDA 设备由 `ReconParam::deviceId` 指定，CUDA 设备缺失或初始化失败时 API 返回相应错误，不会运行 CPU 计算。投影帧以最多八帧为一批流送到 GPU，迭代工作区驻留 GPU。输出 Float32 体另在调用进程主机内存中分配。
+
+独立切片 DLL 的接入方式见 [VolumeSlice 调用指南](VolumeSlice/README.md)。
+
+`AutoSliceLocator` 是解决方案中的可选算法 DLL 项目，并依赖 `VolumeSlice`。当前 DLL 仅提供 API 版本和状态文本，自动定位算法尚未实现；VGProMax 应用尚未引用或加载该模块。

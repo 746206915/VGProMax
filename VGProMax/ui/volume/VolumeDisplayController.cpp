@@ -1,0 +1,257 @@
+#include "VolumeDisplayController.h"
+
+#include "../volume3d/Volume3DCanvas.h"
+#include "../widgets/GrayscaleWindowController.h"
+
+#include <QLabel>
+#include <QLoggingCategory>
+#include <QThread>
+#include <QTimer>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <span>
+#include <utility>
+
+namespace vg::ui {
+namespace {
+
+Q_LOGGING_CATEGORY(displayVolumeLifecycle, "vgpromax.volume.lifecycle", QtWarningMsg)
+
+app::VolumeGeometry hostGeometry(const RawVolumeData& data) {
+    return {{data.width, data.height, data.depth}, {data.spacingX, data.spacingY, data.spacingZ},
+            data.pose.centerMm, data.pose.axisX, data.pose.axisY, data.pose.axisZ};
+}
+
+mpr::Vec3d toVector(const std::array<double, 3>& values) {
+    return {values[0], values[1], values[2]};
+}
+
+mpr::VolumeView hostVolumeView(const RawVolumeData& data) {
+    mpr::VolumeView view;
+    view.data = data.bytes.constData();
+    view.byteLength = static_cast<std::size_t>(data.bytes.size());
+    view.sizeX = data.width;
+    view.sizeY = data.height;
+    view.sizeZ = data.depth;
+    view.scalarType = data.type;
+    view.spacingX = data.spacingX;
+    view.spacingY = data.spacingY;
+    view.spacingZ = data.spacingZ;
+    view.center = toVector(data.pose.centerMm);
+    view.axisX = toVector(data.pose.axisX);
+    view.axisY = toVector(data.pose.axisY);
+    view.axisZ = toVector(data.pose.axisZ);
+    return view;
+}
+
+std::optional<gray_sampling::Range> initialSliceRange(const mpr::planner::MprSlices& slices) {
+    // Window the device volume using the delivered slices to avoid a
+    // separate whole-volume readback.
+    double low = std::numeric_limits<double>::infinity();
+    double high = -low;
+    for (const auto& slice : slices.pixels) {
+        for (std::size_t offset = 0; offset < slice.byteSize(); offset += sizeof(float)) {
+            float value;
+            std::memcpy(&value, slice.data() + offset, sizeof(value));
+            if (std::isfinite(value)) {
+                low = std::min(low, static_cast<double>(value));
+                high = std::max(high, static_cast<double>(value));
+            }
+        }
+    }
+    if (!std::isfinite(low)) return std::nullopt;
+    return std::pair{low, high};
+}
+
+std::pair<float, float> displayEndpoints(const std::optional<gray_sampling::Range>& range) {
+    if (!range) return {-0.5f, 0.5f};
+    const auto [low, high] = *range;
+    const float center = static_cast<float>((low + high) * 0.5);
+    const float width = high > low ? static_cast<float>(std::clamp(high - low,
+        static_cast<double>(std::numeric_limits<float>::epsilon()),
+        static_cast<double>(std::numeric_limits<float>::max()))) : 1.0f;
+    float displayLow = center - width * 0.5f;
+    float displayHigh = center + width * 0.5f;
+    if (!(displayHigh > displayLow)) {
+        if (center > 0) displayLow = std::nextafter(center, 0.0f);
+        else displayHigh = std::nextafter(center, std::numeric_limits<float>::max());
+    }
+    return {displayLow, displayHigh};
+}
+
+} // namespace
+
+VolumeDisplayController::VolumeDisplayController(Volume3DCanvas& canvas3D, QWidget& surface3D,
+                                                 QLabel& unavailable3D, QLabel& volumeInfo,
+                                                 GrayscaleWindowController& grayWindow)
+    : canvas3D_(canvas3D), surface3D_(surface3D), unavailable3D_(unavailable3D), volumeInfo_(volumeInfo),
+      grayWindow_(grayWindow) {}
+
+std::optional<app::VolumeGeometry> VolumeDisplayController::currentGeometry() const {
+    if (shuttingDown_ || !sliceSession_.hasVolume()) return std::nullopt;
+    if (const auto* cuda = cudaVolume_.view()) return cuda->geometry;
+    if (hasHostVolume()) return hostGeometry(hostVolume_);
+    return std::nullopt;
+}
+
+bool VolumeDisplayController::hasHostVolume() const noexcept {
+    return !hostVolume_.bytes.isEmpty();
+}
+
+bool VolumeDisplayController::hasVolumeLease() const noexcept {
+    return cudaVolume_ || hasHostVolume();
+}
+
+bool VolumeDisplayController::installHost(RawVolumeData candidate, MprWorkspaceController& mpr,
+                                          QString& error, const MprWorkspaceController::ReferenceSnapshot* reference,
+                                          std::optional<MprWorkspaceController::BodyRotation> gridRotation) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (hasVolumeLease()) {
+        error = QStringLiteral("旧体数据尚未退役，拒绝安装新体数据。");
+        return false;
+    }
+    if (!candidate.depth || candidate.depth - 1 > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+        error = QStringLiteral("体数据层数超出滑块范围。");
+        return false;
+    }
+
+    app::AppSliceSession session;
+    if (!session.install(candidate, &error)) return false;
+    auto prepared = mpr.prepareVolume(hostGeometry(candidate), session, error, reference, gridRotation);
+    if (!prepared) return false;
+    Q_ASSERT(QThread::currentThread() == canvas3D_.thread());
+    if (!canvas3D_.setVolume(hostVolumeView(candidate), candidate.bytes)) {
+        error = QStringLiteral("无法安装 3D 体数据快照。");
+        return false;
+    }
+
+    sliceSession_ = std::move(session);
+    hostVolume_ = std::move(candidate);
+    const auto voxels = std::span(hostVolume_.bytes.constData(), static_cast<std::size_t>(hostVolume_.bytes.size()));
+    grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(hostVolume_.type, std::array{std::as_bytes(voxels)}),
+                                    QStringLiteral("三向 MPR 共用：从原始体素分段抽样，范围取自样本"));
+    mpr.installVolume(std::move(*prepared));
+    volumeInfo_.setText((gridRotation ? QStringLiteral("重建体数据 · %1 MiB") : QStringLiteral("已加载体数据 · %1 MiB"))
+                            .arg(hostVolume_.bytes.size() / (1024 * 1024)));
+    return true;
+}
+
+bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspaceController& mpr,
+                                          QString& error, const MprWorkspaceController::ReferenceSnapshot* reference,
+                                          MprWorkspaceController::BodyRotation gridRotation) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (hasVolumeLease()) {
+        error = QStringLiteral("旧体数据尚未退役，拒绝安装新体数据。");
+        return false;
+    }
+    const auto* source = candidate.view();
+    if (!source) {
+        error = QStringLiteral("Invalid CUDA volume source.");
+        return false;
+    }
+    const auto depth = source->geometry.sizeXYZ[2];
+    if (!depth || depth - 1 > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+        error = QStringLiteral("CUDA volume depth exceeds the slice slider range.");
+        return false;
+    }
+
+    app::AppSliceSession session;
+    if (!session.install(candidate, &error)) return false;
+    auto prepared = mpr.prepareVolume(source->geometry, session, error, reference, gridRotation);
+    if (!prepared) return false;
+    const auto& slices = prepared->slices();
+    const auto range = initialSliceRange(slices);
+    gray_sampling::Sources<3> planes;
+    for (std::size_t index = 0; index < planes.size(); ++index) {
+        const auto& pixels = slices.pixels[index];
+        planes[index] = std::as_bytes(std::span(pixels.data(), pixels.byteSize()));
+    }
+
+    const auto bytes = source->byteLength;
+    const auto device = source->deviceOrdinal;
+    const auto type = source->scalarType;
+    sliceSession_ = std::move(session);
+    cudaVolume_ = std::move(candidate);
+    grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(RawScalarType::Float32, planes, range),
+                                    QStringLiteral("三向 MPR 共用：仅从初始 XY/XZ/YZ 切片抽样，范围取自这三片"));
+    mpr.installVolume(std::move(*prepared));
+    // The 3D transfer function is independent of the MPR window.
+    const auto [displayLow, displayHigh] = displayEndpoints(range);
+    installCuda3D(++cudaVolumeRevision_, displayLow, displayHigh, 25);
+    volumeInfo_.setText(QStringLiteral("CUDA %1 重建体 · %2 MiB · 设备 %3")
+                            .arg(RawScalarTypeName(type)).arg(bytes / (1024 * 1024)).arg(device));
+    qCDebug(displayVolumeLifecycle) << "FDK: resident CUDA volume installed" << device << bytes;
+    return true;
+}
+
+void VolumeDisplayController::installCuda3D(std::uint64_t revision, float low, float high, int retries) {
+    if (shuttingDown_ || revision != cudaVolumeRevision_ || !cudaVolume_) return;
+    using Status = Volume3DCanvas::DeviceVolumeStatus;
+    const auto result = canvas3D_.setDeviceVolume(cudaVolume_, low, high);
+    if (result == Status::Installed) {
+        unavailable3D_.hide();
+        surface3D_.show();
+        return;
+    }
+    if (result == Status::NotReady && retries > 0) {
+        // Only the revision and range survive the delay. Retirement releases
+        // every volume lease that the next allocation must wait for.
+        surface3D_.show();
+        QTimer::singleShot(40, this,
+            std::bind_front(&VolumeDisplayController::installCuda3D, this, revision, low, high, retries - 1));
+        return;
+    }
+    QString reason;
+    switch (result) {
+    case Status::Installed: break;
+    case Status::WrongAdapter: reason = QStringLiteral("3D Vulkan 设备不是重建所用的 CUDA 设备"); break;
+    case Status::NotReady: reason = QStringLiteral("3D Vulkan 设备未完成初始化"); break;
+    case Status::Unsupported: reason = QStringLiteral("当前设备不支持 CUDA/Vulkan 3D 互操作"); break;
+    case Status::InvalidVolume: reason = QStringLiteral("3D 体数据描述无效"); break;
+    case Status::Busy: reason = QStringLiteral("3D 视图暂忙"); break;
+    case Status::OutOfMemory: reason = QStringLiteral("3D 视图显存不足"); break;
+    case Status::Cancelled: reason = QStringLiteral("3D 安装已取消"); break;
+    case Status::TransferFailed: reason = QStringLiteral("CUDA/Vulkan 3D 互操作传输失败"); break;
+    }
+    surface3D_.hide();
+    unavailable3D_.setText(QStringLiteral("3D 不可用：%1。\nCUDA 体仍在显存，三向切片可用。").arg(reason));
+    unavailable3D_.show();
+}
+
+bool VolumeDisplayController::retire(MprWorkspaceController& mpr, QString& error) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    ++cudaVolumeRevision_;
+    const bool retired = canvas3D_.retireVolume();
+    sliceSession_.clear();
+    const bool wasCuda = static_cast<bool>(cudaVolume_);
+    if (retired) cudaVolume_.reset(); // Keep the application lease after a failed GPU wait.
+    hostVolume_ = {};
+    mpr.clearVolume();
+    volumeInfo_.setText(QStringLiteral("未加载体数据"));
+    if (!retired) {
+        // Clear the display even if a diagnostic reader or the GPU still
+        // holds resources. Each retry must pass the retirement barrier.
+        if (!wasCuda) canvas3D_.clearVolume();
+        surface3D_.hide();
+        error = QStringLiteral("旧 3D 体数据未能安全退役；未分配新体数据。");
+        return false;
+    }
+    unavailable3D_.hide();
+    surface3D_.show();
+    return true;
+}
+
+void VolumeDisplayController::stopForShutdown() noexcept {
+    shuttingDown_ = true;
+}
+
+void VolumeDisplayController::clearSliceSession() noexcept {
+    sliceSession_.clear();
+}
+
+} // namespace vg::ui

@@ -1,0 +1,63 @@
+#pragma once
+
+#include "../../app/AppProjectionInput.h"
+
+#include <QMainWindow>
+#include <QVulkanInstance>
+
+#include <memory>
+
+class QCloseEvent;
+class QStatusBar;
+class QTabWidget;
+class QLabel;
+class ImportWorkflowController;
+class ReconPanel;
+
+namespace vg::ui {
+class CalibrationWorkflowController;
+class GrayscaleWindowController;
+class MprWorkspaceController;
+class ProjectionPreviewPage;
+class ReconstructionWorkflowController;
+class VolumeDisplayController;
+class WorkspaceNavigationController;
+}
+
+class MainWindow final : public QMainWindow {
+public:
+    MainWindow();
+    ~MainWindow() override;
+
+    bool isVulkanReady() const noexcept;
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    bool initializeVulkan();
+    void handleMprVulkanFailure(const QString& reason);
+    void setVulkanIndicator(bool ready);
+    void connectImportWorkflow(QStatusBar& footer);
+    bool canBeginImport() const noexcept;
+    bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error);
+    void updateVolumeActions();
+    bool retireDisplayedVolume(QString& error);
+    void stopVolumeOperations();
+
+    QVulkanInstance vulkanInstance_;
+    ReconPanel* reconPanel_ = nullptr;
+    QLabel* vulkanIndicator_ = nullptr;
+    QTabWidget* dataTabs_ = nullptr;
+    vg::ui::ProjectionPreviewPage* projectionPage_ = nullptr;
+    std::unique_ptr<vg::ui::CalibrationWorkflowController> calibration_;
+    std::unique_ptr<vg::ui::GrayscaleWindowController> grayWindow_;
+    std::unique_ptr<vg::ui::VolumeDisplayController> volumeDisplay_;
+    std::unique_ptr<vg::ui::MprWorkspaceController> mprWorkspace_;
+    std::unique_ptr<vg::ui::ReconstructionWorkflowController> reconstruction_;
+    std::unique_ptr<vg::ui::WorkspaceNavigationController> navigation_;
+    ImportWorkflowController* importController_ = nullptr;
+    bool closing_ = false;
+    bool vulkanReady_ = false;
+    bool vulkanFailureReported_ = false;
+};

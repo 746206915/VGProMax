@@ -1,0 +1,248 @@
+#include "Volume3DCudaInterop.h"
+
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+#include <windows.h>
+#include <cuda.h>
+
+#include <QDebug>
+
+#include <bit>
+#include <cstddef>
+#include <cstring>
+
+namespace vg::volume3d::cuda {
+namespace {
+
+// Official SDK declarations supply the ABI; no runtime DLL is needed to run
+// the Host path on a machine without an NVIDIA driver.
+#define CUDA_FUNCTIONS(X) \
+    X(init, cuInit) X(deviceGet, cuDeviceGet) X(uuid, cuDeviceGetUuid) X(luid, cuDeviceGetLuid) \
+    X(pointerAttribute, cuPointerGetAttribute) X(addressRange, cuMemGetAddressRange) \
+    X(pushContext, cuCtxPushCurrent) X(popContext, cuCtxPopCurrent) X(contextDevice, cuCtxGetDevice) \
+    X(streamCreate, cuStreamCreate) X(streamSync, cuStreamSynchronize) X(streamDestroy, cuStreamDestroy) \
+    X(importMemory, cuImportExternalMemory) X(destroyMemory, cuDestroyExternalMemory) \
+    X(importSemaphore, cuImportExternalSemaphore) X(destroySemaphore, cuDestroyExternalSemaphore) \
+    X(mapArray, cuExternalMemoryGetMappedMipmappedArray) X(getArray, cuMipmappedArrayGetLevel) \
+    X(destroyArray, cuMipmappedArrayDestroy) X(wait, cuWaitExternalSemaphoresAsync) \
+    X(signal, cuSignalExternalSemaphoresAsync) X(copy3d, cuMemcpy3DAsync)
+
+#define CUDA_STRING_IMPL(symbol) #symbol
+#define CUDA_STRING(symbol) CUDA_STRING_IMPL(symbol)
+
+struct Driver {
+    HMODULE library = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    bool available = false;
+#define CUDA_DECLARE(name, symbol) decltype(&::symbol) name = nullptr;
+    CUDA_FUNCTIONS(CUDA_DECLARE)
+#undef CUDA_DECLARE
+
+    Driver() noexcept {
+        if (!library)
+            return;
+        available = true;
+#define CUDA_RESOLVE(name, symbol) \
+        name = std::bit_cast<decltype(name)>(GetProcAddress(library, CUDA_STRING(symbol))); \
+        available = available && name;
+        CUDA_FUNCTIONS(CUDA_RESOLVE)
+#undef CUDA_RESOLVE
+    }
+
+    ~Driver() { if (library) FreeLibrary(library); }
+};
+#undef CUDA_FUNCTIONS
+#undef CUDA_STRING
+#undef CUDA_STRING_IMPL
+
+const Driver& driver() noexcept {
+    static const Driver functions;
+    return functions;
+}
+
+bool check(CUresult result, const char* where) noexcept {
+    if (result == CUDA_SUCCESS)
+        return true;
+    qWarning("Volume3DCanvas: %s (CUDA driver result %d).", where, static_cast<int>(result));
+    return false;
+}
+
+class ContextScope {
+public:
+    explicit ContextScope(CUcontext context) noexcept
+        : pushed_(check(driver().pushContext(context), "push volume allocation context")) {}
+    ~ContextScope() {
+        if (pushed_) {
+            CUcontext ignored = nullptr;
+            check(driver().popContext(&ignored), "restore previous CUDA context");
+        }
+    }
+    explicit operator bool() const noexcept { return pushed_; }
+private:
+    bool pushed_;
+};
+
+class ImageTransfer final : public Transfer {
+public:
+    explicit ImageTransfer(const app::CudaVolume& source) : owner_(source) {}
+
+    ~ImageTransfer() override {
+        // The renderer must not destroy a transfer that couldn't prove drain.
+        Q_ASSERT(!pending_);
+        if (!stream_ && !mapped_ && !ready_ && !released_ && !memory_)
+            return;
+        const auto& d = driver();
+        const ContextScope scope(context());
+        if (!scope)
+            return; // Context lost/unavailable; driver owns further teardown.
+        if (stream_) check(d.streamDestroy(stream_), "destroy volume CUDA stream");
+        if (mapped_) check(d.destroyArray(mapped_), "unmap imported volume image");
+        if (ready_) check(d.destroySemaphore(ready_), "destroy imported ready semaphore");
+        if (released_) check(d.destroySemaphore(released_), "destroy imported release semaphore");
+        if (memory_) check(d.destroyMemory(memory_), "destroy imported volume memory");
+    }
+
+    bool open(void* memory, void* released, void* ready, std::uint64_t allocationBytes) noexcept {
+        const auto& d = driver();
+        const auto& view = *owner_.view();
+        const auto address = static_cast<CUdeviceptr>(view.deviceAddress);
+        const ContextScope scope(context());
+        if (!scope)
+            return false;
+        CUcontext sourceContext = nullptr;
+        CUdevice ordinal = -1;
+        unsigned type = 0, managed = 0;
+        CUdeviceptr base = 0;
+        std::size_t bytes = 0;
+        if (!check(d.contextDevice(&ordinal), "read CUDA context device") || ordinal != view.deviceOrdinal ||
+            !check(d.pointerAttribute(&sourceContext, CU_POINTER_ATTRIBUTE_CONTEXT, address), "read CUDA source context") ||
+            sourceContext != context() ||
+            !check(d.pointerAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, address), "read CUDA source type") ||
+            type != CU_MEMORYTYPE_DEVICE ||
+            !check(d.pointerAttribute(&managed, CU_POINTER_ATTRIBUTE_IS_MANAGED, address), "check CUDA source ownership") ||
+            managed || !check(d.addressRange(&base, &bytes, address), "query CUDA volume allocation range") ||
+            address < base || address - base >= bytes || view.byteLength > bytes - (address - base))
+            return false;
+
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC desc{};
+        desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
+        desc.handle.win32.handle = memory;
+        desc.size = allocationBytes;
+        desc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        if (!check(d.importMemory(&memory_, &desc), "import Vulkan volume image in CUDA"))
+            return false;
+
+        CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC array{};
+        const auto dims = view.geometry.sizeXYZ;
+        array.arrayDesc.Width = dims[0];
+        array.arrayDesc.Height = dims[1];
+        array.arrayDesc.Depth = dims[2];
+        array.arrayDesc.Format = view.scalarType == vg::imaging::ScalarType::Float16 ? CU_AD_FORMAT_HALF
+            : view.scalarType == vg::imaging::ScalarType::UInt16 ? CU_AD_FORMAT_UNSIGNED_INT16
+                                                                 : CU_AD_FORMAT_FLOAT;
+        array.arrayDesc.NumChannels = 1;
+        array.numLevels = 1;
+        if (!check(d.mapArray(&mapped_, memory_, &array), "map imported CUDA volume array") ||
+            !check(d.getArray(&array_, mapped_, 0), "get CUDA volume array mip level"))
+            return false;
+
+        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC signal{};
+        signal.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32;
+        signal.handle.win32.handle = released;
+        if (!check(d.importSemaphore(&released_, &signal), "import Vulkan release semaphore"))
+            return false;
+        signal.handle.win32.handle = ready;
+        return check(d.importSemaphore(&ready_, &signal), "import CUDA ready semaphore") &&
+               check(d.streamCreate(&stream_, CU_STREAM_NON_BLOCKING), "create private CUDA upload stream");
+    }
+
+    Result copy(std::stop_token stop) noexcept override {
+        if (stop.stop_requested())
+            return Result::Cancelled;
+        const auto& d = driver();
+        const ContextScope scope(context());
+        if (!scope)
+            return Result::Failed;
+
+        const auto& view = *owner_.view();
+        const auto dims = view.geometry.sizeXYZ;
+        const std::size_t scalarBytes = vg::imaging::ScalarTypeSize(view.scalarType);
+        CUDA_MEMCPY3D copy{};
+        copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.srcDevice = static_cast<CUdeviceptr>(view.deviceAddress);
+        copy.srcPitch = static_cast<std::size_t>(dims[0]) * scalarBytes;
+        copy.srcHeight = dims[1];
+        copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+        copy.dstArray = array_;
+        copy.WidthInBytes = copy.srcPitch;
+        copy.Height = dims[1];
+        copy.Depth = dims[2];
+
+        CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
+        CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
+        // Vulkan has already joined the release submit. No wait can be left
+        // pending on an unsignalled Vulkan semaphore on a cancellation path.
+        pending_ = true;
+        const bool issued = check(d.wait(&released_, &wait, 1, stream_), "wait for Vulkan image release") &&
+                            check(d.copy3d(&copy, stream_), "copy resident CUDA volume to Vulkan image");
+        const bool signalled = issued && !stop.stop_requested() &&
+                               check(d.signal(&ready_, &signal, 1, stream_), "signal CUDA image ready");
+        if (!join())
+            return Result::Failed;
+        if (stop.stop_requested())
+            return Result::Cancelled;
+        return signalled ? Result::Ready : Result::Failed;
+    }
+
+    bool drain() noexcept override {
+        if (!pending_)
+            return true;
+        const ContextScope scope(context());
+        return scope && join();
+    }
+
+private:
+    CUcontext context() const noexcept { return static_cast<CUcontext>(owner_.view()->context); }
+
+    bool join() noexcept {
+        if (check(driver().streamSync(stream_), "join CUDA volume upload")) {
+            pending_ = false;
+            return true;
+        }
+        // An unfamiliar asynchronous failure is not proof that a transfer is
+        // done. The renderer keeps the imports and the allocation owner pinned.
+        return false;
+    }
+
+    app::CudaVolume owner_;
+    CUexternalMemory memory_ = nullptr;
+    CUexternalSemaphore released_ = nullptr;
+    CUexternalSemaphore ready_ = nullptr;
+    CUmipmappedArray mapped_ = nullptr;
+    CUarray array_ = nullptr;
+    CUstream stream_ = nullptr;
+    bool pending_ = false;
+};
+
+} // namespace
+
+bool deviceId(int ordinal, DeviceId& id) noexcept {
+    const auto& d = driver();
+    CUdevice device;
+    CUuuid uuid{};
+    if (ordinal < 0 || !d.available || d.init(0) != CUDA_SUCCESS || d.deviceGet(&device, ordinal) != CUDA_SUCCESS ||
+        d.uuid(&uuid, device) != CUDA_SUCCESS || d.luid(id.luid.data(), &id.nodeMask, device) != CUDA_SUCCESS)
+        return false;
+    static_assert(sizeof(uuid.bytes) == std::tuple_size_v<decltype(id.uuid)>);
+    std::memcpy(id.uuid.data(), uuid.bytes, sizeof(uuid.bytes));
+    return id.nodeMask != 0 && (id.nodeMask & (id.nodeMask - 1)) == 0;
+}
+
+std::unique_ptr<Transfer> importImage(const app::CudaVolume& volume, void* memory, void* released,
+                                      void* ready, std::uint64_t allocationBytes) {
+    auto transfer = std::make_unique<ImageTransfer>(volume);
+    if (!transfer->open(memory, released, ready, allocationBytes))
+        return {};
+    return transfer;
+}
+
+} // namespace vg::volume3d::cuda
+#endif

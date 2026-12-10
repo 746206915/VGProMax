@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="QtVarsPrepare" DependsOnTargets="QtHash">
+    <PropertyGroup Condition="'@(QtRcc)' == '' and !$(QtModules.Contains('quick'))">
+      <QtQmlStaticImportFile />
+    </PropertyGroup>
+    <XmlPeek Condition="Exists('$(QtVarsFilePath)')"
+             XmlInputPath="$(QtVarsFilePath)"
+             Query="/msbuild:Project/msbuild:PropertyGroup/msbuild:QtBkup_QtHash/text()"
+             Namespaces="&lt;Namespace Prefix='msbuild' Uri='http://schemas.microsoft.com/developer/msbuild/2003' /&gt;">
+      <Output TaskParameter="Result" PropertyName="CachedQtVarsHash" />
+    </XmlPeek>
+    <Delete Files="$(QtVarsFilePath)"
+            Condition="Exists('$(QtVarsFilePath)') and '$(QtHash)' != '$(CachedQtVarsHash)'" />
+  </Target>
+</Project>

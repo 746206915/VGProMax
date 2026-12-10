@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{71488D0A-AF8E-4203-8F39-D49D2105489B}</ProjectGuid>
+    <RootNamespace>VolumeSlice</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <VcpkgEnabled>false</VcpkgEnabled>
+    <CudaVersion Condition="'$(CudaVersion)' == ''">13.5</CudaVersion>
+    <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
+    <CudaToolkitDir>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))</CudaToolkitDir>
+    <CudaMSBuildDir>$(CudaToolkitDir)extras\visual_studio_integration\MSBuildExtensions\</CudaMSBuildDir>
+    <SliceEnableCuda Condition="'$(SliceEnableCuda)' == '' and '$(ReconEnableCuda)' != 'false' and Exists('$(CudaMSBuildDir)CUDA $(CudaVersion).props')">true</SliceEnableCuda>
+    <SliceEnableCuda Condition="'$(SliceEnableCuda)' == ''">false</SliceEnableCuda>
+    <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == '' and '$(ReconEnableVulkan)' == 'true' and Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h')">true</SliceEnableVulkan>
+    <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == ''">false</SliceEnableVulkan>
+    <CudaToolkitCustomDir Condition="'$(SliceEnableCuda)' == 'true'">$(CudaToolkitDir)</CudaToolkitCustomDir>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" Condition="'$(SliceEnableCuda)' == 'true'">
+    <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).props" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="..\VGProMax.props" />
+  </ImportGroup>
+  <PropertyGroup>
+    <TargetName>VolumeSlice</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)..\VGProMax\mpr;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>VOLUMESLICE_EXPORTS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <ImportLibrary>$(OutDir)$(TargetName).lib</ImportLibrary>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(SliceEnableCuda)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>VOLUMESLICE_HAS_CUDA=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <CudaCompile>
+      <TargetMachinePlatform>64</TargetMachinePlatform>
+      <NvccCompilation>compile</NvccCompilation>
+      <CompileOut>$(IntDir)%(Filename)%(Extension).obj</CompileOut>
+      <KeepDir>$(IntDir)</KeepDir>
+      <CudaRuntime>Static</CudaRuntime>
+      <CodeGeneration>compute_75,sm_75;compute_80,sm_80;compute_86,sm_86;compute_89,sm_89;compute_89,compute_89</CodeGeneration>
+      <EnableVirtualArchInFatbin>false</EnableVirtualArchInFatbin>
+      <FastMath>false</FastMath>
+      <GPUDebugInfo>false</GPUDebugInfo>
+      <GenerateLineInfo>true</GenerateLineInfo>
+      <Runtime>MT</Runtime>
+      <RuntimeChecks>Default</RuntimeChecks>
+      <Optimization>O3</Optimization>
+      <UseHostDefines>false</UseHostDefines>
+      <Defines>VOLUMESLICE_EXPORTS;NOMINMAX;WIN32_LEAN_AND_MEAN</Defines>
+      <AdditionalCompilerOptions>/utf-8 /wd4211</AdditionalCompilerOptions>
+      <AdditionalOptions>-std=c++17 --fmad=false</AdditionalOptions>
+    </CudaCompile>
+    <Link>
+      <AdditionalDependencies>cudart_static.lib;kernel32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(SliceEnableVulkan)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>VOLUMESLICE_HAS_VULKAN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(VULKAN_SDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\SliceApi.cpp" />
+    <ClCompile Include="..\VGProMax\mpr\MprCore.cpp" />
+    <ClInclude Include="include\SliceApi.h" />
+    <ClInclude Include="src\SliceCuda.h" />
+    <ClInclude Include="src\SliceVulkan.h" />
+    <CudaCompile Include="src\SliceCuda.cu" Condition="'$(SliceEnableCuda)' == 'true'" />
+    <ClCompile Include="src\SliceVulkan.cpp" Condition="'$(SliceEnableVulkan)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(SliceEnableVulkan)' == 'true'">
+    <CustomBuild Include="src\SliceVulkan.comp">
+      <Message>Compiling VolumeSlice Vulkan slicing shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" --target-env=vulkan1.1 -O -mfmt=c -o "$(IntDir)SliceVulkanSpirv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)SliceVulkanSpirv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
+  </ItemGroup>
+  <Target Name="CheckSliceVulkanSdk" BeforeTargets="CustomBuild;ClCompile" Condition="'$(SliceEnableVulkan)' == 'true'">
+    <Error Condition="!Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h') Or !Exists('$(VULKAN_SDK)\Bin\glslc.exe')"
+           Text="SliceEnableVulkan requires VULKAN_SDK to point to an SDK with headers and glslc.exe." />
+  </Target>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" Condition="'$(SliceEnableCuda)' == 'true'">
+    <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).targets" />
+  </ImportGroup>
+</Project>

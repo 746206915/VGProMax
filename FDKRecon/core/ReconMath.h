@@ -77,23 +77,43 @@ inline std::vector<std::complex<double>> ramp(const FFT& fft,double spacing){
     fft.run(h.data(),false);return h;
 }
 inline uint16_t toU16(double v,float lo,float hi){
+    if(!std::isfinite(v))return 0;
     double span=double(hi)-lo,t=span>0?(v-lo)/span:0;
     if(!(t>0))t=0;if(t>1)t=1;return uint16_t(t*65535+0.5);
 }
-template<class T> void autoWindow(const T* src,size_t count,double scale,float& lo,float& hi){
-    lo=0;hi=1;constexpr size_t cap=1u<<20;
-    size_t stride=(count+cap-1)/cap;
-    std::vector<double> samples;samples.reserve(std::min(count,cap));
-    double smin=0,smax=0;bool have=false;
-    for(size_t i=0;i<count;i+=stride){
-        double v=double(src[i]);if(!std::isfinite(v))continue;
-        if(!have||v<smin)smin=v;if(!have||v>smax)smax=v;have=true;samples.push_back(v);
+inline void autoWindowFromSamples(std::vector<float>& samples,float& lo,float& hi){
+    lo=0;hi=1;
+    size_t finiteCount=0;
+    for(const float value:samples)
+        if(std::isfinite(value))samples[finiteCount++]=value;
+    samples.resize(finiteCount);
+    if(samples.empty())return;
+    float sampleMin=0.0f,sampleMax=0.0f;
+    bool haveFinite=false;
+    for(const float value:samples){
+        if(!std::isfinite(value))continue;
+        if(!haveFinite||value<sampleMin)sampleMin=value;
+        if(!haveFinite||value>sampleMax)sampleMax=value;
+        haveFinite=true;
     }
-    if(!have)return;
-    size_t k=size_t(.999*double(samples.size()-1)+.5);
-    std::nth_element(samples.begin(),samples.begin()+k,samples.end());
-    double upper=std::min(samples[k],smax);
-    if(!(upper*scale>0)){upper=smax;lo=float(smin*scale);}
-    hi=float(upper*scale);if(!(hi>lo))hi=lo+1;
+    if(!haveFinite)return;
+    const size_t percentileIndex=size_t(0.999*double(samples.size()-1)+0.5);
+    std::nth_element(samples.begin(),samples.begin()+percentileIndex,samples.end());
+    float upper=std::min(samples[percentileIndex],sampleMax);
+    if(!(upper>0.0f)){upper=sampleMax;lo=sampleMin;}
+    hi=upper;
+    if(!(hi>lo))hi=lo+1.0f;
+}
+inline void autoWindow(const float* src,size_t count,float scale,float& lo,float& hi){
+    lo=0;hi=1;constexpr size_t cap=1u<<20;
+    if(!count)return;
+    size_t stride=1+(count-1)/cap;
+    std::vector<float> samples;samples.reserve(std::min(count,cap));
+    for(size_t i=0;i<count;i+=stride){
+        const float value=src[i]*scale;
+        if(std::isfinite(value))samples.push_back(value);
+    }
+    if(samples.empty())return;
+    autoWindowFromSamples(samples,lo,hi);
 }
 }
