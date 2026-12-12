@@ -420,7 +420,7 @@ void appendGradientVoteCandidates(FrameView frame, const ScoreMap& map, const Co
                                   double expectedRadius, double minimumRadius, double maximumRadius,
                                   double maximumResidual, double residualScale,
                                   std::vector<Candidate>& candidates, const Cancel& cancelled) {
-    if (component.touchesGridEdge || component.cells.size() < 256 || isCancelled(cancelled)) return;
+    if (component.cells.size() < 256 || isCancelled(cancelled)) return;
 
     auto minGridX = map.width;
     auto maxGridX = 0u;
@@ -462,10 +462,12 @@ void appendGradientVoteCandidates(FrameView frame, const ScoreMap& map, const Co
             const double gradientY = static_cast<double>(frame.pixels[index + frame.width]) -
                                      frame.pixels[index - frame.width];
             const double magnitude = std::hypot(gradientX, gradientY);
-            if (gradientX > 0.0 && magnitude >= 250.0)
+            if (gradientX > 0.0 && magnitude >= 250.0) {
                 edges.push_back({static_cast<double>(x), static_cast<double>(y),
-                                 gradientX / magnitude, gradientY / magnitude,
+                                 gradientX / magnitude,
+                                 gradientY / magnitude,
                                  std::min(magnitude, 5000.0)});
+            }
         }
     }
     if (edges.size() < 64) return;
@@ -478,13 +480,16 @@ void appendGradientVoteCandidates(FrameView frame, const ScoreMap& map, const Co
     };
     std::vector<Vote> votes;
     std::vector<double> accumulator(static_cast<std::size_t>(gridWidth) * gridHeight);
+    std::array<std::pair<double, std::size_t>, 8> topVotes{};
     constexpr double radiusStep = 2.0;
     const double firstRadius = std::max(minimumRadius, expectedRadius - 20.0);
     const double lastRadius = std::min(maximumRadius, expectedRadius + 20.0);
     for (double radius = firstRadius; radius <= lastRadius + 1e-6; radius += radiusStep) {
         if (isCancelled(cancelled)) return;
         std::fill(accumulator.begin(), accumulator.end(), 0.0);
-        for (const auto& edge : edges) {
+        for (std::size_t edgeIndex = 0; edgeIndex < edges.size(); ++edgeIndex) {
+            if ((edgeIndex & 0x3fffu) == 0 && isCancelled(cancelled)) return;
+            const auto& edge = edges[edgeIndex];
             const double centerX = edge.x - radius * edge.directionX;
             const double centerY = edge.y - radius * edge.directionY;
             const auto gridX = static_cast<std::int64_t>(std::lround(centerX / centerStep)) - firstCenterX;
@@ -493,18 +498,22 @@ void appendGradientVoteCandidates(FrameView frame, const ScoreMap& map, const Co
             accumulator[static_cast<std::size_t>(gridY) * gridWidth + static_cast<std::size_t>(gridX)] += edge.weight;
         }
 
-        std::vector<std::size_t> order(accumulator.size());
-        std::iota(order.begin(), order.end(), std::size_t{0});
-        const auto bestCount = std::min<std::size_t>(8, order.size());
-        std::partial_sort(order.begin(), order.begin() + bestCount, order.end(),
-            [&](std::size_t leftIndex, std::size_t rightIndex) {
-                return accumulator[leftIndex] > accumulator[rightIndex];
-            });
-        const double minimumVotes = accumulator[order.front()] * 0.78;
-        std::size_t keptAtRadius = 0;
-        for (std::size_t rank = 0; rank < bestCount; ++rank) {
-            const auto index = order[rank];
+        const double maximumVotes = *std::max_element(accumulator.begin(), accumulator.end());
+        if (maximumVotes <= 0.0) continue;
+        const double minimumVotes = maximumVotes * 0.78;
+        topVotes.fill({0.0, 0});
+        for (std::size_t index = 0; index < accumulator.size(); ++index) {
             const double weight = accumulator[index];
+            if (weight < minimumVotes) continue;
+            if (weight > topVotes.back().first) {
+                topVotes.back() = {weight, index};
+                for (std::size_t rank = topVotes.size() - 1; rank > 0 &&
+                     topVotes[rank].first > topVotes[rank - 1].first; --rank)
+                    std::swap(topVotes[rank], topVotes[rank - 1]);
+            }
+        }
+        std::size_t keptAtRadius = 0;
+        for (const auto& [weight, index] : topVotes) {
             if (weight <= 0.0 || weight < minimumVotes) break;
             const auto gridY = index / gridWidth;
             const auto gridX = index % gridWidth;
@@ -620,7 +629,7 @@ std::vector<Candidate> findCirclesImpl(FrameView frame, const ScoreMap& scoreMap
     std::vector<const Component*> gradientVoteComponents;
     for (const auto& component : components) {
         if (isCancelled(cancelled)) return {};
-        if (addCandidate(component, false)) continue;
+        const bool hasBaseCandidate = addCandidate(component, false);
         const double componentArea = component.cells.size() * static_cast<double>(scoreMap.step) * scoreMap.step;
         if (component.peak < recoveryThresholds.front() || componentArea < minimumRadius * minimumRadius) continue;
 
@@ -641,6 +650,8 @@ std::vector<Candidate> findCirclesImpl(FrameView frame, const ScoreMap& scoreMap
         if (component.touchesGridEdge || extent > 2.0 * maximumRadius) {
             recoverySeeds.insert(recoverySeeds.end(), component.cells.begin(), component.cells.end());
             gradientVoteComponents.push_back(&component);
+        } else if (!hasBaseCandidate) {
+            continue;
         }
     }
 
