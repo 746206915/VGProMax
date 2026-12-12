@@ -74,7 +74,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDepe
 msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64
 ```
 
-新设备可以直接运行统一入口。它会自动定位 Visual Studio、Qt VS Tools 和 Qt kit，确认 CUDA Toolkit 13.5 已安装后准备依赖、构建并启动应用。CUDA Toolkit 或 Visual Studio 集成缺失时入口会报错停止。使用 `-BuildOnly` 时只编译、不部署运行库或启动应用：
+新设备可以直接运行统一入口。它会自动定位 Visual Studio、Qt VS Tools 和 Qt kit，确认 CUDA Toolkit 13.5 已安装后准备依赖、构建并启动应用。CUDA Toolkit 或 Visual Studio 集成缺失时入口会报错停止。使用 `-BuildOnly` 时跳过 Qt 运行库部署步骤，生成后退出且不启动应用：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-And-Run.ps1
@@ -85,7 +85,7 @@ Vulkan SDK 从环境变量 `VULKAN_SDK` 定位。路径不同的设备可以显�
 
 桌面应用的 `Debug|x64` 构建生成调试符号，并按 `QtBuildConfig=release` 使用 Qt 的 Release DLL。从命令行运行 Debug 版应用前，将 `QtInstall` 指定目录下的 `bin` 加入当前终端的 `PATH`。
 
-项目 Release 和 Debug 构建均包含 CUDA 重建 DLL，并静态链接 CUDA 运行库。桌面应用通过 `Recon_CreateWithBackend` 请求 `Automatic`。该模式优先使用 CUDA，只有硬件盘点确认没有受支持的 CUDA 设备时才选择 CPU。Vulkan Compute 通过显式后端选择使用。
+统一入口的默认 Release 和 Debug 构建均包含 CUDA 重建 DLL，并静态链接 CUDA 运行库。桌面应用通过 `Recon_CreateWithBackend` 请求 `Automatic`。该模式优先使用 CUDA，只有硬件盘点确认没有受支持的 CUDA 设备时才选择 CPU。Vulkan Compute 通过显式后端选择使用。
 
 `IterativeRecon` 是独立 CUDA DLL，提供 SIRT、SART、OS-SART 和 CGLS，使用与 FDK 相同的 `ReconParam` 投影及几何约定。该模块使用 CUDA 后端。四种算法都在 GPU 上以 Float32 执行匹配的线积分前向投影和反投影，迭代结果单位为 mm⁻¹。通过 `IterReconOptions::algorithm` 选择算法，使用 `iterations` 设置迭代次数和 `relaxation` 设置更新松弛因子。OS-SART 另外使用 `subsetCount` 设置交错角度子集数。CGLS 要求 `relaxation=1`。结果可通过 `IterRecon_CopyOutput` 复制 Float32，或通过 `IterRecon_CopyOutputUInt16` 使用全局采样 P99.9 自动窗转换并复制 UInt16。
 
