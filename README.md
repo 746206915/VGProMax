@@ -2,6 +2,8 @@
 
 VGProMax 是面向 Windows x64 的影像重建与 MPR 工作站。桌面界面使用 Qt Widgets，视口使用 Vulkan；重建由独立的 C++ DLL `FDKRecon` 提供。应用使用 Visual Studio/MSBuild；外部 libtiff 使用 CMake 构建。
 
+VGProMax 原创项目代码采用 MIT License，见 [LICENSE](LICENSE)。Qt、Font Awesome 和构建时获取的 libtiff、nlohmann/json 等第三方组件按各自许可条款使用。随应用分发 Qt 运行库时，应一并提供适用的 Qt 许可证、来源信息和 LGPL 所要求的对应源码及可替换库的方式。Qt 官方许可说明见 [Qt 开源许可证义务](https://www.qt.io/licensing/open-source-lgpl-obligations)。
+
 应用运行时和用户偏好配置统一保存为 JSON，写入 Qt 的应用配置目录并采用原子替换。图像、模型权重和显式导出的业务数据继续使用各自定义的数据格式。
 
 体数据导入支持 UInt8、Int8、UInt16、Int16、Float16 和 Float32。32 位整数 UInt32/Int32 不支持导入，32 位数据仅接受 Float32。该限制同时适用于 RAW 和 TIFF。
@@ -37,7 +39,7 @@ VGProMax/
 以下工具和系统 SDK 需要预先安装，不由依赖脚本下载：
 
 - 安装 Visual Studio 2026（18.x）的 C++ 桌面开发组件、`v145` x64 工具集及 Windows SDK。
-- 安装 Qt 6.12.1 MSVC x64 和 Visual Studio 的 Qt VS Tools 扩展。若工程内的 QtMsBuild 默认路径与本机不符，将环境变量 `QtMsBuild` 设为扩展中包含 `qt_defaults.props` 和 `qt.targets` 的目录（在启动 Visual Studio 前设置），或在命令行传入 `/p:QtMsBuild="<QtMSBuild 目录>"`。Qt SDK 默认路径为 `C:\Qt\6.12.1\msvc2022_64`；命令行可用 `/p:QtInstall="<Qt SDK 目录>"` 覆盖。参见 [Qt 官方包仓库](https://download.qt.io/online/qtsdkrepository/)。
+- 安装 Qt 6.12.1 MSVC x64 和 Visual Studio 的 Qt VS Tools 扩展。统一构建入口会自动查找 Qt 安装和 Qt VS Tools；也可设置 `VGProMax_QtInstall`，或向脚本传入 `-QtInstall`。直接在 Visual Studio 中生成时，Qt VS Tools 需配置 Qt 6.12.1 MSVC x64 kit。参见 [Qt 官方包仓库](https://download.qt.io/online/qtsdkrepository/)。
 - 安装 Vulkan SDK 并确认 `VULKAN_SDK` 指向其安装目录。即使只构建 CPU 重建，桌面应用仍使用 Vulkan 渲染。参见 [Khronos Vulkan 工具](https://www.vulkan.org/tools) 和 [LunarG Vulkan SDK 下载](https://vulkan.lunarg.com/sdk/home#windows)。
 - 默认启用 CUDA 重建，需要带 Visual Studio 集成文件的 CUDA Toolkit 13.5；只构建 CPU 重建时无需安装 CUDA。参见 [NVIDIA CUDA Toolkit 下载归档](https://developer.nvidia.com/cuda-toolkit-archive)。
 
@@ -45,7 +47,7 @@ VGProMax/
 
 依赖脚本只从官方上游获取 [libtiff v4.7.2](https://gitlab.com/libtiff/libtiff/-/tags/v4.7.2) 和 [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)。脚本校验固定的 Git commit，不使用 vcpkg，也不把第三方源码或构建产物放入仓库。
 
-默认缓存根目录为 `%LOCALAPPDATA%\VGProMax\external`；如需换位置，将 `VGProMax_DEPS` 设为仓库外的绝对路径。尚无匹配的外部依赖时，先安装 Git 和支持 `Visual Studio 18 2026` 生成器的 CMake（4.2 或更新版本，可用 Visual Studio 随附的 CMake），再从仓库根目录对所需配置执行：
+默认缓存根目录为 `%LOCALAPPDATA%\VGProMax\external`；如需换位置，将 `VGProMax_DEPS` 设为仓库外的绝对路径。首次生成应用时，MSBuild 会自动从固定版本的官方上游拉取依赖，并在该缓存目录中编译 libtiff。脚本使用已安装的 Visual Studio、Git 和随 Visual Studio 提供的 CMake 4.2 或更新版本，不需要单独安装 CMake 或 Ninja。也可以在生成应用前手动准备依赖：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDependencies.ps1 -Configuration Release
@@ -71,6 +73,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDepe
 ```bat
 msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64
 ```
+
+新设备可以直接运行统一入口。它会自动定位 Visual Studio、Qt VS Tools、Qt kit 和 CUDA，首次构建时自动准备依赖，随后构建对应配置并启动应用。没有 CUDA Toolkit 时自动采用 CPU-only 构建，使用 `-BuildOnly` 时只构建不启动：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-And-Run.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-And-Run.ps1 -CpuOnly -BuildOnly
+```
+
+Vulkan SDK 从环境变量 `VULKAN_SDK` 定位。路径不同的设备可以显式传入 `-QtInstall`、`-VulkanSdk`、`-CudaToolkitDir` 或 `-DependenciesRoot`。脚本会从固定版本的官方上游获取 nlohmann/json 和 libtiff，构建产物和依赖缓存不会写入 Git。后续直接在 Visual Studio 中生成应用项目也会自动检查并准备对应配置的依赖。
 
 桌面应用的 `Debug|x64` 构建生成调试符号，并按 `QtBuildConfig=release` 使用 Qt 的 Release DLL。从命令行运行 Debug 版应用前，将 `QtInstall` 指定目录下的 `bin` 加入当前终端的 `PATH`。
 

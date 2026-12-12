@@ -10,7 +10,7 @@
     <ProjectGuid>{32E4AE8B-64E2-42E9-B4B7-B02BE1C4ED29}</ProjectGuid>
     <RootNamespace>VGProMax</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
-    <QtMsBuild Condition="'$(QtMsBuild)' == ''">$(LOCALAPPDATA)\Microsoft\VisualStudio\18.0_9070b738\Extensions\rhixz5s1.akc\QtMSBuild</QtMsBuild>
+    <QtInstall Condition="'$(QtInstall)' == '' and '$(VGProMax_QtInstall)' != ''">$(VGProMax_QtInstall)</QtInstall>
     <QtVsProjectSettings>true</QtVsProjectSettings>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -167,11 +167,15 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(QtMsBuild)\qt.targets" />
   <Import Project="$(VGProMaxProjectRoot)QtVarsCache.targets" />
+  <Target Name="PrepareVGProMaxExternalDependencies" BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Build-ExternalDependencies.ps1&quot; -Configuration &quot;$(Configuration)&quot; -CacheRoot &quot;$(VGProMaxDepsRoot)&quot; -VisualStudioPath &quot;$(VGProMax_VS_INSTALL_DIR)&quot;" />
+  </Target>
   <Target Name="DeployVGProMaxQtRelease" AfterTargets="Build"
           Condition="'$(Configuration)|$(Platform)' == 'Release|x64' and '$(DesignTimeBuild)' != 'true' and '$(VGProMaxDeployQt)' != 'false'">
     <Error Condition="'$(QtToolsPath)' == '' or '$(VCToolsRedistInstallDir)' == ''"
            Text="Qt Release deployment needs the selected Qt kit and the Visual C++ Redistributable files from the selected toolset." />
-    <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Deploy-QtRelease.ps1&quot; -QtToolsPath &quot;$(QtToolsPath)/.&quot; -TargetPath &quot;$(TargetPath)&quot; -TargetDir &quot;$(TargetDir).&quot; -VCRedistRoot &quot;$(VCToolsRedistInstallDir)/.&quot; -PlatformToolset &quot;$(PlatformToolset)&quot;" />
+    <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Deploy-QtRelease.ps1&quot; -QtToolsPath &quot;$(QtToolsPath)/.&quot; -TargetPath &quot;$(TargetPath)&quot; -TargetDir &quot;$(TargetDir).&quot; -VCRedistRoot &quot;$(VCToolsRedistInstallDir)/.&quot; -PlatformToolset &quot;$(PlatformToolset)&quot; -QtPresentRuntime &quot;$(VGProMaxQtPresentRuntime)&quot;" />
   </Target>
 </Project>
 

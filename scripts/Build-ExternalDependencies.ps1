@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [string]$CacheRoot = $(if ($env:VGProMax_DEPS) { $env:VGProMax_DEPS } else { Join-Path $env:LOCALAPPDATA 'VGProMax/external' })
+    [string]$CacheRoot = $(if ($env:VGProMax_DEPS) { $env:VGProMax_DEPS } else { Join-Path $env:LOCALAPPDATA 'VGProMax/external' }),
+    [string]$VisualStudioPath = $env:VSINSTALLDIR
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,10 +72,19 @@ foreach ($path in @($cacheRoot, $tiffSource, $jsonHeader, $cacheFile, $nativeLib
     Assert-ExternalPath $path
 }
 
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw "Visual Studio locator was not found: $vswhere" }
-$vsPath = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if ($LASTEXITCODE -ne 0 -or -not $vsPath) { throw 'Install Visual Studio 2026 with MSBuild and the v145 x64 C++ toolset.' }
+$vsPath = $null
+if ($VisualStudioPath -and (Test-Path -LiteralPath $VisualStudioPath -PathType Container)) {
+    $vsPath = (Resolve-Path -LiteralPath $VisualStudioPath).ProviderPath
+} else {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw "Visual Studio locator was not found: $vswhere" }
+    $vsPath = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -ne 0 -or -not $vsPath) { throw 'Install Visual Studio 2026 with MSBuild and the v145 x64 C++ toolset.' }
+}
+$vcTools = Join-Path $vsPath 'VC/Tools/MSVC'
+if (-not (Test-Path -LiteralPath $vcTools -PathType Container)) {
+    throw "The selected Visual Studio installation has no MSVC C++ toolset: '$vsPath'."
+}
 $generator = 'Visual Studio 18 2026'
 $toolset = 'v145'
 $cmake = Join-Path $vsPath 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
