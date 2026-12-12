@@ -45,6 +45,23 @@ void GrayscaleWindowController::resetMprWindow() {
     if (mpr_.histogram.finiteSamples && !showingProjection()) panel_.setManualEndpoints(mpr_.low, mpr_.high);
 }
 
+std::array<double, 2> GrayscaleWindowController::mprWindowEndpoints() const noexcept {
+    return {mpr_.low, mpr_.high};
+}
+
+void GrayscaleWindowController::setMprWindowEndpoints(std::array<double, 2> endpoints) {
+    if (!std::isfinite(endpoints[0]) || !std::isfinite(endpoints[1]) || endpoints[0] >= endpoints[1]) return;
+    if (mpr_.histogram.finiteSamples) {
+        endpoints[0] = std::clamp(endpoints[0], mpr_.histogram.domainMin, mpr_.histogram.domainMax);
+        endpoints[1] = std::clamp(endpoints[1], mpr_.histogram.domainMin, mpr_.histogram.domainMax);
+        if (endpoints[0] >= endpoints[1]) return;
+    }
+    mpr_.low = endpoints[0];
+    mpr_.high = endpoints[1];
+    applyEndpoints(mpr_);
+    if (mpr_.histogram.finiteSamples && !showingProjection()) panel_.setManualEndpoints(mpr_.low, mpr_.high);
+}
+
 void GrayscaleWindowController::stopEditing() {
     panel_.setOnManualChanged({});
 }

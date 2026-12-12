@@ -78,8 +78,9 @@ void MprWorkspaceController::flushDrag() {
     if (mprInput::Dot(changed, changed) <= 1e-24) return;
     const auto offset = drag.pressedLocatorOffset + (pivot - drag.pressed.pivot);
     const auto mask = body ? allMprViews : mprMovedPlanes(view_.centers, imageCenters);
-    if (commitMpr(*geometry, view_.orientation, pivot, shift, offset, imageCenters, mask, true,
-                  body ? BodyEdit::Translate : BodyEdit::None)) syncOffsetFields();
+    const bool preserveSpacing = body && drag.activeRaster.spacing > 0;
+    if (commitMpr(*geometry, view_.orientation, pivot, shift, offset, imageCenters, mask, body,
+                  body ? BodyEdit::Translate : BodyEdit::None, preserveSpacing)) syncOffsetFields();
 }
 
 void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanvas::RightDragEvent& event) {
@@ -91,7 +92,8 @@ void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanv
             inputs_.activeMprPlane->setCurrentIndex(static_cast<int>(index));
         else
             beginPoseGesture();
-        rotationDrag_.emplace(RotationDrag{index, view_.orientation, view_.rasters[index]});
+        rotationDrag_.emplace(RotationDrag{index, view_.orientation, view_.orientation,
+                                           view_.rasters[index], event.pressUv, {}});
         return;
     }
     if (!rotationDrag_ || rotationDrag_->view != index) return;
@@ -101,24 +103,30 @@ void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanv
     }
     auto& drag = *rotationDrag_;
     const auto plane = mprInput::Planes[index];
-    double a = 0, b = 0;
-    if (drag.pending.mode() == mprInput::Mode::RotateCrosshair) {
+    auto candidate = drag.pending.mode() == mprInput::Mode::RotateVolume ? drag.pressed : drag.pending;
+    if (candidate.mode() == mprInput::Mode::RotateCrosshair) {
         const auto& raster = drag.activeRaster;
-        const auto pivotUv = mprPivotSourceUv(raster, drag.pending.frame(plane).reference, *view_.pivot, view_.centers[index]);
+        const auto pivotUv = mprPivotSourceUv(raster, candidate.frame(plane).reference, *view_.pivot, view_.centers[index]);
         const auto radial = [pivotUv, &raster](QPointF uv) {
             return mprInput::Vec2{(uv.x() - pivotUv.x()) * raster.width,
                                   (1.0 - uv.y() - pivotUv.y()) * raster.height};
         };
         const auto from = radial(event.previousUv), to = radial(event.uv);
         if (std::hypot(from.x, from.y) >= 0.5 && std::hypot(to.x, to.y) >= 0.5)
-            a = mprInput::ScreenAngleDegrees(from, to).value_or(0.0);
+            if (drag.pending.drag(plane, mprInput::ScreenAngleDegrees(from, to).value_or(0.0)))
+                candidate = drag.pending;
     } else {
-        // Whole-viewport deltas survive reslicing. Reflect Y into source UV
-        // before applying the rotation in the camera's reflected basis.
-        a = -event.viewportDelta.x() * 180.0;
-        b = event.viewportDelta.y() * 180.0;
+        // Build the pose from the press-time orientation and total pointer
+        // displacement so a bent drag path cannot accumulate extra turns.
+        drag.totalViewportDelta += event.viewportDelta;
+        const auto rotationComponents = mprInput::VolumeRotationComponentsFromScreenDelta(
+            plane, {drag.totalViewportDelta.x(), drag.totalViewportDelta.y()});
+        const double a = rotationComponents.x * 180.0;
+        const double b = rotationComponents.y * 180.0;
+        if (std::isfinite(a) && std::isfinite(b)) candidate.drag(plane, a, b);
     }
-    if ((std::abs(a) > 1e-10 || std::abs(b) > 1e-10) && drag.pending.drag(plane, a, b)) drag.dirty = true;
+    drag.pending = candidate;
+    drag.dirty = true;
     if (event.phase == Phase::End) {
         flushDrag(); // Include motion at release even if events were compressed.
         endDrag();
@@ -130,10 +138,12 @@ void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanv
 void MprWorkspaceController::handleCenterDrag(std::size_t index, const MprCanvas::CenterDragEvent& event) {
     using Phase = MprCanvas::CenterDragEvent::Phase;
     if (event.phase == Phase::Begin) {
-        const bool body = view_.orientation.mode() == mprInput::Mode::RotateVolume;
-        if (event.button != (body ? Qt::RightButton : Qt::LeftButton)) return;
+        const auto expectedButton = view_.orientation.mode() == mprInput::Mode::RotateVolume
+            ? Qt::RightButton : Qt::LeftButton;
+        if (event.button != expectedButton) return;
         endDrag();
         if (!canEdit_() || !view_.pivot || !view_.rasters[index].spacing) return;
+        const bool body = view_.orientation.mode() == mprInput::Mode::RotateVolume;
         if (body) beginPoseGesture();
         centerDrag_.emplace(CenterDrag{index, view_.orientation, {*view_.pivot, view_.sourceShift, view_.centers},
             view_.locatorOffset, view_.rasters[index], {}});

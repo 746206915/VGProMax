@@ -431,7 +431,7 @@ private:
         auto* type = new vg::ui::ParameterComboBox(page);
         type->setObjectName(QStringLiteral("reconParamDataType"));
         type->addItem(QStringLiteral("Float32"), RECON_DATA_FLOAT32);
-        type->addItem(QStringLiteral("UInt16 · CUDA 驻留（自动灰度窗）"), RECON_DATA_UINT16);
+        type->addItem(QStringLiteral("UInt16 · 自动灰度窗"), RECON_DATA_UINT16);
         type->setCurrentIndex(type->findData(draft_.dataType));
         reads_.push_back([this, type] { draft_.dataType = type->currentData().toInt(); });
         form->addRow(QStringLiteral("输出数据类型"), type);
@@ -477,7 +477,7 @@ private:
         connect(algorithm, &QComboBox::currentIndexChanged, this,
                 [updateAlgorithmFields](int) { updateAlgorithmFields(); });
         updateAlgorithmFields();
-        form->addRow(heading(card, QStringLiteral("四种迭代算法使用 CUDA IterativeRecon，结果为 Float32。后端选择仍独立于算法；当前迭代算法仅提供 CUDA 后端。"), "caption"));
+        form->addRow(heading(card, QStringLiteral("四种迭代算法使用 CUDA IterativeRecon，内部以 Float32 求解，可输出 Float32 或自动窗 UInt16。后端选择仍独立于算法；当前迭代算法仅提供 CUDA 后端。"), "caption"));
         body->addWidget(card);
 
         QFrame* backendCard = nullptr;
@@ -624,8 +624,6 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
     else if (settings.algorithm == ITER_RECON_ALGORITHM_OS_SART &&
              (!settings.subsetCount || settings.subsetCount > p.ImageQuantity))
         error = QStringLiteral("OS-SART 子集数必须在 1 到投影帧数之间。");
-    else if (settings.algorithm != 0 && p.DataType != RECON_DATA_FLOAT32)
-        error = QStringLiteral("迭代重建只支持 Float32 输出。");
     else if (settings.algorithm == ITER_RECON_ALGORITHM_CGLS && settings.relaxation != 1.0f)
         error = QStringLiteral("CGLS 的松弛因子必须为 1.0。");
     else if (!finite(p.StartAngle) || !finite(p.AngleExtent) || !finite(p.DetectorOffsetV) ||

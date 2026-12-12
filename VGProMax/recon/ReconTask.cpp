@@ -156,7 +156,7 @@ bool ReconTask::StartIterative(const ReconParam& param, ProjectionInput projecti
                                ReconBackend backend, const IterReconOptions& options,
                                OutputAllocator allocateHostOutput, SelectionCallback onSelected) {
     if ((backend != RECON_BACKEND_AUTOMATIC && backend != RECON_BACKEND_CUDA) ||
-        param.DataType != RECON_DATA_FLOAT32 || !allocateHostOutput)
+        (param.DataType != RECON_DATA_FLOAT32 && param.DataType != RECON_DATA_UINT16) || !allocateHostOutput)
         return false;
     const bool started = StartImpl(param, std::move(projections), false, backend,
                                    std::move(allocateHostOutput), false, std::move(onSelected), false, &options);
@@ -615,17 +615,26 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
             if (code == ITER_RECON_SUCCESS)
                 code = IterRecon_Run(created, projections_.pixels.data());
             if (code == ITER_RECON_SUCCESS && !IsCancellationRequested()) {
-                const size_t byteCount = voxelCount * sizeof(float);
+                const auto outputScalarType = ToScalarType(param_.DataType);
+                const size_t bytesPerVoxel = vg::imaging::ScalarTypeSize(outputScalarType);
+                if (!bytesPerVoxel || voxelCount > std::numeric_limits<size_t>::max() / bytesPerVoxel)
+                    throw std::invalid_argument("iterative output size overflows addressable storage");
+                const size_t byteCount = voxelCount * bytesPerVoxel;
                 auto output = allocateOutput_ ? allocateOutput_(byteCount) : WritableOutput{};
                 if (!output.owner || !output.data || output.byteCount != byteCount ||
-                    reinterpret_cast<std::uintptr_t>(output.data) % alignof(float) != 0) {
+                    reinterpret_cast<std::uintptr_t>(output.data) %
+                        (param_.DataType == RECON_DATA_UINT16 ? alignof(uint16_t) : alignof(float)) != 0) {
                     code = ITER_RECON_INVALID_ARGUMENT;
                     completed.message = "invalid host iterative reconstruction output storage";
                 } else {
-                    code = IterRecon_CopyOutput(created, static_cast<float*>(output.data), voxelCount);
+                    code = param_.DataType == RECON_DATA_UINT16
+                        ? IterRecon_CopyOutputUInt16(created, static_cast<uint16_t*>(output.data), voxelCount)
+                        : IterRecon_CopyOutput(created, static_cast<float*>(output.data), voxelCount);
                     if (code == ITER_RECON_SUCCESS) {
                         completed.hostOutput = std::move(output.owner);
                         completed.hostOutputBytes = byteCount;
+                        if (param_.DataType == RECON_DATA_UINT16)
+                            completed.message = "UInt16 automatic window applied by iterative reconstruction.";
                     }
                 }
             } else if (IsCancellationRequested()) {
@@ -659,8 +668,8 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (cancelRequested_) code = ITER_RECON_CANCELLED;
-        completed.dataType = RECON_DATA_FLOAT32;
-        completed.scalarType = vg::imaging::ScalarType::Float32;
+        completed.dataType = param_.DataType;
+        completed.scalarType = ToScalarType(param_.DataType);
         completed.code = code == ITER_RECON_SUCCESS ? RECON_SUCCESS :
                          code == ITER_RECON_CANCELLED ? RECON_CANCELLED :
                          code == ITER_RECON_OUT_OF_MEMORY ? RECON_OUT_OF_MEMORY :

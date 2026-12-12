@@ -5,7 +5,8 @@ layout(location = 0) out vec4 fragColor;
 
 layout(push_constant) uniform SliceView {
     vec4 windowLevel; // center, width, source scale, nearest flag
-    vec4 uv;          // top-down UV at (0,0), and UV per framebuffer pixel
+    vec4 uv;          // source UV at (0,0), and source UV per framebuffer X pixel
+    vec4 uvStepY;     // source UV per framebuffer Y pixel in xy
     vec4 firstLine;   // framebuffer unit normal, intercept, enabled
     vec4 secondLine;
     vec4 firstColor;
@@ -50,10 +51,9 @@ float endpointGray(float value, vec2 sourceUv) {
 
 void main() {
     vec2 pixel = gl_FragCoord.xy;
-    vec2 uv = view.uv.xy + pixel * view.uv.zw;
-    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))
+    vec2 sourceUv = view.uv.xy + pixel.x * view.uv.zw + pixel.y * view.uvStepY.xy;
+    if (any(lessThan(sourceUv, vec2(0.0))) || any(greaterThanEqual(sourceUv, vec2(1.0))))
         discard;
-    vec2 sourceUv = vec2(uv.x, 1.0 - uv.y); // Keep the existing display orientation.
     float value;
     if (view.windowLevel.w > 0.5) {
         ivec2 size = textureSize(imageSampler, 0);

@@ -17,7 +17,6 @@
 #define ITER_RECON_API __attribute__((visibility("default")))
 #endif
 
-// Algorithms implemented by the CUDA iterative reconstruction DLL.
 enum IterReconAlgorithm {
     ITER_RECON_ALGORITHM_SIRT = 1,
     ITER_RECON_ALGORITHM_SART = 2,
@@ -29,7 +28,7 @@ struct IterReconOptions {
     IterReconAlgorithm algorithm = ITER_RECON_ALGORITHM_SIRT;
     unsigned int iterations = 20;
     float relaxation = 1.0f;
-    unsigned int subsetCount = 4; // OS-SART only. Views are assigned to interleaved subsets.
+    unsigned int subsetCount = 4;
 };
 
 struct IterReconContext;
@@ -51,14 +50,11 @@ enum IterReconResult {
 extern "C" {
 
 /**
- * Creates a CUDA iterative reconstruction context. Geometry and input image fields
- * use the same units, detector convention, and layout as ReconParam in
- * FDKRecon/include/ReconApi.h. The result is always Float32 attenuation in
- * inverse millimetres. DataType must be RECON_DATA_FLOAT32. CGLS requires a
- * relaxation of exactly 1.0. Call
- * IterRecon_ProbeCuda first when the caller needs an explicit device check.
- * The context copies lightImage during creation, so its input storage may be
- * released after this function returns.
+ * Creates a CUDA reconstruction context using ReconParam geometry. The
+ * iterative solution is calculated in Float32 attenuation, in inverse
+ * millimetres. DataType selects Float32 or copied UInt16 output. UInt16 output
+ * uses a global sampled P99.9 automatic window. CGLS requires relaxation ==
+ * 1.0. lightImage is copied during creation.
  */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Create(
     const ReconParam* param, const IterReconOptions* options, IterReconHandle* outHandle);
@@ -67,31 +63,32 @@ ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Create(
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_ProbeCuda(
     int deviceId, char* deviceName, size_t nameCapacity);
 
-/**
- * Runs the selected iterative algorithm on frame-major UInt16 projections. Input storage remains
- * borrowed only for this call. A new run replaces any previous output.
- */
+/** Runs the selected method on frame-major UInt16 projection data. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Run(
     IterReconHandle handle, const uint16_t* projections);
 
-/** Copies the completed Float32 volume in X-fastest, Z-slowest order. */
+/** Copies Float32 output in X-fastest, Z-slowest order. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_CopyOutput(
     IterReconHandle handle, float* output, size_t elementCount);
 
-/** Returns a handle-owned pointer to completed output, valid until the next run or destroy. */
+/** Converts the completed Float32 volume and copies UInt16 output. */
+ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_CopyOutputUInt16(
+    IterReconHandle handle, uint16_t* output, size_t elementCount);
+
+/** Returns the handle-owned completed Float32 volume. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_GetOutput(
     IterReconHandle handle, const float** output);
 
 /** Returns the current run progress in [0, 1]. */
 ITER_RECON_API float ITER_RECON_CALL IterRecon_GetProgress(IterReconHandle handle);
 
-/** May be called by another thread while IterRecon_Run is executing. */
+/** May be called from another thread while IterRecon_Run is executing. */
 ITER_RECON_API void ITER_RECON_CALL IterRecon_Cancel(IterReconHandle handle);
 
-/** Returns a library-owned diagnostic string, valid until the next operation. */
+/** Returns the last library-owned diagnostic string. */
 ITER_RECON_API const char* ITER_RECON_CALL IterRecon_GetLastError(IterReconHandle handle);
 
-/** Releases a context. The caller must wait for IterRecon_Run to return first. */
+/** Destroys the context after IterRecon_Run has returned. */
 ITER_RECON_API void ITER_RECON_CALL IterRecon_Destroy(IterReconHandle handle);
 
 }

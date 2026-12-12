@@ -111,6 +111,10 @@
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).targets" Condition="'$(ReconEnableCuda)' == 'true'" />
   </ImportGroup>
+  <Target Name="RequireFdkGpuBuild" BeforeTargets="PrepareForBuild"
+          Condition="'$(ReconEnableCuda)' != 'true' and '$(ReconEnableVulkan)' != 'true'">
+    <Error Text="FDKRecon project builds require CUDA or Vulkan Compute support." />
+  </Target>
   <Target Name="DeployFdkCudaRuntime" AfterTargets="Build" Condition="'$(ReconEnableCuda)' == 'true'">
     <Error Condition="!Exists('$(CudaToolkitDir)bin\x64\cufft64_12.dll')"
            Text="CUDA FDKRecon requires cufft64_12.dll from CUDA Toolkit $(CudaVersion)." />

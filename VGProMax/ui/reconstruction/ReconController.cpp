@@ -57,9 +57,11 @@ QString LoadedModulePath(const wchar_t* moduleName) {
 
 void LogLoadedReconModules() {
     const auto fdk = LoadedModulePath(L"FDKRecon.dll");
+    const auto iterative = LoadedModulePath(L"IterativeRecon.dll");
     const auto cufft = LoadedModulePath(L"cufft64_12.dll");
     qCWarning(reconBackendDiagnostics).noquote()
         << "Loaded FDKRecon.dll:" << (fdk.isEmpty() ? QStringLiteral("<not loaded>") : fdk)
+        << "; IterativeRecon.dll:" << (iterative.isEmpty() ? QStringLiteral("<not loaded>") : iterative)
         << "; cufft64_12.dll:" << (cufft.isEmpty() ? QStringLiteral("<not loaded>") : cufft);
 }
 
@@ -232,10 +234,6 @@ void ReconController::start() {
         fail(QStringLiteral("迭代算法当前仅支持 CUDA 后端，请选择自动或 CUDA。"));
         return;
     }
-    if (iterativeRequest_ && request_.DataType != RECON_DATA_FLOAT32) {
-        fail(QStringLiteral("迭代算法只支持 Float32 输出。"));
-        return;
-    }
     productLog::event(productLog::Level::Info, "recon.request.begin", requestedBackend_);
     auto& brightField = settings.brightField;
     // The panel clears the path to disable external bright-field correction.
@@ -274,11 +272,11 @@ void ReconController::start() {
         fail(QStringLiteral("Reconstruction output size exceeds the addressable range."));
         return;
     }
-    if (!installVolume_ && !installDeviceVolume_) {
+    if (iterativeRequest_ ? !installVolume_ : (!installVolume_ && !installDeviceVolume_)) {
         fail(QStringLiteral("No reconstruction result handler is available."));
         return;
     }
-    if (requestedBackend_ == RECON_BACKEND_CUDA && !installDeviceVolume_) {
+    if (!iterativeRequest_ && requestedBackend_ == RECON_BACKEND_CUDA && !installDeviceVolume_) {
         fail(QStringLiteral("No resident CUDA result handler is available."));
         return;
     }
@@ -295,7 +293,7 @@ void ReconController::start() {
         : Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
     if (iterativeRequest_) probed = RECON_BACKEND_CUDA;
     LogLoadedReconModules();
-    // The pointer is thread-local and valid only until the next FDK operation.
+    // The pointer is thread-local and valid only until the next engine operation.
     // Own the UTF-8 diagnostic now, before reading input or dispatching work.
     const bool autoCpu = !iterativeRequest_ && requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
     const auto probeDiagnostic = probeCode != RECON_SUCCESS || autoCpu
@@ -307,13 +305,14 @@ void ReconController::start() {
         return;
     }
     if (autoCpu) probeCpuReason_ = probeDiagnostic;
-    if (probed != RECON_BACKEND_CUDA && request_.DataType == RECON_DATA_UINT16) {
+    if (!iterativeRequest_ && probed != RECON_BACKEND_CUDA && request_.DataType == RECON_DATA_UINT16) {
         fail(QStringLiteral("UInt16 自动窗输出需要 CUDA 驻留重建，请选择可用的 CUDA 后端。现有体数据未改变。"));
         return;
     }
-    convertResidentOutputToUInt16_ = request_.DataType == RECON_DATA_UINT16 &&
+    convertResidentOutputToUInt16_ = !iterativeRequest_ && request_.DataType == RECON_DATA_UINT16 &&
                                      probed == RECON_BACKEND_CUDA;
-    if (probed == RECON_BACKEND_CUDA ? !installDeviceVolume_ : !installVolume_) {
+    if (iterativeRequest_ ? !installVolume_ :
+        (probed == RECON_BACKEND_CUDA ? !installDeviceVolume_ : !installVolume_)) {
         fail(QStringLiteral("当前后端没有可用的重建结果接收方。现有体数据未改变。"));
         return;
     }
@@ -390,7 +389,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
     try {
         productLog::event(productLog::Level::Info, "recon.worker.dispatch");
         qCWarning(reconBackendDiagnostics).noquote()
-            << "FDK input: ImageWidth=" << request_.ImageWidth
+            << (iterativeRequest_ ? "Iterative input: ImageWidth=" : "FDK input: ImageWidth=") << request_.ImageWidth
             << "ImageHeight=" << request_.ImageHeight
             << "ImageQuantity=" << request_.ImageQuantity
             << "Rxn=" << request_.Rxn << "Ryn=" << request_.Ryn << "Rzn=" << request_.Rzn
@@ -496,7 +495,8 @@ void ReconController::poll() {
         return;
     }
 
-    qCWarning(reconBackendDiagnostics) << "Recon_Run completed in" << reconTimer_.elapsed() << "ms";
+    qCWarning(reconBackendDiagnostics) << (iterativeRequest_ ? "IterRecon_Run completed in" : "Recon_Run completed in")
+                                       << reconTimer_.elapsed() << "ms";
 
     pollTimer_->stop();
     phase_ = Phase::Delivering;

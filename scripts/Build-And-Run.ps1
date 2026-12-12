@@ -6,7 +6,6 @@ param(
     [string]$VulkanSdk = $env:VULKAN_SDK,
     [string]$CudaToolkitDir,
     [string]$DependenciesRoot = $env:VGProMax_DEPS,
-    [switch]$CpuOnly,
     [switch]$BuildOnly
 )
 
@@ -125,7 +124,13 @@ if (-not $CudaToolkitDir) {
 }
 $CudaToolkitDir = [IO.Path]::GetFullPath($CudaToolkitDir).TrimEnd('\', '/') + '\'
 $cudaRules = Join-Path $CudaToolkitDir 'extras/visual_studio_integration/MSBuildExtensions/CUDA 13.5.props'
-$cudaEnabled = -not $CpuOnly -and (Test-Path -LiteralPath $cudaRules -PathType Leaf)
+if (-not (Test-Path -LiteralPath (Join-Path $CudaToolkitDir 'bin/nvcc.exe') -PathType Leaf)) {
+    $missingNvcc = Join-Path $CudaToolkitDir 'bin/nvcc.exe'
+    throw "CUDA Toolkit 13.5 is required. Missing '$missingNvcc'."
+}
+if (-not (Test-Path -LiteralPath $cudaRules -PathType Leaf)) {
+    throw "CUDA Toolkit 13.5 with Visual Studio integration is required. Missing '$cudaRules'."
+}
 
 $vsInstallPath = Find-VisualStudio
 
@@ -144,13 +149,7 @@ $buildArguments = @(
     "/p:VGProMaxDepsRoot=$DependenciesRoot",
     '/p:ReconEnableVulkan=false'
 )
-if ($cudaEnabled) {
-    Write-Host "Building with CUDA Toolkit at $CudaToolkitDir"
-    $buildArguments += @('/p:ReconEnableCuda=true', "/p:CudaToolkitDir=$CudaToolkitDir")
-} else {
-    Write-Host 'CUDA Toolkit 13.5 was not found or -CpuOnly was selected. Building CPU-only.'
-    $buildArguments += '/p:ReconEnableCuda=false'
-}
+$buildArguments += @('/p:ReconEnableCuda=true', "/p:CudaToolkitDir=$CudaToolkitDir")
 if ($BuildOnly) {
     $buildArguments += '/p:VGProMaxDeployQt=false'
 }
@@ -160,8 +159,7 @@ if ($LASTEXITCODE -ne 0) { throw "VGProMax solution build failed with exit code 
 if ($BuildOnly) { return }
 
 $configurationDirectory = $Configuration
-$outputFlavor = if ($cudaEnabled) { "x64/$configurationDirectory" } else { "x64/cpu-only/$configurationDirectory" }
-$application = Join-Path $repoRoot "$outputFlavor/VGProMax.exe"
+$application = Join-Path $repoRoot "x64/$configurationDirectory/VGProMax.exe"
 if (-not (Test-Path -LiteralPath $application -PathType Leaf)) { throw "Built application was not found: $application" }
 $env:PATH = "$QtInstall/bin;$env:PATH"
 Push-Location -LiteralPath (Split-Path -Parent $application)

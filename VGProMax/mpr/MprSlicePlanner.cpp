@@ -50,6 +50,23 @@ mprInput::VolumeGrid mprGrid(const vg::app::VolumeGeometry& geometry) {
             {mprVector(geometry.axisX), mprVector(geometry.axisY), mprVector(geometry.axisZ)}};
 }
 
+std::array<double, 3> mprBodyFrameSupportExtents(const vg::app::VolumeGeometry& geometry,
+    mprInput::Vec3 bodyCenter, const std::array<mprInput::Vec3, 3>& frameCenters) {
+    const auto grid = mprGrid(geometry);
+    double radiusSquared = 0.0;
+    for (std::size_t axis = 0; axis < grid.axes.size(); ++axis) {
+        const double half = 0.5 * (static_cast<double>(grid.sizeXYZ[axis]) - 1.0) * grid.spacingMm[axis];
+        radiusSquared += half * half;
+    }
+    const double radius = std::sqrt(radiusSquared);
+    std::array<double, 3> result{};
+    for (std::size_t frame = 0; frame < result.size(); ++frame) {
+        const auto delta = frameCenters[frame] - bodyCenter;
+        result[frame] = radius + std::sqrt(mprInput::Dot(delta, delta));
+    }
+    return result;
+}
+
 std::array<MprSampleFrame, 3> mprSampleFrames(const vg::app::VolumeGeometry& geometry,
                                                       const mprInput::Geometry& orientation,
                                                       mprInput::Vec3 pivot, mprInput::Vec3 sourceShift,
@@ -140,7 +157,8 @@ static double projectedVolumeHalfSpan(const vg::app::VolumeGeometry& geometry, v
 MprSlicePlanResult prepareMprSlices(
     const vg::app::VolumeGeometry& geometry, const vg::app::AppSliceSession& session,
     const std::array<MprSampleFrame, 3>& frames, ::SliceRequest request, unsigned dirtyViews,
-    const std::array<MprRaster, 3>& currentRasters, bool keepRaster) {
+    const std::array<MprRaster, 3>& currentRasters, bool keepRaster, bool preserveSpacing,
+    const std::array<double, 3>& minimumHalfSpansMm) {
     MprSlicePlanResult result;
     auto& slices = result.slices;
     auto& error = result.error;
@@ -175,15 +193,19 @@ MprSlicePlanResult prepareMprSlices(
             error = QStringLiteral("切面中心超出可表示范围。");
             return result;
         }
-        if (keepRaster) continue;
         // Bound the original volume in the inverse-mapped sampling axes. The
         // untouched active view keeps exactly its previous raster and pitch.
         oblique[index] = volumeOblique || !axisAligned(frame.u) || !axisAligned(frame.v);
         spans[index] = {2.0 * (projectedVolumeHalfSpan(geometry, frame.u) + std::abs(dot(frame.offset, frame.u))),
                         2.0 * (projectedVolumeHalfSpan(geometry, frame.v) + std::abs(dot(frame.offset, frame.v)))};
+        if (index < minimumHalfSpansMm.size() && minimumHalfSpansMm[index] > 0.0) {
+            const double fixedHalfSpan = minimumHalfSpansMm[index];
+            spans[index][0] = std::max(spans[index][0], 2.0 * fixedHalfSpan);
+            spans[index][1] = std::max(spans[index][1], 2.0 * fixedHalfSpan);
+        }
         longestSpan = std::max({longestSpan, spans[index][0], spans[index][1]});
     }
-    if (keepRaster || !dirtyViews) {
+    if ((keepRaster && !preserveSpacing) || !dirtyViews) {
         slices.rasters = currentRasters;
         for (std::size_t index = 0; index < requests.size(); ++index) {
             if (!(dirtyViews & (1u << index))) continue;
@@ -198,12 +220,26 @@ MprSlicePlanResult prepareMprSlices(
         return result;
     }
 
+    if (keepRaster && !preserveSpacing) {
+        for (std::size_t index = 0; index < requests.size(); ++index) {
+            if (!(dirtyViews & (1u << index))) continue;
+            const double previousWidth = static_cast<double>(currentRasters[index].width) * currentRasters[index].spacing;
+            const double previousHeight = static_cast<double>(currentRasters[index].height) * currentRasters[index].spacing;
+            spans[index][0] = std::max(spans[index][0], previousWidth);
+            spans[index][1] = std::max(spans[index][1], previousHeight);
+            longestSpan = std::max({longestSpan, spans[index][0], spans[index][1]});
+        }
+    }
+
     constexpr std::uint32_t maxSide = 4096;
     constexpr std::uint64_t maxPixels = 4 * 1024 * 1024;
     constexpr std::uint64_t maxSamples = 24 * 1024 * 1024;
     const auto pixelBudget = std::min(maxPixels, maxSamples / std::max(1u, request.slabPixels));
     const float finestSpacing = *std::min_element(voxelSpacing.begin(), voxelSpacing.end());
-    const double initialSpacing = std::max<double>(finestSpacing, longestSpan / (maxSide - 2));
+    bool preserveExistingExtent = preserveSpacing && currentRasters[0].spacing > 0;
+    bool preserveCurrentSpacing = preserveExistingExtent;
+    const double initialSpacing = preserveCurrentSpacing
+        ? currentRasters[0].spacing : std::max<double>(finestSpacing, longestSpan / (maxSide - 2));
     float spacing = initialSpacing <= std::numeric_limits<float>::max()
         ? static_cast<float>(initialSpacing) : std::numeric_limits<float>::infinity();
     slices.rasters = currentRasters;
@@ -222,7 +258,12 @@ MprSlicePlanResult prepareMprSlices(
             auto& plane = requests[index];
             plane.width = dimension(spans[index][0], oblique[index]);
             plane.height = dimension(spans[index][1], oblique[index]);
-            plane.spacing = spacing;
+            if (preserveExistingExtent) {
+                plane.width = std::max(plane.width, currentRasters[index].width);
+                plane.height = std::max(plane.height, currentRasters[index].height);
+            }
+            plane.spacing = preserveExistingExtent && currentRasters[index].spacing > 0
+                ? currentRasters[index].spacing : spacing;
             if (plane.width > maxSide || plane.height > maxSide) {
                 pixels = pixelBudget + 1;
                 break;
@@ -239,6 +280,8 @@ MprSlicePlanResult prepareMprSlices(
             result.success = true;
             return result;
         }
+        if (preserveCurrentSpacing) preserveCurrentSpacing = false;
+        preserveExistingExtent = false;
         spacing *= 1.5f;
     }
     error = QStringLiteral("切片物理范围过大，无法分配三向预览。");

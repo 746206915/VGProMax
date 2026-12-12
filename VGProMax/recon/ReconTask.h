@@ -94,7 +94,7 @@ public:
     // Retains the projection owner, not a copy of the pixels. Copies lightImage.
     bool StartWithHostOutput(const ReconParam& param, ProjectionInput projections,
                              ReconBackend backend, OutputAllocator allocateOutput);
-    // Formal display path: Host allocator for CPU only, resident ownership for CUDA.
+    // Formal display path: Host allocator for the CPU backend, resident ownership for CUDA.
     bool StartForDisplay(const ReconParam& param, ProjectionInput projections,
                          ReconBackend backend, OutputAllocator allocateHostOutput,
                          SelectionCallback onSelected = {},

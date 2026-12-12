@@ -11,6 +11,7 @@
     <RootNamespace>VGProMax</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <QtInstall Condition="'$(QtInstall)' == '' and '$(VGProMax_QtInstall)' != ''">$(VGProMax_QtInstall)</QtInstall>
+    <QtInstall Condition="'$(QtInstall)' == ''">C:\Qt\6.12.1\msvc2022_64</QtInstall>
     <QtVsProjectSettings>true</QtVsProjectSettings>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -25,14 +26,14 @@
   <ImportGroup Label="PropertySheets"><Import Project="..\VGProMax.props" /></ImportGroup>
   <Import Project="$(VGProMaxProjectRoot)Tiff.props" />
   <PropertyGroup>
-    <QtInstall>C:\Qt\6.12.1\msvc2022_64</QtInstall>
     <QtModules>core;gui;widgets</QtModules>
     <QtBuildConfig>release</QtBuildConfig>
+    <VGProMaxQtPresentRuntime Condition="'$(VGProMaxQtPresentRuntime)' == ''"></VGProMaxQtPresentRuntime>
     <QMakeCodeLines>$(QMakeCodeLines);win32:CONFIG -= entrypoint</QMakeCodeLines>
     <CudaVersion Condition="'$(CudaVersion)' == ''">13.5</CudaVersion>
     <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
     <Volume3DCudaInclude>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))include</Volume3DCudaInclude>
-    <Volume3DEnableCudaInterop Condition="'$(Volume3DEnableCudaInterop)' == '' and '$(ReconEnableCuda)' != 'false' and Exists('$(Volume3DCudaInclude)\cuda.h')">true</Volume3DEnableCudaInterop>
+    <Volume3DEnableCudaInterop Condition="'$(Volume3DEnableCudaInterop)' == '' and Exists('$(Volume3DCudaInclude)\cuda.h')">true</Volume3DEnableCudaInterop>
     <Volume3DEnableCudaInterop Condition="'$(Volume3DEnableCudaInterop)' == ''">false</Volume3DEnableCudaInterop>
     <TargetName>VGProMax</TargetName>
   </PropertyGroup>

@@ -37,6 +37,19 @@ inline constexpr std::array<Basis, 3> BaseBases{{
     {{0, 1, 0}, {0, 0, 1}, {1, 0, 0}}    // YZ
 }};
 
+// Convert a top-down viewport drag to the two source-plane rotation
+// components used by Geometry::drag. YZ displays source V to the right and
+// source U downward, so its components must be transposed with their signs.
+[[nodiscard]] inline constexpr Vec2 VolumeRotationComponentsFromScreenDelta(
+    Plane plane, Vec2 topDownDelta) noexcept {
+    switch (plane) {
+    case Plane::XY:
+    case Plane::XZ: return {-topDownDelta.x, topDownDelta.y};
+    case Plane::YZ: return {-topDownDelta.y, -topDownDelta.x};
+    }
+    return {};
+}
+
 struct Line {
     Plane other;
     Vec2 direction; // Unit direction in the reference image's (column, row) axes. Sign is arbitrary.

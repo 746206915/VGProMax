@@ -40,8 +40,6 @@ private:
     QWidget& calibration_;
     QStackedWidget& inspector_;
     QPushButton& loadData_;
-    QPushButton& sliceMode_;
-    QPushButton& reconMode_;
     QStatusBar& footer_;
     ImportWorkflowController& imports_;
     std::unique_ptr<FileDropRouter> dropRouter_;

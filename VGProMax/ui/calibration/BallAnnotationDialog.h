@@ -19,7 +19,6 @@ class QPushButton;
 class QThread;
 class QCloseEvent;
 class QShowEvent;
-class QProgressDialog;
 class QProgressBar;
 class QTimer;
 class QWheelEvent;
@@ -39,7 +38,6 @@ struct BallFrameLabel {
 };
 
 struct BallInferenceResult;
-struct IndexedBallImportResult;
 
 class BallAnnotationDialog final : public QDialog {
     Q_OBJECT
@@ -55,9 +53,6 @@ private:
     void addRegion(double left, double top, double right, double bottom, bool foreground);
     void undoSeed();
     void importAnnotations();
-    void importIndexedCenterAnnotations();
-    void finishIndexedCenterImport(QThread* worker,
-                                   const std::shared_ptr<IndexedBallImportResult>& result);
     void exportAnnotations();
     void importModel();
     void exportModel();
@@ -76,7 +71,6 @@ private:
     vg::calibration::ball::Network previousModel_;
     QImage displayImage_;
     std::shared_ptr<BallInferenceResult> inferenceResult_;
-    std::shared_ptr<IndexedBallImportResult> indexedImportResult_;
     const vg::app::AppProjectionInput* modelProjectionIdentity_ = nullptr;
     std::uint32_t inferenceFrame_ = 0;
     std::uint32_t displayFrame_ = 0;
@@ -89,10 +83,7 @@ private:
     std::uint64_t trainedRevision_ = 0;
     std::uint64_t failedTrainingRevision_ = 0;
     QThread* inferenceWorker_ = nullptr;
-    QThread* indexedImportWorker_ = nullptr;
-    QProgressDialog* indexedImportProgress_ = nullptr;
     QProgressBar* trainingProgress_ = nullptr;
-    QTimer* indexedImportTimer_ = nullptr;
     QTimer* trainingProgressTimer_ = nullptr;
     bool closed_ = false;
     double canvasZoom_ = 1.0;
@@ -102,7 +93,6 @@ private:
     QLabel* status_ = nullptr;
     QPushButton* undo_ = nullptr;
     QPushButton* importSeeds_ = nullptr;
-    QPushButton* importIndexedCenters_ = nullptr;
     QPushButton* exportSeeds_ = nullptr;
     QPushButton* importModel_ = nullptr;
     QPushButton* exportModel_ = nullptr;

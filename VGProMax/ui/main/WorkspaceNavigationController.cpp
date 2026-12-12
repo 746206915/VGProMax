@@ -29,7 +29,6 @@ WorkspaceNavigationController::WorkspaceNavigationController(QMainWindow& window
     ImportWorkflowController& imports, std::function<bool()> canBeginImport)
     : pages_(*shell.workspacePages), workspace_(*workspace.splitter), calibration_(*panels.calibPage),
       inspector_(*panels.side), loadData_(*shell.loadData),
-      sliceMode_(*panels.sliceMode), reconMode_(*panels.reconMode),
       footer_(*window.statusBar()), imports_(imports) {
     connect(shell.calibNavigation, &QPushButton::clicked, this, &WorkspaceNavigationController::showCalibration);
     connect(shell.workspaceNavigation, &QPushButton::clicked, this, &WorkspaceNavigationController::showWorkspace);
@@ -63,8 +62,6 @@ void WorkspaceNavigationController::showCalibration() {
 
 void WorkspaceNavigationController::selectInspectorMode(int mode) {
     inspector_.setCurrentIndex(mode);
-    sliceMode_.setProperty("vgPrimaryAction", mode == 0);
-    reconMode_.setProperty("vgPrimaryAction", mode == 1);
 }
 
 void WorkspaceNavigationController::openDataImport() {

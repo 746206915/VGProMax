@@ -17,7 +17,6 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QProgressBar>
-#include <QProgressDialog>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QShowEvent>
@@ -28,8 +27,6 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
-#include <tiffio.h>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -37,7 +34,6 @@
 #include <iterator>
 #include <limits>
 #include <utility>
-#include <unordered_set>
 
 using namespace vg::calibration::ball;
 
@@ -146,106 +142,6 @@ std::vector<FrameAnnotation> annotationsByFrame(const std::vector<BallFrameLabel
         return left.frame < right.frame;
     });
     return grouped;
-}
-
-struct IndexedBallOverlay {
-    double centerX = 0.0;
-    double centerY = 0.0;
-    double radius = 0.0;
-    std::size_t area = 0;
-};
-
-std::optional<std::uint8_t> paletteIndex(std::uint16_t* red, std::uint16_t* green,
-                                        std::uint16_t* blue, int entryCount,
-                                        std::array<int, 3> color) {
-    int bestDistance = std::numeric_limits<int>::max();
-    int bestIndex = -1;
-    for (int index = 0; index < entryCount; ++index) {
-        const int dr = std::abs(static_cast<int>(red[index] / 257) - color[0]);
-        const int dg = std::abs(static_cast<int>(green[index] / 257) - color[1]);
-        const int db = std::abs(static_cast<int>(blue[index] / 257) - color[2]);
-        const int distance = dr + dg + db;
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            bestIndex = index;
-        }
-    }
-    if (bestIndex < 0 || bestDistance > 3) return std::nullopt;
-    return static_cast<std::uint8_t>(bestIndex);
-}
-
-std::array<std::optional<IndexedBallOverlay>, 2> indexedBallCircles(
-    std::span<const std::uint8_t> pixels, std::uint32_t width, std::uint32_t height,
-    std::uint8_t brightIndex, std::uint8_t darkIndex, const Cancel& cancelled) {
-    std::array<std::optional<IndexedBallOverlay>, 2> best;
-    if (!width || !height || pixels.size() != static_cast<std::size_t>(width) * height) return best;
-    try {
-        const std::array colors{brightIndex, darkIndex};
-        std::array<std::unordered_set<std::size_t>, 2> remaining;
-        remaining[0].reserve(12000);
-        remaining[1].reserve(12000);
-        for (std::size_t index = 0; index < pixels.size(); ++index) {
-            if ((index & 0x3ffff) == 0 && cancelled && cancelled()) return {};
-            if (pixels[index] == colors[0]) remaining[0].insert(index);
-            else if (pixels[index] == colors[1]) remaining[1].insert(index);
-        }
-
-        std::vector<std::size_t> pending;
-        for (int colorIndex = 0; colorIndex < 2; ++colorIndex) {
-            auto& pixelsToVisit = remaining[colorIndex];
-            auto& selected = best[colorIndex];
-            while (!pixelsToVisit.empty()) {
-                pending.clear();
-                const auto start = *pixelsToVisit.begin();
-                pixelsToVisit.erase(start);
-                pending.push_back(start);
-                std::size_t area = 0;
-                std::uint32_t minimumX = width, minimumY = height, maximumX = 0, maximumY = 0;
-                double sumX = 0.0;
-                double sumY = 0.0;
-                while (!pending.empty()) {
-                    if ((area & 0x3ff) == 0 && cancelled && cancelled()) return {};
-                    const auto current = pending.back();
-                    pending.pop_back();
-                    const auto x = static_cast<std::uint32_t>(current % width);
-                    const auto y = static_cast<std::uint32_t>(current / width);
-                    ++area;
-                    sumX += x;
-                    sumY += y;
-                    minimumX = std::min(minimumX, x);
-                    minimumY = std::min(minimumY, y);
-                    maximumX = std::max(maximumX, x);
-                    maximumY = std::max(maximumY, y);
-                    const int minimumNeighborY = std::max(0, static_cast<int>(y) - 1);
-                    const int maximumNeighborY = std::min(static_cast<int>(height) - 1, static_cast<int>(y) + 1);
-                    const int minimumNeighborX = std::max(0, static_cast<int>(x) - 1);
-                    const int maximumNeighborX = std::min(static_cast<int>(width) - 1, static_cast<int>(x) + 1);
-                    for (int neighborY = minimumNeighborY; neighborY <= maximumNeighborY; ++neighborY) {
-                        for (int neighborX = minimumNeighborX; neighborX <= maximumNeighborX; ++neighborX) {
-                            const auto neighbor = static_cast<std::size_t>(neighborY) * width + neighborX;
-                            if (pixelsToVisit.erase(neighbor)) {
-                                pending.push_back(neighbor);
-                            }
-                        }
-                    }
-                }
-                const auto boundingWidth = maximumX - minimumX + 1;
-                const auto boundingHeight = maximumY - minimumY + 1;
-                const double aspect = static_cast<double>(std::min(boundingWidth, boundingHeight)) /
-                                      std::max(boundingWidth, boundingHeight);
-                if (area < 1000 || area > 10000 || boundingWidth < 120 || boundingHeight < 120 ||
-                    boundingWidth > 240 || boundingHeight > 240 || aspect < 0.75) continue;
-                if (!selected || area > selected->area) {
-                    selected = IndexedBallOverlay{
-                        sumX / area, sumY / area,
-                        (static_cast<double>(boundingWidth) + boundingHeight - 2.0) / 4.0, area};
-                }
-            }
-        }
-        return best;
-    } catch (...) {
-        return {};
-    }
 }
 
 std::uint32_t floatBitsChecksum(std::span<const float> values) noexcept {
@@ -436,20 +332,6 @@ struct BallInferenceResult {
     std::vector<Candidate> candidates;
 };
 
-struct IndexedBallImportResult {
-    std::uint64_t generation = 0;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint32_t frameCount = 0;
-    std::size_t totalFrames = 0;
-    std::vector<BallFrameLabel> seeds;
-    std::vector<std::uint32_t> missingBright;
-    std::vector<std::uint32_t> missingDark;
-    std::atomic<std::uint32_t> processedFrames{0};
-    QString error;
-    std::shared_ptr<std::atomic_bool> cancelled;
-};
-
 class BallAnnotationCanvas final : public QWidget {
 public:
     explicit BallAnnotationCanvas(QWidget* parent = nullptr) : QWidget(parent) {
@@ -512,14 +394,20 @@ protected:
         const QString scoreLabel = QStringLiteral("支持分数（未校准）");
         for (const auto& candidate : candidates_) {
             const QPointF point(imageRect_.left() + candidate.x * sx, imageRect_.top() + candidate.y * sy);
-            painter.setPen(QPen(QColor(QStringLiteral("#61e59d")), 2));
+            painter.setPen(QPen(candidate.edgeRefined ? QColor(QStringLiteral("#61e59d"))
+                                                       : QColor(QStringLiteral("#f0b45f")), 2));
             painter.drawEllipse(point, candidate.radius * sx, candidate.radius * sy);
             painter.drawLine(point + QPointF(-6, 0), point + QPointF(6, 0));
             painter.drawLine(point + QPointF(0, -6), point + QPointF(0, 6));
+            const QString refinementLabel = candidate.edgeRefined
+                ? QStringLiteral("UInt16 边缘 RMS %1 px / 覆盖 %2%")
+                .arg(candidate.edgeRmsPx, 0, 'f', 2)
+                .arg(candidate.edgeCoverage * 100.0, 0, 'f', 0)
+                : QStringLiteral("仅分割候选，边缘拟合未通过");
             painter.drawText(point + QPointF(candidate.radius * sx + 5, -5),
-                QStringLiteral("(%1, %2) %3 %4")
-                    .arg(candidate.x, 0, 'f', 1).arg(candidate.y, 0, 'f', 1)
-                    .arg(scoreLabel).arg(candidate.score, 0, 'f', 2));
+                QStringLiteral("(%1, %2) %3 %4 %5")
+                    .arg(candidate.x, 0, 'f', 2).arg(candidate.y, 0, 'f', 2)
+                    .arg(refinementLabel).arg(scoreLabel).arg(candidate.score, 0, 'f', 2));
         }
 
         for (const auto& seed : seeds_) {
@@ -686,7 +574,6 @@ BallAnnotationDialog::BallAnnotationDialog(QWidget* parent) : QDialog(parent) {
                           QStringLiteral("左键背景框 / 右键球内框")});
     undo_ = new QPushButton(QStringLiteral("撤销标注"), this);
     importSeeds_ = new QPushButton(QStringLiteral("导入标注 JSON…"), this);
-    importIndexedCenters_ = new QPushButton(QStringLiteral("导入索引色中心 TIFF…"), this);
     exportSeeds_ = new QPushButton(QStringLiteral("导出标注 JSON…"), this);
     importModel_ = new QPushButton(QStringLiteral("载入模型…"), this);
     exportModel_ = new QPushButton(QStringLiteral("保存模型…"), this);
@@ -702,7 +589,6 @@ BallAnnotationDialog::BallAnnotationDialog(QWidget* parent) : QDialog(parent) {
     };
     useIconAction(undo_, QStringLiteral("undo-alt"), QStringLiteral("撤销标注"), QStringLiteral("撤销最近一次球内或背景标注"));
     useIconAction(importSeeds_, QStringLiteral("file-import"), QStringLiteral("导入标注 JSON"), QStringLiteral("导入球内和背景标注 JSON"));
-    useIconAction(importIndexedCenters_, QStringLiteral("file-image"), QStringLiteral("导入索引色中心 TIFF"), QStringLiteral("导入索引色中心 TIFF 标注"));
     useIconAction(exportSeeds_, QStringLiteral("file-export"), QStringLiteral("导出标注 JSON"), QStringLiteral("导出球内和背景标注 JSON"));
     useIconAction(importModel_, QStringLiteral("cube"), QStringLiteral("载入分割模型"), QStringLiteral("载入分割模型文件"));
     useIconAction(exportModel_, QStringLiteral("save"), QStringLiteral("保存分割模型"), QStringLiteral("保存当前分割模型"));
@@ -720,7 +606,6 @@ BallAnnotationDialog::BallAnnotationDialog(QWidget* parent) : QDialog(parent) {
 
     auto* annotationControls = new QHBoxLayout;
     annotationControls->addWidget(importSeeds_);
-    annotationControls->addWidget(importIndexedCenters_);
     annotationControls->addWidget(exportSeeds_);
     controls->addLayout(annotationControls);
 
@@ -770,38 +655,11 @@ BallAnnotationDialog::BallAnnotationDialog(QWidget* parent) : QDialog(parent) {
         if (!trainingProgress_ || !inferenceWorker_ || !inferenceWorker_->isRunning() || !inferenceResult_) return;
         trainingProgress_->setValue(inferenceResult_->progressPercent.load(std::memory_order_relaxed));
     });
-    indexedImportProgress_ = new QProgressDialog(QStringLiteral("识别索引色中心十字…"),
-        QStringLiteral("取消"), 0, 360, this);
-    indexedImportProgress_->setWindowTitle(QStringLiteral("导入球心参考标注"));
-    indexedImportProgress_->setWindowModality(Qt::WindowModal);
-    indexedImportProgress_->setMinimumDuration(250);
-    indexedImportProgress_->setAutoClose(false);
-    indexedImportProgress_->setAutoReset(false);
-    indexedImportProgress_->hide();
-    indexedImportTimer_ = new QTimer(this);
-    indexedImportTimer_->setInterval(250);
-    connect(indexedImportProgress_, &QProgressDialog::canceled, this, [this] {
-        if (indexedImportResult_ && indexedImportResult_->cancelled)
-            indexedImportResult_->cancelled->store(true, std::memory_order_relaxed);
-        indexedImportProgress_->setLabelText(QStringLiteral("正在取消 TIFF 标注导入…"));
-    });
-    connect(indexedImportTimer_, &QTimer::timeout, this, [this] {
-        if (!indexedImportResult_ || !indexedImportWorker_) return;
-        const bool cancelled = indexedImportResult_->cancelled->load(std::memory_order_relaxed);
-        const auto completed = indexedImportResult_->processedFrames.load(std::memory_order_relaxed);
-        indexedImportProgress_->setLabelText(cancelled
-            ? QStringLiteral("正在取消 TIFF 标注导入…")
-            : QStringLiteral("已读取并检查 %1 / %2 帧…")
-                .arg(completed).arg(indexedImportResult_->frameCount));
-        indexedImportProgress_->setValue(static_cast<int>(completed));
-    });
-    indexedImportProgress_->setLabelText(QStringLiteral("索引色中心十字导入就绪。"));
 
     connect(frame_, &QSpinBox::valueChanged, this, [this] { updateFrame(); });
     connect(labelMode_, &QComboBox::currentIndexChanged, this, [this] { updateFrame(); });
     connect(undo_, &QPushButton::clicked, this, &BallAnnotationDialog::undoSeed);
     connect(importSeeds_, &QPushButton::clicked, this, &BallAnnotationDialog::importAnnotations);
-    connect(importIndexedCenters_, &QPushButton::clicked, this, &BallAnnotationDialog::importIndexedCenterAnnotations);
     connect(exportSeeds_, &QPushButton::clicked, this, &BallAnnotationDialog::exportAnnotations);
     connect(importModel_, &QPushButton::clicked, this, &BallAnnotationDialog::importModel);
     connect(exportModel_, &QPushButton::clicked, this, &BallAnnotationDialog::exportModel);
@@ -814,15 +672,6 @@ BallAnnotationDialog::BallAnnotationDialog(QWidget* parent) : QDialog(parent) {
 
 BallAnnotationDialog::~BallAnnotationDialog() {
     ++inferenceGeneration_;
-    indexedImportTimer_->stop();
-    if (indexedImportWorker_) indexedImportWorker_->disconnect(this);
-    if (indexedImportWorker_ && indexedImportWorker_->isRunning()) {
-        if (indexedImportResult_ && indexedImportResult_->cancelled)
-            indexedImportResult_->cancelled->store(true, std::memory_order_relaxed);
-        indexedImportWorker_->wait();
-    }
-    delete indexedImportWorker_;
-    indexedImportWorker_ = nullptr;
     if (inferenceWorker_) inferenceWorker_->disconnect(this);
     if (inferenceWorker_ && inferenceWorker_->isRunning()) {
         if (inferenceResult_ && inferenceResult_->cancelled)
@@ -871,17 +720,6 @@ void BallAnnotationDialog::setProjection(vg::app::AppProjectionInput::Ptr projec
 
 void BallAnnotationDialog::updateFrame() {
     const auto generation = ++inferenceGeneration_;
-    if (indexedImportWorker_ && indexedImportWorker_->isRunning()) {
-        if (indexedImportResult_ && indexedImportResult_->cancelled)
-            indexedImportResult_->cancelled->store(true, std::memory_order_relaxed);
-        indexedImportWorker_->disconnect(this);
-        indexedImportWorker_->wait();
-        delete indexedImportWorker_;
-        indexedImportWorker_ = nullptr;
-        indexedImportResult_.reset();
-        indexedImportTimer_->stop();
-        indexedImportProgress_->hide();
-    }
     if (!validProjection(projection_)) {
         candidates_.clear();
         exportCandidates_->setEnabled(false);
@@ -914,7 +752,8 @@ void BallAnnotationDialog::updateFrame() {
         candidates_.clear();
         exportCandidates_->setEnabled(false);
     } else {
-        exportCandidates_->setEnabled(!candidates_.empty());
+        exportCandidates_->setEnabled(std::any_of(candidates_.begin(), candidates_.end(),
+            [](const Candidate& candidate) { return candidate.edgeRefined; }));
     }
     if (displayMatchesFrame) {
         canvas_->setContent(displayImage_, static_cast<int>(displayWidth_), static_cast<int>(displayHeight_),
@@ -1116,40 +955,7 @@ void BallAnnotationDialog::startInference(std::uint64_t generation, std::uint32_
                                           std::memory_order_relaxed);
         });
         if (scores.scores.empty() || cancel()) return;
-        std::vector<PointLabel> centerLabels;
-        const auto currentLabels = std::find_if(groupedSeeds.begin(), groupedSeeds.end(), [frame](const auto& item) {
-            return item.frame == frame;
-        });
-        if (currentLabels != groupedSeeds.end()) {
-            centerLabels = currentLabels->labels;
-            for (const auto& region : currentLabels->regions) {
-                if (!region.foreground) continue;
-                centerLabels.push_back({
-                    region.left + (region.right - region.left) / 2,
-                    region.top + (region.bottom - region.top) / 2,
-                    true
-                });
-            }
-        }
-        auto candidates = centerLabels.empty()
-            ? findCircles(view, scores, {}, cancel)
-            : findCirclesWithHints(view, scores, centerLabels, cancel);
-        std::vector<bool> overlapping(candidates.size(), false);
-        for (std::size_t first = 0; first < candidates.size(); ++first) {
-            for (std::size_t second = first + 1; second < candidates.size(); ++second) {
-                const double separation = std::hypot(candidates[first].x - candidates[second].x,
-                                                     candidates[first].y - candidates[second].y);
-                if (separation < candidates[first].radius + candidates[second].radius) {
-                    overlapping[first] = true;
-                    overlapping[second] = true;
-                }
-            }
-        }
-        std::vector<Candidate> isolatedCandidates;
-        isolatedCandidates.reserve(candidates.size());
-        for (std::size_t index = 0; index < candidates.size(); ++index)
-            if (!overlapping[index]) isolatedCandidates.push_back(candidates[index]);
-        candidates = std::move(isolatedCandidates);
+        auto candidates = findCircles(view, scores, cancel);
         if (cancel()) return;
         result->progressPercent.store(1000, std::memory_order_relaxed);
         result->image = std::move(displayImage);
@@ -1234,7 +1040,7 @@ void BallAnnotationDialog::finishInference(QThread* worker, const std::shared_pt
                 .arg(displayFrame_ + 1));
             return;
         }
-        if (validProjection(projection_) && !closed_ && !indexedImportWorker_) updateFrame();
+        if (validProjection(projection_) && !closed_) updateFrame();
         return;
     }
     if (!result->model.trained()) {
@@ -1302,7 +1108,8 @@ void BallAnnotationDialog::finishInference(QThread* worker, const std::shared_pt
                         displayFrame_, seeds_, candidates_, labelMode_->currentIndex() == 0);
     exportModel_->setEnabled(true);
     revertModel_->setEnabled(previousModel_.trained());
-    exportCandidates_->setEnabled(true);
+    exportCandidates_->setEnabled(std::any_of(candidates_.begin(), candidates_.end(),
+        [](const Candidate& candidate) { return candidate.edgeRefined; }));
     const auto foregroundCount = std::count_if(seeds_.begin(), seeds_.end(), [this](const auto& seed) {
         return seed.frame == inferenceFrame_ && seed.foreground();
     });
@@ -1312,8 +1119,12 @@ void BallAnnotationDialog::finishInference(QThread* worker, const std::shared_pt
     const QString updateStatus = result->validationRejected
         ? QStringLiteral("新模型未通过人工标签损失检查，已回退到上一个模型。")
         : QStringLiteral("新标注已更新模型。Score 未校准。");
-    status_->setText(QStringLiteral("第 %1 帧：球内 %2 项、背景 %3 项，检出 %4 个候选。按 Y 排列。%5")
-        .arg(displayFrame_ + 1).arg(foregroundCount).arg(backgroundCount).arg(candidates_.size()).arg(updateStatus));
+    const auto refinedCount = std::count_if(candidates_.begin(), candidates_.end(),
+        [](const Candidate& candidate) { return candidate.edgeRefined; });
+    const auto segmentationOnlyCount = candidates_.size() - static_cast<std::size_t>(refinedCount);
+    status_->setText(QStringLiteral("第 %1 帧：球内 %2 项、背景 %3 项，UInt16 边缘拟合 %4 个通过，%5 个仅分割候选。按 Y 排列。%6")
+        .arg(displayFrame_ + 1).arg(foregroundCount).arg(backgroundCount).arg(refinedCount)
+        .arg(segmentationOnlyCount).arg(updateStatus));
     if (result->trainingFailed)
         status_->setText(QStringLiteral("模型训练未通过检查，保留上一个模型。可继续标注后重试。"));
 }
@@ -1503,244 +1314,6 @@ void BallAnnotationDialog::exportAnnotations() {
         QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("无法完整写入点标注文件。"));
 }
 
-void BallAnnotationDialog::importIndexedCenterAnnotations() {
-    if (!validProjection(projection_)) return;
-    if (indexedImportWorker_) {
-        QMessageBox::information(this, QStringLiteral("正在导入"),
-            QStringLiteral("请等待当前标注 TIFF 读取完成或先取消导入。"));
-        return;
-    }
-    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择索引色圆心标注 TIFF"), {},
-        QStringLiteral("TIFF 图像 (*.tif *.tiff)"));
-    if (path.isEmpty()) return;
-
-    const auto error = TIFFOpenW(path.toStdWString().c_str(), "r");
-    if (!error) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"), QStringLiteral("无法打开 TIFF 标注图。"));
-        return;
-    }
-    std::unique_ptr<TIFF, decltype(&TIFFClose)> tiff(error, TIFFClose);
-    const auto targetWidth = projection_->width();
-    const auto targetHeight = projection_->height();
-    const auto targetFrames = projection_->depth();
-    std::uint32_t firstPageWidth = 0;
-    std::uint32_t firstPageHeight = 0;
-    std::uint16_t firstPageBits = 0;
-    std::uint16_t firstPageSamples = 0;
-    std::uint16_t firstPagePlanar = 0;
-    std::uint16_t firstPagePhotometric = 0;
-    if (!TIFFSetDirectory(tiff.get(), 0) ||
-        !TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &firstPageWidth) ||
-        !TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &firstPageHeight) ||
-        !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &firstPageBits) ||
-        !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &firstPageSamples) ||
-        !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PLANARCONFIG, &firstPagePlanar) ||
-        !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PHOTOMETRIC, &firstPagePhotometric) ||
-        firstPageWidth != targetWidth || firstPageHeight != targetHeight || firstPageBits != 8 ||
-        firstPageSamples != 1 || firstPagePlanar != PLANARCONFIG_CONTIG ||
-        firstPagePhotometric != PHOTOMETRIC_PALETTE || TIFFIsTiled(tiff.get())) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"),
-            QStringLiteral("TIFF 首页必须是尺寸匹配的 8 位、单样本索引色图像。"));
-        return;
-    }
-    const auto overlayIndices = [&]() -> std::optional<std::pair<std::uint8_t, std::uint8_t>> {
-        uint16_t* red = nullptr;
-        uint16_t* green = nullptr;
-        uint16_t* blue = nullptr;
-        if (!TIFFGetField(tiff.get(), TIFFTAG_COLORMAP, &red, &green, &blue)) return std::nullopt;
-        const auto paletteEntries = static_cast<int>(1u << firstPageBits);
-        const auto bright = paletteIndex(red, green, blue, paletteEntries, {0, 255, 0});
-        const auto dark = paletteIndex(red, green, blue, paletteEntries, {255, 64, 32});
-        if (!bright || !dark) return std::nullopt;
-        return std::pair{*bright, *dark};
-    }();
-    if (!overlayIndices) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"), QStringLiteral("TIFF 调色板中缺少预期的上球或下球颜色。"));
-        return;
-    }
-    bool valid = true;
-    std::uint32_t frameCount = 0;
-    for (;;) {
-        uint32_t imageWidth = 0;
-        uint32_t imageHeight = 0;
-        uint16_t bitsPerSample = 0;
-        uint16_t samplesPerPixel = 0;
-        uint16_t planarConfiguration = 0;
-        uint16_t photometric = 0;
-        if (!TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &imageWidth) ||
-            !TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &imageHeight) ||
-            !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bitsPerSample) ||
-            !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel) ||
-            !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PLANARCONFIG, &planarConfiguration) ||
-            !TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PHOTOMETRIC, &photometric) ||
-            imageWidth != targetWidth || imageHeight != targetHeight || bitsPerSample != 8 ||
-            samplesPerPixel != 1 || planarConfiguration != PLANARCONFIG_CONTIG ||
-            photometric != PHOTOMETRIC_PALETTE ||
-            TIFFIsTiled(tiff.get())) {
-            valid = false;
-            break;
-        }
-        if (frameCount == std::numeric_limits<std::uint32_t>::max()) { valid = false; break; }
-        ++frameCount;
-        if (TIFFLastDirectory(tiff.get())) break;
-        if (!TIFFReadDirectory(tiff.get())) { valid = false; break; }
-    }
-    if (!valid || frameCount != targetFrames) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"),
-            QStringLiteral("TIFF 必须包含与投影尺寸、帧数相同的索引色圆心标注页。"));
-        return;
-    }
-
-    if (inferenceWorker_ && inferenceWorker_->isRunning()) {
-        if (inferenceResult_ && inferenceResult_->cancelled)
-            inferenceResult_->cancelled->store(true, std::memory_order_relaxed);
-        inferenceWorker_->disconnect(this);
-        inferenceWorker_->wait();
-        delete inferenceWorker_;
-        inferenceWorker_ = nullptr;
-        inferenceResult_.reset();
-        trainingProgressTimer_->stop();
-        trainingProgress_->hide();
-    }
-
-    tiff.reset();
-    indexedImportProgress_->setRange(0, static_cast<int>(frameCount));
-    indexedImportProgress_->setValue(0);
-    indexedImportProgress_->setLabelText(QStringLiteral("正在读取 TIFF 中的中心十字，0 / %1 帧…").arg(frameCount));
-    indexedImportProgress_->show();
-
-    auto result = std::make_shared<IndexedBallImportResult>();
-    result->generation = ++inferenceGeneration_;
-    result->width = targetWidth;
-    result->height = targetHeight;
-    result->frameCount = frameCount;
-    result->totalFrames = targetFrames;
-    result->cancelled = std::make_shared<std::atomic_bool>(false);
-    indexedImportResult_ = result;
-    const auto annotationPath = path;
-    const auto colors = *overlayIndices;
-    auto* worker = QThread::create([result, annotationPath, colors] {
-        const auto cancelled = [result] {
-            return result->cancelled->load(std::memory_order_relaxed);
-        };
-        const auto source = TIFFOpenW(annotationPath.toStdWString().c_str(), "r");
-        if (!source) {
-            result->error = QStringLiteral("无法重新打开 TIFF 标注图。");
-            return;
-        }
-        std::unique_ptr<TIFF, decltype(&TIFFClose)> image(source, TIFFClose);
-        const auto imageSize = static_cast<std::size_t>(result->width) * result->height;
-        std::vector<std::uint8_t> plane(imageSize);
-        for (std::uint32_t frameIndex = 0; frameIndex < result->frameCount; ++frameIndex) {
-            if (cancelled() || !TIFFSetDirectory(image.get(), static_cast<tdir_t>(frameIndex))) return;
-            for (std::uint32_t y = 0; y < result->height; ++y) {
-                if (cancelled()) return;
-                auto* row = plane.data() + static_cast<std::size_t>(y) * result->width;
-                if (TIFFReadScanline(image.get(), row, y, 0) != 1) {
-                    result->error = QStringLiteral("读取 TIFF 第 %1 页的像素失败。").arg(frameIndex + 1);
-                    return;
-                }
-            }
-            const auto overlays = indexedBallCircles(plane, result->width, result->height,
-                                                      colors.first, colors.second, cancelled);
-            if (cancelled()) return;
-            for (const auto& overlay : overlays) {
-                if (!overlay) continue;
-                BallFrameLabel annotation;
-                annotation.frame = frameIndex;
-                const auto centerX = static_cast<std::uint32_t>(std::clamp(
-                    std::lround(overlay->centerX), 0l, static_cast<long>(result->width - 1)));
-                const auto centerY = static_cast<std::uint32_t>(std::clamp(
-                    std::lround(overlay->centerY), 0l, static_cast<long>(result->height - 1)));
-                annotation.point = {centerX, centerY, true};
-                annotation.showMarker = false;
-                result->seeds.push_back(annotation);
-            }
-            result->processedFrames.store(frameIndex + 1, std::memory_order_relaxed);
-        }
-    });
-    connect(worker, &QThread::finished, this, [this, worker, result] {
-        finishIndexedCenterImport(worker, result);
-    }, Qt::QueuedConnection);
-    indexedImportWorker_ = worker;
-    indexedImportTimer_->start();
-    worker->start();
-}
-
-void BallAnnotationDialog::finishIndexedCenterImport(
-    QThread* worker, const std::shared_ptr<IndexedBallImportResult>& result) {
-    if (indexedImportWorker_ != worker) return;
-    indexedImportWorker_ = nullptr;
-    indexedImportTimer_->stop();
-    worker->deleteLater();
-    indexedImportProgress_->hide();
-    indexedImportResult_.reset();
-
-    if (!result || result->cancelled->load(std::memory_order_relaxed)) {
-        status_->setText(QStringLiteral("TIFF 标注导入已取消。"));
-        return;
-    }
-    if (!result->error.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"), result->error);
-        return;
-    }
-
-    std::size_t validFrames = 0;
-    std::uint32_t topCount = 0;
-    std::uint32_t bottomCount = 0;
-    result->totalFrames = 0;
-    for (std::uint32_t frameIndex = 0; frameIndex < result->frameCount; ++frameIndex) {
-        if (std::any_of(result->seeds.begin(), result->seeds.end(), [frameIndex](const auto& seed) {
-            return seed.frame == frameIndex;
-        })) ++result->totalFrames;
-    }
-    for (std::uint32_t frameIndex = 0; frameIndex < result->frameCount; ++frameIndex) {
-        const bool hasTop = std::any_of(result->seeds.begin(), result->seeds.end(), [frameIndex, result](const auto& seed) {
-            return seed.frame == frameIndex && seed.point.y < result->height / 2;
-        });
-        const bool hasBottom = std::any_of(result->seeds.begin(), result->seeds.end(), [frameIndex, result](const auto& seed) {
-            return seed.frame == frameIndex && seed.point.y >= result->height / 2;
-        });
-        if (hasTop && hasBottom) ++validFrames;
-        topCount += static_cast<std::uint32_t>(hasTop);
-        bottomCount += static_cast<std::uint32_t>(hasBottom);
-    }
-    const auto requiredBallFrames = static_cast<std::uint64_t>(result->frameCount) * 4;
-    if (static_cast<std::uint64_t>(topCount) * 5 < requiredBallFrames ||
-        static_cast<std::uint64_t>(bottomCount) * 5 < requiredBallFrames) {
-        QMessageBox::warning(this, QStringLiteral("导入失败"),
-            QStringLiteral("识别到的上球或下球中心覆盖少于 80%，导入已取消。"));
-        return;
-    }
-
-    seeds_ = std::move(result->seeds);
-    const std::array<std::uint32_t, 16> negativeFrames{{
-        0, 24, 48, 72, 96, 120, 144, 168, 192, 216, 240, 264, 288, 312, 336, 359}};
-    for (const auto frameIndex : negativeFrames) {
-        const auto background = backgroundPointsForFrame(projection_->width(), projection_->height(), frameIndex);
-        for (const auto& point : background) {
-            BallFrameLabel annotation;
-            annotation.frame = frameIndex;
-            annotation.point = point;
-            seeds_.push_back(annotation);
-        }
-    }
-    ++annotationRevision_;
-    trainedRevision_ = 0;
-    failedTrainingRevision_ = 0;
-    model_ = {};
-    previousModel_ = {};
-    modelWidth_ = projection_->width();
-    modelHeight_ = projection_->height();
-    candidates_.clear();
-    displayImage_ = {};
-    displayFrame_ = std::numeric_limits<std::uint32_t>::max();
-    exportCandidates_->setEnabled(false);
-    status_->setText(QStringLiteral("已导入 %1 个上球、%2 个下球中心标注，%3 帧同时含两球，%4 个帧序含球心。正在由已标注帧训练…")
-        .arg(topCount).arg(bottomCount).arg(validFrames).arg(result->totalFrames));
-    updateFrame();
-}
-
 void BallAnnotationDialog::importModel() {
     const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("载入在线分割模型"), {},
                                                    QStringLiteral("VGProMax 球分割模型 (*.vgball)"));
@@ -1793,7 +1366,9 @@ void BallAnnotationDialog::revertModel() {
 }
 
 void BallAnnotationDialog::exportCandidates() {
-    if (candidates_.empty() || displayFrame_ != static_cast<std::uint32_t>(frame_->value() - 1)) return;
+    if (displayFrame_ != static_cast<std::uint32_t>(frame_->value() - 1) ||
+        std::none_of(candidates_.begin(), candidates_.end(),
+            [](const Candidate& candidate) { return candidate.edgeRefined; })) return;
     const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出当前帧圆心"),
         QStringLiteral("ball_centers.csv"), QStringLiteral("CSV 文件 (*.csv)"));
     if (path.isEmpty()) return;
@@ -1802,10 +1377,15 @@ void BallAnnotationDialog::exportCandidates() {
         QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("无法创建圆心 CSV。"));
         return;
     }
-    QByteArray csv("frame,x_px,y_px,confidence_uncalibrated\n");
-    for (const auto& candidate : candidates_)
+    QByteArray csv("frame,x_px,y_px,radius_px,edge_fit_rms_px,edge_coverage,confidence_uncalibrated\n");
+    for (const auto& candidate : candidates_) {
+        if (!candidate.edgeRefined) continue;
         csv += QByteArray::number(displayFrame_) + ',' + QByteArray::number(candidate.x, 'f', 3) + ',' +
-               QByteArray::number(candidate.y, 'f', 3) + ',' + QByteArray::number(candidate.score, 'f', 5) + '\n';
+               QByteArray::number(candidate.y, 'f', 3) + ',' + QByteArray::number(candidate.radius, 'f', 3) + ',' +
+               QByteArray::number(candidate.edgeRmsPx, 'f', 4) + ',' +
+               QByteArray::number(candidate.edgeCoverage, 'f', 5) + ',' +
+               QByteArray::number(candidate.score, 'f', 5) + '\n';
+    }
     if (output.write(csv) != csv.size() || !output.commit())
         QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("无法完整写入圆心 CSV。"));
 }
@@ -1815,17 +1395,6 @@ void BallAnnotationDialog::closeEvent(QCloseEvent* event) {
     trainingProgressTimer_->stop();
     trainingProgress_->hide();
     ++inferenceGeneration_;
-    if (indexedImportResult_ && indexedImportResult_->cancelled)
-        indexedImportResult_->cancelled->store(true, std::memory_order_relaxed);
-    if (indexedImportWorker_ && indexedImportWorker_->isRunning()) {
-        indexedImportWorker_->disconnect(this);
-        indexedImportWorker_->wait();
-        delete indexedImportWorker_;
-        indexedImportWorker_ = nullptr;
-        indexedImportResult_.reset();
-    }
-    indexedImportTimer_->stop();
-    indexedImportProgress_->hide();
     if (inferenceResult_ && inferenceResult_->cancelled)
         inferenceResult_->cancelled->store(true, std::memory_order_relaxed);
     if (inferenceWorker_ && inferenceWorker_->isRunning()) {

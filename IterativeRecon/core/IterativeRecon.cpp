@@ -78,7 +78,7 @@ struct Geometry {
             p.ImageWidth != p.ImageFullWidth || p.ImageHeight != p.ImageFullHeight ||
             !p.ImageQuantity || !p.Rxn || !p.Ryn || !p.Rzn ||
             p.RotateDirection < 0 || p.RotateDirection > 1 ||
-            p.DataType != RECON_DATA_FLOAT32) {
+            (p.DataType != RECON_DATA_FLOAT32 && p.DataType != RECON_DATA_UINT16)) {
             throw std::invalid_argument("invalid dimensions, rotation direction, or output type");
         }
         if (!(p.SDD > p.SOD && p.SOD > 0.0f && p.AngleExtent > 0.0f &&
@@ -198,6 +198,8 @@ struct IterReconContext {
     std::atomic<float> progress{0.0f};
     std::string error;
     std::vector<float> output;
+    std::vector<uint16_t> uint16Output;
+    std::string outputWindow;
     bool completed = false;
 
     IterReconContext(const ReconParam& input, const IterReconOptions& settings)
@@ -299,6 +301,8 @@ IterReconResult ITER_RECON_CALL IterRecon_Run(IterReconHandle handle, const uint
     if (!lock.owns_lock()) return ITER_RECON_BUSY;
     handle->error.clear();
     handle->completed = false;
+    std::vector<uint16_t>().swap(handle->uint16Output);
+    handle->outputWindow.clear();
     handle->progress.store(0.0f, std::memory_order_relaxed);
     handle->cancelled.store(false, std::memory_order_relaxed);
     std::vector<float>().swap(handle->output);
@@ -362,6 +366,76 @@ IterReconResult ITER_RECON_CALL IterRecon_CopyOutput(IterReconHandle handle, flo
     std::copy(handle->output.begin(), handle->output.end(), output);
     handle->error.clear();
     return ITER_RECON_SUCCESS;
+}
+
+IterReconResult ITER_RECON_CALL IterRecon_CopyOutputUInt16(IterReconHandle handle, uint16_t* output,
+    size_t elementCount) {
+    if (!handle || !output) return ITER_RECON_INVALID_ARGUMENT;
+    std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return ITER_RECON_BUSY;
+    if (!handle->completed) return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "completed output is unavailable");
+    const size_t voxelCount = handle->geometry.device.voxelCount;
+    if (elementCount != voxelCount)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "output element count does not match volume dimensions");
+
+    try {
+        if (handle->uint16Output.empty()) {
+            constexpr size_t sampleLimit = size_t{1} << 20;
+            const size_t stride = 1 + (voxelCount - 1) / sampleLimit;
+            std::vector<float> samples;
+            samples.reserve(std::min(voxelCount, sampleLimit));
+            for (size_t index = 0; index < voxelCount; index += stride) {
+                const float value = handle->output[index];
+                if (std::isfinite(value)) samples.push_back(value);
+            }
+
+            float low = 0.0f;
+            float high = 1.0f;
+            if (!samples.empty()) {
+                const auto [minimum, maximum] = std::minmax_element(samples.begin(), samples.end());
+                const float sampleMinimum = *minimum;
+                const float sampleMaximum = *maximum;
+                const size_t percentileIndex = size_t(0.999 * double(samples.size() - 1) + 0.5);
+                std::nth_element(samples.begin(), samples.begin() + percentileIndex, samples.end());
+                const float upper = std::min(samples[percentileIndex], sampleMaximum);
+                if (!(upper > 0.0f)) low = sampleMinimum;
+                high = upper;
+                if (!(high > low)) high = low + 1.0f;
+            }
+
+            handle->uint16Output.resize(voxelCount);
+            const double span = double(high) - low;
+            for (size_t index = 0; index < voxelCount; ++index) {
+                const float value = handle->output[index];
+                if (!std::isfinite(value)) {
+                    handle->uint16Output[index] = 0;
+                    continue;
+                }
+                double normalized = span > 0.0 ? (double(value) - low) / span : 0.0;
+                if (!(normalized > 0.0)) normalized = 0.0;
+                if (normalized > 1.0) normalized = 1.0;
+                handle->uint16Output[index] = static_cast<uint16_t>(normalized * 65535.0 + 0.5);
+            }
+            handle->outputWindow = "UInt16 automatic window [" + std::to_string(low) + ", " +
+                                   std::to_string(high) + "]";
+        }
+
+        std::copy(handle->uint16Output.begin(), handle->uint16Output.end(), output);
+        handle->error = handle->outputWindow;
+        return ITER_RECON_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        std::vector<uint16_t>().swap(handle->uint16Output);
+        handle->outputWindow.clear();
+        return fail(*handle, ITER_RECON_OUT_OF_MEMORY, "allocation failed while converting output to UInt16");
+    } catch (const std::exception& error) {
+        std::vector<uint16_t>().swap(handle->uint16Output);
+        handle->outputWindow.clear();
+        return fail(*handle, ITER_RECON_INTERNAL_ERROR, error.what());
+    } catch (...) {
+        std::vector<uint16_t>().swap(handle->uint16Output);
+        handle->outputWindow.clear();
+        return fail(*handle, ITER_RECON_INTERNAL_ERROR, "unknown UInt16 output conversion failure");
+    }
 }
 
 IterReconResult ITER_RECON_CALL IterRecon_GetOutput(IterReconHandle handle, const float** output) {

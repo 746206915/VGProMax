@@ -37,6 +37,9 @@ public:
     std::optional<SliceBackend> selectedBackend() const noexcept {
         return handle_ ? std::optional{backend_} : std::nullopt;
     }
+    std::optional<SliceBackend> attemptedBackend() const noexcept {
+        return handle_ || hostInfo_.source.host.data ? std::optional{backend_} : std::nullopt;
+    }
     const QString& fallbackReason() const noexcept { return fallbackReason_; }
     void clear() noexcept;
     void swap(AppSliceSession& other) noexcept;

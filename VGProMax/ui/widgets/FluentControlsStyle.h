@@ -289,6 +289,29 @@ inline QString buttonSheet(const QString& type, const Theme& t,
     return sheet;
 }
 
+inline QString segmentButtonSheet(const Theme& t) {
+    const auto& n = t.neutral;
+    return QStringLiteral(R"(
+        QPushButton[vgFluentRole="segment"] {
+            background: transparent; color: %1; border: 1px solid transparent;
+            border-radius: 9px; padding: 5px 10px;
+        }
+        QPushButton[vgFluentRole="segment"]:hover { background: %2; }
+        QPushButton[vgFluentRole="segment"]:pressed { background: %3; }
+        QPushButton[vgFluentRole="segment"]:checked {
+            background: %4; color: %5; border-color: transparent;
+        }
+        QPushButton[vgFluentRole="segment"]:checked:hover { background: %4; }
+        QPushButton[vgFluentRole="segment"]:disabled,
+        QPushButton[vgFluentRole="segment"]:checked:disabled {
+            background: transparent; color: %6; border-color: transparent;
+        }
+        QPushButton[vgFluentRole="segment"]:focus { border-color: %7; }
+        QPushButton[vgFluentRole="segment"]:checked:focus { border-color: %7; }
+    )").arg(color(n.secondary), color(n.hover), color(n.pressed), t.selected,
+            t.selectedForeground, color(n.disabledText), t.accent);
+}
+
 inline QString tabSheet(const Theme& t) {
     const auto& n = t.neutral;
     // QTabBar still uses its real tabs, scrolling, shortcuts and selection.
@@ -373,6 +396,8 @@ inline QString sheetFor(const QWidget& widget, const Theme& t) {
         return inputSheet(QStringLiteral("QLineEdit"), t, invalid, false);
     }
     if (qobject_cast<const QPushButton*>(&widget)) {
+        if (role == QLatin1StringView("segment"))
+            return segmentButtonSheet(t);
         const bool nav = isNavigationButton(widget, role);
         const bool primary = widget.property(primaryProperty).toBool();
         const auto* button = qobject_cast<const QPushButton*>(&widget);
@@ -412,6 +437,10 @@ inline QString sheetFor(const QWidget& widget, const Theme& t) {
     if (role == QLatin1StringView("shell") || role == QLatin1StringView("page") || role == QLatin1StringView("nav")) {
         return QStringLiteral("%1 { background-color: %2; }")
             .arg(roleSelector(QLatin1StringView("QWidget"), role), color(role == QLatin1StringView("page") ? n.layer : n.canvas));
+    }
+    if (role == QLatin1StringView("segmentedControl")) {
+        return QStringLiteral("%1 { background-color: %2; border: 1px solid %3; border-radius: 12px; }")
+            .arg(roleSelector(QLatin1StringView("QWidget"), role), color(n.control), color(n.stroke));
     }
     if (role == QLatin1StringView("card")) {
         return QStringLiteral("%1 { background-color: %2; border: 1px solid %3; border-radius: 10px; }")

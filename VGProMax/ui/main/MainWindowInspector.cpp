@@ -61,14 +61,16 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     auto* inspectorLayout = new QVBoxLayout(result.inspector);
     inspectorLayout->setContentsMargins(8, 8, 8, 8);
     inspectorLayout->setSpacing(6);
-    auto* modeBar = fluentRole(new QWidget, "command");
+    auto* modeBar = fluentRole(new QWidget, "segmentedControl");
+    modeBar->setObjectName(QStringLiteral("workspaceModeSwitch"));
     auto* modeRow = new QHBoxLayout(modeBar);
-    modeRow->setContentsMargins(0, 0, 0, 0);
-    modeRow->setSpacing(6);
+    modeRow->setContentsMargins(3, 3, 3, 3);
+    modeRow->setSpacing(2);
     result.modes = new QButtonGroup(modeBar);
     const auto addModeButton = [group = result.modes, modeRow](const QString& text, const char* name, int index) {
-        auto* button = fluentRole(new QPushButton(text), "nav");
+        auto* button = fluentRole(new QPushButton(text), "segment");
         button->setObjectName(QString::fromLatin1(name));
+        button->setAccessibleName(text);
         button->setCheckable(true);
         button->setDefault(false);
         group->addButton(button, index);
@@ -78,7 +80,6 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     result.sliceMode = addModeButton(QStringLiteral("切片模式"), "workspaceSliceMode", 0);
     result.reconMode = addModeButton(QStringLiteral("重建模式"), "workspaceReconMode", 1);
     result.sliceMode->setChecked(true);
-    result.sliceMode->setProperty("vgPrimaryAction", true);
     inspectorLayout->addWidget(modeBar);
     result.grayPanel = new vg::ui::GrayscaleWindowPanel(instance, result.inspector);
     inspectorLayout->addWidget(result.grayPanel);
@@ -97,7 +98,7 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     auto* sliceTitle = fluentRole(new QLabel(QStringLiteral("切片参数")), "title");
     sliceTitle->setObjectName(QStringLiteral("sectionTitle"));
     sliceLayout->addWidget(sliceTitle, 0, Qt::AlignLeft);
-    auto* viewHelp = fluentRole(new QLabel(QStringLiteral("滚轮缩放；左拖平移画面（十字线模式下可左拖交点定位）；右拖由当前模式决定。")), "caption");
+    auto* viewHelp = fluentRole(new QLabel(QStringLiteral("滚轮缩放；左拖平移画面或交点；体数据模式下右拖旋转体数据。")), "caption");
     viewHelp->setWordWrap(true);
     sliceLayout->addWidget(viewHelp);
 
@@ -261,10 +262,12 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     auto* sliceInspector = makeInspectorPage(sliceParams);
     sliceParams->setProperty("vgFluentForm", true);
     sliceInspector->setProperty("vgFluentForm", true);
-    auto* reconInspector = fluentRole(new QWidget, "page");
-    auto* reconLayout = new QVBoxLayout(reconInspector);
+    auto* reconPage = fluentRole(new QWidget, "page");
+    auto* reconLayout = new QVBoxLayout(reconPage);
     reconLayout->setContentsMargins(8, 8, 8, 8);
     reconLayout->addWidget(result.reconPanel);
+    auto* reconInspector = makeInspectorPage(reconPage);
+    reconInspector->setProperty("vgFluentForm", true);
     result.side->addWidget(sliceInspector);
     result.side->addWidget(reconInspector);
     return result;

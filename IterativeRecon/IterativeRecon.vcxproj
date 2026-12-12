@@ -76,4 +76,8 @@
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(CudaMSBuildDir)CUDA $(CudaVersion).targets" Condition="'$(ReconEnableCuda)' == 'true'" />
   </ImportGroup>
+  <Target Name="RequireIterativeCudaBuild" BeforeTargets="PrepareForBuild"
+          Condition="'$(ReconEnableCuda)' != 'true'">
+    <Error Text="IterativeRecon project builds require CUDA support." />
+  </Target>
 </Project>

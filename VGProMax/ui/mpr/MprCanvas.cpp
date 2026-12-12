@@ -58,6 +58,14 @@ ImageRect zoomedImageRect(const ImageRect& fit, QSize framebuffer, double zoom, 
             width, height};
 }
 
+ImageRect zoomedImageRectWithoutClamping(const ImageRect& fit, QSize framebuffer,
+                                         double zoom, QPointF centerUv) {
+    const double width = fit.width * zoom;
+    const double height = fit.height * zoom;
+    return {framebuffer.width() * 0.5 - centerUv.x() * width,
+            framebuffer.height() * 0.5 - centerUv.y() * height, width, height};
+}
+
 QPointF zoomCenterAt(const ImageRect& fit, QSize framebuffer, const ImageRect& current,
                      QPointF cursor, double targetZoom) {
     // In a letterbox or pillarbox, use the closest edge of the image. Clamp
@@ -84,14 +92,15 @@ QPointF imageUv(const ImageRect& image, QPointF framebufferPoint) {
 
 struct alignas(16) SlicePush {
     std::array<float, 4> windowLevel{}; // center, width, source scale, nearest
-    std::array<float, 4> uv{};          // top-down UV at framebuffer origin, UV per physical pixel
+    std::array<float, 4> uv{};          // source UV at framebuffer origin, source UV per X pixel
+    std::array<float, 4> uvStepY{};     // source UV per Y pixel in xy
     std::array<float, 4> firstLine{};   // unit normal, intercept, enable
     std::array<float, 4> secondLine{};
     std::array<float, 4> firstColor{};
     std::array<float, 4> secondColor{};
     std::array<float, 4> endpointWindow{};
 };
-static_assert(sizeof(SlicePush) == 112); // Vulkan guarantees at least 128 bytes.
+static_assert(sizeof(SlicePush) == 128); // Vulkan guarantees at least 128 bytes.
 
 std::array<float, 4> screenLine(const ImageRect& image, QPointF centerUv, QPointF directionUv) {
     const double scale = std::max(std::abs(directionUv.x()), std::abs(directionUv.y()));
@@ -138,6 +147,22 @@ bool hitsCenter(QPointF position, QSize logical, QSize framebuffer, const ImageR
     const QPointF dip(crossing.x() * logical.width() / framebuffer.width(),
                       crossing.y() * logical.height() / framebuffer.height());
     return std::hypot(position.x() - dip.x(), position.y() - dip.y()) <= centerHitRadiusDip;
+}
+
+QPointF screenUvFromReference(MprCanvas::DisplayPlane plane, QPointF uv) {
+    const auto transformed = vg::mpr_display::screenCenterFromReference(plane, {uv.x(), uv.y()});
+    return {transformed.x, transformed.y};
+}
+
+QPointF screenDirectionFromReference(MprCanvas::DisplayPlane plane, QPointF direction) {
+    const auto transformed = vg::mpr_display::screenDirectionFromReferenceDirection(plane,
+        {direction.x(), direction.y()});
+    return {transformed.x, transformed.y};
+}
+
+QPointF referenceUvFromScreen(MprCanvas::DisplayPlane plane, QPointF screenUv) {
+    const auto transformed = vg::mpr_display::referenceUvFromScreenUv(plane, {screenUv.x(), screenUv.y()});
+    return {transformed.x, transformed.y};
 }
 
 VkRect2D imageScissor(const ImageRect& image, QSize framebuffer) {
@@ -266,9 +291,25 @@ private:
     }
 
     void drawSlice(VkCommandBuffer commandBuffer, const VkRect2D& framebuffer) {
-        const auto fitted = vg::mpr_display::fitImage(framebuffer.extent.width, framebuffer.extent.height,
-            static_cast<std::uint32_t>(textureSize_.width()), static_cast<std::uint32_t>(textureSize_.height()),
-            texturePixelSpacing_);
+        QSizeF referenceFrameSizeMm;
+        MprCanvas::DisplayPlane displayPlane;
+        {
+            QMutexLocker locker(&window_->sliceMutex_);
+            referenceFrameSizeMm = window_->referenceFrameSizeMm_;
+            displayPlane = window_->displayPlane_;
+        }
+        const auto displaySpacing = vg::mpr_display::screenPixelSpacing(displayPlane, texturePixelSpacing_);
+        const auto displayRaster = vg::mpr_display::textureSizeInScreenUv(displayPlane,
+            {static_cast<double>(textureSize_.width()), static_cast<double>(textureSize_.height())});
+        const auto displayFrameSize = vg::mpr_display::screenPhysicalSize(displayPlane,
+            {referenceFrameSizeMm.width(), referenceFrameSizeMm.height()});
+        const auto fitted = referenceFrameSizeMm.isEmpty()
+            ? vg::mpr_display::fitImage(framebuffer.extent.width, framebuffer.extent.height,
+                static_cast<std::uint32_t>(displayRaster.x), static_cast<std::uint32_t>(displayRaster.y),
+                {displaySpacing.x, displaySpacing.y})
+            : vg::mpr_display::fitRasterToReference(framebuffer.extent.width, framebuffer.extent.height,
+                static_cast<std::uint32_t>(displayRaster.x), static_cast<std::uint32_t>(displayRaster.y),
+                displaySpacing, displayFrameSize.x, displayFrameSize.y);
         const QSize size(static_cast<int>(framebuffer.extent.width), static_cast<int>(framebuffer.extent.height));
         const auto& limits = window_->physicalDeviceProperties()->limits;
         const VkViewport viewport{0.0f, 0.0f, static_cast<float>(size.width()), static_cast<float>(size.height()), 0.0f, 1.0f};
@@ -276,7 +317,14 @@ private:
             clearInputViewport();
             return;
         }
-        const double maxZoom = inspectionZoom(fitted, textureSize_);
+        const QSize displayTextureSize(static_cast<int>(displayRaster.x), static_cast<int>(displayRaster.y));
+        const double maxZoom = inspectionZoom(fitted, displayTextureSize);
+        const double bodyMaxZoom = referenceFrameSizeMm.isEmpty() ? maxZoom : 1.0;
+        const auto referenceImageBase = referenceFrameSizeMm.isEmpty()
+            ? fitted : vg::mpr_display::fitPhysicalFrame(size.width(), size.height(),
+                displayFrameSize.x, displayFrameSize.y);
+        const auto referenceImage = referenceImageBase;
+        const bool fixedReferenceFrame = !referenceFrameSizeMm.isEmpty();
         SlicePush push{};
         ImageRect image;
         std::optional<MprCanvas::CrosshairOverlay> overlay;
@@ -287,8 +335,8 @@ private:
             const double zoom = std::min(view.zoom, maxZoom);
             image = zoomedImageRect(fitted, size, zoom, view.centerUv);
             const bool inspection = window_->wheelZoomEnabled_ && (zoom > 1.0 ||
-                image.width >= textureSize_.width() || image.height >= textureSize_.height());
-            window_->inputViewport_ = {size, fitted, maxZoom};
+                image.width >= displayTextureSize.width() || image.height >= displayTextureSize.height());
+            window_->inputViewport_ = {size, fitted, bodyMaxZoom, referenceImage, std::nullopt, fixedReferenceFrame};
             push.endpointWindow = window_->endpointWindow_;
             const bool tinyFloatWindow = push.endpointWindow[3] != 0 && textureFormat_ == VK_FORMAT_R32_SFLOAT;
             const bool nearest = inspection || (tinyFloatWindow && !textureLinear_);
@@ -299,20 +347,62 @@ private:
             if (handledGeneration_ == window_->sliceGeneration_)
                 outline = window_->reconstructionRoi_;
         }
+        const auto scaleToReferenceFrame = [&](QPointF uvPoint) {
+            return QPointF(0.5 + (uvPoint.x() - 0.5) * displayRaster.x * displaySpacing.x / displayFrameSize.x,
+                           0.5 + (uvPoint.y() - 0.5) * displayRaster.y * displaySpacing.y / displayFrameSize.y);
+        };
+        const auto scaleDirectionToReferenceFrame = [&](QPointF direction) {
+            return QPointF(direction.x() * displayRaster.x * displaySpacing.x / displayFrameSize.x,
+                           direction.y() * displayRaster.y * displaySpacing.y / displayFrameSize.y);
+        };
+        if (overlay) {
+            overlay->centerUv = screenUvFromReference(displayPlane, overlay->centerUv);
+            overlay->firstDirectionUv = screenDirectionFromReference(displayPlane, overlay->firstDirectionUv);
+            overlay->secondDirectionUv = screenDirectionFromReference(displayPlane, overlay->secondDirectionUv);
+            if (fixedReferenceFrame) {
+                overlay->centerUv = scaleToReferenceFrame(overlay->centerUv);
+                overlay->firstDirectionUv = scaleDirectionToReferenceFrame(overlay->firstDirectionUv);
+                overlay->secondDirectionUv = scaleDirectionToReferenceFrame(overlay->secondDirectionUv);
+            }
+        }
+        if (outline) {
+            for (std::size_t index = 0; index < outline->count; ++index) {
+                const auto displayUv = screenUvFromReference(displayPlane,
+                    {outline->displayUv[index].x, outline->displayUv[index].y});
+                const auto scaled = !fixedReferenceFrame
+                    ? QPointF(displayUv.x(), displayUv.y())
+                    : scaleToReferenceFrame({displayUv.x(), displayUv.y()});
+                outline->displayUv[index] = {scaled.x(), scaled.y()};
+            }
+        }
+        {
+            QMutexLocker locker(&window_->sliceMutex_);
+            window_->inputViewport_.centerHitOverlay = overlay;
+        }
         const auto scissor = imageScissor(image, size);
         if (scissor.extent.width == 0 || scissor.extent.height == 0)
             return;
-        const std::array uv{-image.x / image.width, -image.y / image.height, 1.0 / image.width, 1.0 / image.height};
+        const vg::mpr_display::Uv screenOrigin{-image.x / image.width, -image.y / image.height};
+        const vg::mpr_display::Uv screenStepX{1.0 / image.width, 0.0};
+        const vg::mpr_display::Uv screenStepY{0.0, 1.0 / image.height};
+        const auto sourceOrigin = vg::mpr_display::sampleUvFromScreenUv(displayPlane, screenOrigin);
+        const auto sourceStepX = vg::mpr_display::sampleDirectionFromScreenDirection(displayPlane, screenStepX);
+        const auto sourceStepY = vg::mpr_display::sampleDirectionFromScreenDirection(displayPlane, screenStepY);
+        const std::array sourceUv{sourceOrigin.x, sourceOrigin.y, sourceStepX.x, sourceStepX.y};
         // An extreme but finite spacing ratio can make a fitted image less
         // than one representable pixel. Keep input live but don't send infs
         // to the shader; further zoom may bring the slice into range.
-        if (std::any_of(uv.begin(), uv.end(), [](double v) { return !(std::abs(v) <= std::numeric_limits<float>::max()); }))
+        const std::array uvValues{sourceUv[0], sourceUv[1], sourceUv[2], sourceUv[3], sourceStepY.x, sourceStepY.y};
+        if (std::any_of(uvValues.begin(), uvValues.end(),
+                        [](double v) { return !(std::abs(v) <= std::numeric_limits<float>::max()); }))
             return;
-        std::transform(uv.begin(), uv.end(), push.uv.begin(), [](double v) { return static_cast<float>(v); });
+        std::transform(sourceUv.begin(), sourceUv.end(), push.uv.begin(), [](double v) { return static_cast<float>(v); });
+        push.uvStepY = {static_cast<float>(sourceStepY.x), static_cast<float>(sourceStepY.y), 0.0f, 0.0f};
         if (overlay) {
-            bindScreenLine(push.firstLine, push.firstColor, image, overlay->centerUv,
+            const auto overlayImage = fixedReferenceFrame ? referenceImage : image;
+            bindScreenLine(push.firstLine, push.firstColor, overlayImage, overlay->centerUv,
                            overlay->firstDirectionUv, overlay->firstColor);
-            bindScreenLine(push.secondLine, push.secondColor, image, overlay->centerUv,
+            bindScreenLine(push.secondLine, push.secondColor, overlayImage, overlay->centerUv,
                            overlay->secondDirectionUv, overlay->secondColor);
         }
 
@@ -327,7 +417,7 @@ private:
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0, sizeof(push), &push);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
-        if (outline) drawRoi(commandBuffer, framebuffer, image, *outline);
+        if (outline) drawRoi(commandBuffer, framebuffer, referenceImage, *outline);
     }
 
     void drawRoi(VkCommandBuffer commandBuffer, const VkRect2D& framebuffer, const ImageRect& image,
@@ -351,6 +441,7 @@ private:
             roiLines_.draw(*functions_, commandBuffer, width, height, clip, std::span(segments).first(count));
         }
     }
+
 
     void reportFailure(const QString& reason) {
         if (failureReported_) return;
@@ -880,6 +971,19 @@ void MprCanvas::setSlice(vg::imaging::SliceBuffer slice, double pixelSpacingX, d
     const bool clearing = slice.empty();
     {
         QMutexLocker locker(&sliceMutex_);
+        if (!clearing && !slice_.empty() && slice.width() > 0 && slice.height() > 0) {
+            const auto oldDisplaySize = vg::mpr_display::textureSizeInScreenUv(displayPlane_,
+                {static_cast<double>(slice_.width()), static_cast<double>(slice_.height())});
+            const auto oldDisplaySpacing = vg::mpr_display::screenPixelSpacing(displayPlane_, slicePixelSpacing_);
+            const double centerOffsetX = (view_.centerUv.x() - 0.5) * oldDisplaySize.x * oldDisplaySpacing.x;
+            const double centerOffsetY = (view_.centerUv.y() - 0.5) * oldDisplaySize.y * oldDisplaySpacing.y;
+            const auto nextSpacing = vg::mpr_display::pixelSpacingOrSquare({pixelSpacingX, pixelSpacingY});
+            const auto nextDisplaySize = vg::mpr_display::textureSizeInScreenUv(displayPlane_,
+                {static_cast<double>(slice.width()), static_cast<double>(slice.height())});
+            const auto nextDisplaySpacing = vg::mpr_display::screenPixelSpacing(displayPlane_, nextSpacing);
+            view_.centerUv = {0.5 + centerOffsetX / (nextDisplaySize.x * nextDisplaySpacing.x),
+                              0.5 + centerOffsetY / (nextDisplaySize.y * nextDisplaySpacing.y)};
+        }
         slice_ = std::move(slice);
         slicePixelSpacing_ = vg::mpr_display::pixelSpacingOrSquare({pixelSpacingX, pixelSpacingY});
         reconstructionRoi_.reset();
@@ -943,6 +1047,15 @@ void MprCanvas::setWheelZoomEnabled(bool enabled) {
         endDrag(dragPosition_, true);
 }
 
+void MprCanvas::setDisplayPlane(DisplayPlane plane) {
+    QMutexLocker locker(&sliceMutex_);
+    if (displayPlane_ == plane) return;
+    displayPlane_ = plane;
+    view_ = {};
+    locker.unlock();
+    requestSliceRedraw();
+}
+
 void MprCanvas::resetZoomToFit() {
     {
         QMutexLocker locker(&sliceMutex_);
@@ -950,6 +1063,20 @@ void MprCanvas::resetZoomToFit() {
             return;
         view_ = {};
     }
+    requestSliceRedraw();
+}
+
+void MprCanvas::setReferenceFrameSizeMm(double width, double height) {
+    QMutexLocker locker(&sliceMutex_);
+    QSizeF next;
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0 || height <= 0.0)
+        next = {};
+    else
+        next = QSizeF(width, height);
+    if (referenceFrameSizeMm_ == next) return;
+    referenceFrameSizeMm_ = next;
+    view_ = {};
+    locker.unlock();
     requestSliceRedraw();
 }
 
@@ -1045,8 +1172,9 @@ void MprCanvas::wheelEvent(QWheelEvent* event) {
                 // The event is in window-local DIPs. Use the swapchain's
                 // actual pixel extent instead of assuming a rounded DPR.
                 const auto cursor = framebufferPoint(position, logicalSize, input.framebuffer);
-                const auto current = zoomedImageRect(input.fit, input.framebuffer, currentZoom, view_.centerUv);
-                view_ = {targetZoom, zoomCenterAt(input.fit, input.framebuffer, current, cursor, targetZoom)};
+                const auto fitted = input.fit;
+                const auto current = zoomedImageRect(fitted, input.framebuffer, currentZoom, view_.centerUv);
+                view_ = {targetZoom, zoomCenterAt(fitted, input.framebuffer, current, cursor, targetZoom)};
                 changed = true;
             }
         }
@@ -1077,6 +1205,24 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
         return;
     }
     const auto position = event->position();
+    if (canDragCenter || (button == Qt::RightButton && rightDragHandler_)) {
+        QMutexLocker locker(&sliceMutex_);
+        dragDisplayPlane_ = displayPlane_;
+        const auto& input = inputViewport_;
+        const auto image = zoomedImageRect(input.fit, input.framebuffer,
+            std::min(view_.zoom, input.maxZoom), view_.centerUv);
+        if (!input.framebuffer.isEmpty() && image.width > 0.0 && image.height > 0.0) {
+            dragImage_ = image;
+            dragCenterHitImage_ = input.centerHitImage.width > 0.0 && input.centerHitImage.height > 0.0
+                ? zoomedImageRect(input.centerHitImage, input.framebuffer,
+                    std::min(view_.zoom, input.maxZoom), view_.centerUv)
+                : image;
+            dragCenterHitOverlay_ = input.centerHitOverlay;
+            dragLogicalSize_ = size();
+            dragFramebufferSize_ = input.framebuffer;
+            dragMappingFrozen_ = true;
+        }
+    }
     std::optional<RightDragEvent> begin;
     const auto centerBegin = canDragCenter ? centerDragStep(CenterDragEvent::Phase::Begin, position, position, button)
                                           : std::nullopt;
@@ -1084,11 +1230,13 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
         dragUv_ = centerBegin->uv;
     } else if (button == Qt::RightButton) {
         if (!rightDragHandler_ || !(begin = rightDragStep(RightDragEvent::Phase::Begin, position, position))) {
+            dragMappingFrozen_ = false;
             QVulkanWindow::mousePressEvent(event);
             return;
         }
         dragUv_ = begin->uv;
     }
+    dragPressUv_ = dragUv_;
     // Native grab delivers releases outside the child QWindow. On platforms
     // without explicit native grabs, the normal Qt press grab may still work.
     mouseGrabbed_ = isExposed() && setMouseGrabEnabled(true);
@@ -1140,17 +1288,27 @@ void MprCanvas::mouseReleaseEvent(QMouseEvent* event) {
 
 std::optional<MprCanvas::DragCoordinates> MprCanvas::dragCoordinates(QPointF from, QPointF to,
                                                                    bool requireCenterHit) {
-    const auto logical = size();
+    const auto logical = dragMappingFrozen_ ? dragLogicalSize_ : size();
     QMutexLocker locker(&sliceMutex_);
     const auto& input = inputViewport_;
-    if (logical.isEmpty() || input.framebuffer.isEmpty() || slice_.empty())
+    const QSize framebuffer = dragMappingFrozen_ ? dragFramebufferSize_ : input.framebuffer;
+    if (logical.isEmpty() || framebuffer.isEmpty() || slice_.empty())
         return std::nullopt;
-    const auto image = zoomedImageRect(input.fit, input.framebuffer, std::min(view_.zoom, input.maxZoom), view_.centerUv);
-    if (requireCenterHit && (!crosshair_ || !hitsCenter(to, logical, input.framebuffer, image, *crosshair_)))
+    const auto image = dragMappingFrozen_ ? dragImage_ :
+        zoomedImageRect(input.fit, input.framebuffer,
+            std::min(view_.zoom, input.maxZoom), view_.centerUv);
+    const auto centerHitImage = dragMappingFrozen_ ? dragCenterHitImage_ :
+        (input.centerHitImage.width > 0.0 && input.centerHitImage.height > 0.0
+            ? zoomedImageRect(input.centerHitImage, input.framebuffer,
+                std::min(view_.zoom, input.maxZoom), view_.centerUv)
+            : image);
+    const auto& centerHitOverlay = dragMappingFrozen_ ? dragCenterHitOverlay_ : input.centerHitOverlay;
+    if (requireCenterHit && (!centerHitOverlay ||
+        !hitsCenter(to, logical, framebuffer, centerHitImage, *centerHitOverlay)))
         return std::nullopt;
     const QPointF delta((to.x() - from.x()) / logical.width(), (to.y() - from.y()) / logical.height());
-    return DragCoordinates{imageUv(image, framebufferPoint(from, logical, input.framebuffer)),
-                           imageUv(image, framebufferPoint(to, logical, input.framebuffer)), delta};
+    return DragCoordinates{imageUv(image, framebufferPoint(from, logical, framebuffer)),
+                           imageUv(image, framebufferPoint(to, logical, framebuffer)), delta};
 }
 
 std::optional<MprCanvas::RightDragEvent> MprCanvas::rightDragStep(RightDragEvent::Phase phase,
@@ -1158,7 +1316,11 @@ std::optional<MprCanvas::RightDragEvent> MprCanvas::rightDragStep(RightDragEvent
     const auto step = dragCoordinates(from, to, false);
     if (!step)
         return std::nullopt;
-    return RightDragEvent{phase, from, to, step->previousUv, step->uv, step->viewportDelta, false};
+    const auto pressUv = phase == RightDragEvent::Phase::Begin ? step->previousUv : dragPressUv_;
+    return RightDragEvent{phase, from, to,
+        referenceUvFromScreen(dragDisplayPlane_, pressUv),
+        referenceUvFromScreen(dragDisplayPlane_, step->previousUv),
+        referenceUvFromScreen(dragDisplayPlane_, step->uv), step->viewportDelta, false};
 }
 
 std::optional<MprCanvas::CenterDragEvent> MprCanvas::centerDragStep(CenterDragEvent::Phase phase,
@@ -1166,7 +1328,9 @@ std::optional<MprCanvas::CenterDragEvent> MprCanvas::centerDragStep(CenterDragEv
     const auto step = dragCoordinates(from, to, phase == CenterDragEvent::Phase::Begin);
     if (!step)
         return std::nullopt;
-    return CenterDragEvent{phase, from, to, step->previousUv, step->uv, step->uv - step->previousUv, button};
+    const auto previousUv = referenceUvFromScreen(dragDisplayPlane_, step->previousUv);
+    const auto uv = referenceUvFromScreen(dragDisplayPlane_, step->uv);
+    return CenterDragEvent{phase, from, to, previousUv, uv, uv - previousUv, button};
 }
 
 bool MprCanvas::updateDrag(QPointF position) {
@@ -1199,14 +1363,15 @@ bool MprCanvas::updateDrag(QPointF position) {
         const auto& input = inputViewport_;
         if (logical.isEmpty() || input.framebuffer.isEmpty() || slice_.empty())
             return false;
-        const auto image = zoomedImageRect(input.fit, input.framebuffer, std::min(view_.zoom, input.maxZoom), view_.centerUv);
+        const auto image = zoomedImageRect(input.fit, input.framebuffer,
+            std::min(view_.zoom, input.maxZoom), view_.centerUv);
         const auto delta = framebufferPoint(position - dragPosition_, logical, input.framebuffer);
         const double x = boundedOrigin(image.x + delta.x(), image.width, input.framebuffer.width());
         const double y = boundedOrigin(image.y + delta.y(), image.height, input.framebuffer.height());
         moved = x != image.x || y != image.y;
         if (moved)
             view_.centerUv = imageUv({x, y, image.width, image.height},
-                                     {input.framebuffer.width() * 0.5, input.framebuffer.height() * 0.5});
+                {input.framebuffer.width() * 0.5, input.framebuffer.height() * 0.5});
     }
     dragPosition_ = position;
     if (moved && isExposed())
@@ -1231,13 +1396,15 @@ void MprCanvas::endDrag(QPointF position, bool canceled) {
         if (!canceled)
             end = rightDragStep(RightDragEvent::Phase::End, dragPosition_, position);
         if (!end)
-            end = RightDragEvent{RightDragEvent::Phase::End, dragPosition_, dragPosition_, dragUv_, dragUv_, {}, true};
+            end = RightDragEvent{RightDragEvent::Phase::End, dragPosition_, dragPosition_,
+                                 dragPressUv_, dragUv_, dragUv_, {}, true};
         handler = rightDragHandler_;
     } else if (!canceled) {
         updateDrag(position);
     }
     dragButton_ = Qt::NoButton;
     dragCenter_ = false;
+    dragMappingFrozen_ = false;
     if (std::exchange(mouseGrabbed_, false))
         setMouseGrabEnabled(false);
     if (handler)

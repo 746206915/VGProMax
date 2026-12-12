@@ -38,8 +38,9 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMinEdit")),
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMaxSlider")),
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMaxEdit")),
-                          panels.mpr.rotateCrosshair, panels.mpr.rotateVolume, panels.mpr.activeMprPlane, panels.mpr.rotationStep,
-                          panels.mpr.rotateByStep, panels.mpr.bodyAngles[0], panels.mpr.bodyAngles[1], panels.mpr.bodyAngles[2],
+                          panels.mpr.rotateCrosshair, panels.mpr.activeMprPlane, panels.mpr.rotationStep,
+                          panels.mpr.rotateByStep, panels.mpr.rotateVolume, panels.mpr.bodyAngles[0],
+                          panels.mpr.bodyAngles[1], panels.mpr.bodyAngles[2],
                           panels.mpr.bodyRoiCounts[0], panels.mpr.bodyRoiCounts[1], panels.mpr.bodyRoiCounts[2],
                           panels.mpr.applyBody, panels.mpr.sliceIndex, panels.mpr.centers[0], panels.mpr.centers[1], panels.mpr.centers[2],
                           panels.mpr.applyBodyCenter, panels.mpr.blend, panels.mpr.slabPixels, panels.mpr.saveSlice});

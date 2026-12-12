@@ -2,9 +2,7 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <VGProMaxProjectRoot>$(MSBuildThisFileDirectory)</VGProMaxProjectRoot>
-    <VGProMaxOutputFlavor Condition="'$(ReconEnableCuda)' == 'false'">cpu-only\</VGProMaxOutputFlavor>
-    <VGProMaxOutputFlavor Condition="'$(ReconEnableVulkan)' == 'true' and '$(ReconEnableCuda)' == 'false'">vulkan-only\</VGProMaxOutputFlavor>
-    <VGProMaxOutputFlavor Condition="'$(ReconEnableVulkan)' == 'true' and '$(ReconEnableCuda)' != 'false'">cuda-vulkan\</VGProMaxOutputFlavor>
+    <VGProMaxOutputFlavor Condition="'$(ReconEnableVulkan)' == 'true'">cuda-vulkan\</VGProMaxOutputFlavor>
     <OutDir>$(VGProMaxProjectRoot)x64\$(VGProMaxOutputFlavor)$(Configuration)\</OutDir>
     <IntDir>$(VGProMaxProjectRoot)x64\obj\$(MSBuildProjectName)\$(VGProMaxOutputFlavor)$(Configuration)\</IntDir>
     <LinkIncremental>false</LinkIncremental>

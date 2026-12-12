@@ -5,6 +5,7 @@
 #include <QMutex>
 #include <QPointF>
 #include <QSize>
+#include <QSizeF>
 #include <QString>
 #include <QVulkanWindow>
 
@@ -22,6 +23,8 @@ class QWheelEvent;
 
 class MprCanvas final : public QVulkanWindow {
 public:
+    using DisplayPlane = vg::mpr_display::DisplayPlane;
+
     explicit MprCanvas(QColor accent, QVulkanInstance* instance);
     ~MprCanvas() override;
 
@@ -41,16 +44,21 @@ public:
 
     // On the GUI thread; off by default (e.g. projection preview). Enables MPR gestures.
     void setWheelZoomEnabled(bool enabled);
+    void setDisplayPlane(DisplayPlane plane);
     // Call before the first non-empty slice of a different volume if the
     // caller does not clear first. Resets the pan and zoom, not the MPR plane.
     // Ordinary slice updates preserve both pan and zoom.
     void resetZoomToFit();
+    // Keep the pixel/mm mapping tied to a fixed reference frame while the
+    // sampled raster grows to include translated or rotated volume support.
+    void setReferenceFrameSizeMm(double width, double height);
 
     struct RightDragEvent {
         enum class Phase { Begin, Update, End };
         Phase phase = Phase::Begin;
         QPointF previousPosition;
         QPointF position;     // QWindow-local logical pixels, +x right, +y down.
+        QPointF pressUv;      // Display UV fixed at button-down.
         QPointF previousUv;   // Both UVs use the same current view transform.
         QPointF uv;           // Display-image UV after pan/zoom: (0,0) top-left,
                               // (1,1) bottom-right. Not clamped during drag.
@@ -115,6 +123,9 @@ private:
         QSize framebuffer;
         vg::mpr_display::ImageRect fit;
         double maxZoom = 1.0;
+        vg::mpr_display::ImageRect centerHitImage;
+        std::optional<CrosshairOverlay> centerHitOverlay;
+        bool fixedReferenceFrame = false;
     };
     struct DragCoordinates {
         QPointF previousUv;
@@ -140,8 +151,11 @@ private:
     std::array<float, 4> endpointWindow_{};
     std::uint64_t sliceGeneration_ = 0;
     bool wheelZoomEnabled_ = false;
+    DisplayPlane displayPlane_ = DisplayPlane::XZ;
+    DisplayPlane dragDisplayPlane_ = DisplayPlane::XZ;
     View view_;
     InputViewport inputViewport_;
+    QSizeF referenceFrameSizeMm_;
     std::optional<CrosshairOverlay> crosshair_;
     std::optional<vg::reconstruction_roi::SliceOutline> reconstructionRoi_;
 
@@ -152,6 +166,13 @@ private:
     Qt::MouseButton dragButton_ = Qt::NoButton;
     bool dragCenter_ = false;
     QPointF dragPosition_;
+    QPointF dragPressUv_;
     QPointF dragUv_;
+    vg::mpr_display::ImageRect dragImage_;
+    vg::mpr_display::ImageRect dragCenterHitImage_;
+    std::optional<CrosshairOverlay> dragCenterHitOverlay_;
+    QSize dragLogicalSize_;
+    QSize dragFramebufferSize_;
+    bool dragMappingFrozen_ = false;
     bool mouseGrabbed_ = false;
 };

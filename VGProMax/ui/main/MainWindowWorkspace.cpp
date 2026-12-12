@@ -111,6 +111,9 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int
                                       instance, result.mpr.canvases[1]));
     result.mpr.bottom->addWidget(makeMprView(QStringLiteral("YZ 切片"), QStringLiteral("MPR"), mprPlaneColor(Plane::YZ),
                                          instance, result.mpr.canvases[2]));
+    result.mpr.canvases[0]->setDisplayPlane(MprCanvas::DisplayPlane::XY);
+    result.mpr.canvases[1]->setDisplayPlane(MprCanvas::DisplayPlane::XZ);
+    result.mpr.canvases[2]->setDisplayPlane(MprCanvas::DisplayPlane::YZ);
     result.mpr.bottom->addWidget(makeVolume3DView(QStringLiteral("3D 体视图"), QStringLiteral("体渲染"), instance,
                                               cudaOrdinal, result));
     grid->addWidget(result.mpr.top);

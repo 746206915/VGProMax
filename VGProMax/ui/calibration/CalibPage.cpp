@@ -6,10 +6,12 @@
 #include "../../app/AppProjectionInput.h"
 
 #include <QComboBox>
+#include <QApplication>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
@@ -26,6 +28,7 @@
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
@@ -52,8 +55,10 @@ QLabel* label(const QString& text, QWidget* parent) {
 class ProjectionCanvas final : public QWidget {
 public:
     explicit ProjectionCanvas(QWidget* parent = nullptr) : QWidget(parent) {
+        setObjectName(QStringLiteral("calibrationProjectionCanvas"));
         setMinimumSize(420, 320);
         setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
     }
 
     void setFrame(QImage image, int width, int height, const std::vector<CalibCenterSample>& samples,
@@ -64,9 +69,54 @@ public:
         samples_ = &samples;
         frame_ = frame;
         topBall_ = topBall;
-        onClick_ = std::move(onClick);
+        onCenterChanged = std::move(onClick);
+        setProperty("calibrationPreviewImageFormat", static_cast<int>(image_.format()));
         update();
     }
+
+    double zoom() const noexcept { return zoom_; }
+
+    void zoomAt(double factor, QPointF anchor) {
+        if (image_.isNull()) return;
+        const QRectF oldImageRect = imageRect_;
+        if (oldImageRect.isEmpty()) {
+            update();
+            return;
+        }
+        const QPointF sourceFraction((anchor.x() - oldImageRect.left()) / oldImageRect.width(),
+                                     (anchor.y() - oldImageRect.top()) / oldImageRect.height());
+        const double nextZoom = std::clamp(zoom_ * factor, 1.0, 12.0);
+        if (nextZoom == zoom_) return;
+        zoom_ = nextZoom;
+
+        const QSizeF base = image_.size().scaled(size(), Qt::KeepAspectRatio);
+        const QSizeF scaled(base.width() * zoom_, base.height() * zoom_);
+        const QPointF baseTopLeft((width() - scaled.width()) / 2.0,
+                                  (height() - scaled.height()) / 2.0);
+        panOffset_ = anchor - baseTopLeft - QPointF(sourceFraction.x() * scaled.width(),
+                                                    sourceFraction.y() * scaled.height());
+        update();
+        if (onZoomChanged) onZoomChanged(zoom_);
+    }
+
+    void zoomBy(double factor) {
+        if (image_.isNull()) return;
+        const double nextZoom = std::clamp(zoom_ * factor, 1.0, 12.0);
+        if (nextZoom == zoom_) return;
+        zoom_ = nextZoom;
+        update();
+        if (onZoomChanged) onZoomChanged(zoom_);
+    }
+
+    void fitToWindow() {
+        zoom_ = 1.0;
+        panOffset_ = {};
+        update();
+        if (onZoomChanged) onZoomChanged(zoom_);
+    }
+
+    std::function<void(double)> onZoomChanged;
+    std::function<void(double, double)> onCenterChanged;
 
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -78,45 +128,134 @@ protected:
             return;
         }
         const QSizeF fitted = image_.size().scaled(size(), Qt::KeepAspectRatio);
-        imageRect_ = QRectF((width() - fitted.width()) / 2.0, (height() - fitted.height()) / 2.0,
-                            fitted.width(), fitted.height());
+        const QSizeF scaled(fitted.width() * zoom_, fitted.height() * zoom_);
+        imageRect_ = QRectF((width() - scaled.width()) / 2.0 + panOffset_.x(),
+                            (height() - scaled.height()) / 2.0 + panOffset_.y(),
+                            scaled.width(), scaled.height());
         painter.drawImage(imageRect_, image_);
-        if (!samples_) return;
-        for (const auto& sample : *samples_) {
-            if (sample.frameIndex != frame_) continue;
-            const QPointF point(imageRect_.left() + sample.centerXpx * imageRect_.width() / imageWidth_,
-                                imageRect_.top() + sample.centerYpx * imageRect_.height() / imageHeight_);
-            painter.setPen(QPen(sample.ballIndex == 0 ? QColor(QStringLiteral("#ff6f6f"))
-                                                        : QColor(QStringLiteral("#66d9a5")), 2));
-            painter.drawEllipse(point, 8, 8);
-            painter.drawLine(point + QPointF(-12, 0), point + QPointF(12, 0));
-            painter.drawLine(point + QPointF(0, -12), point + QPointF(0, 12));
+        if (samples_ && imageWidth_ > 0 && imageHeight_ > 0) {
+            for (const auto& sample : *samples_) {
+                if (sample.frameIndex != frame_) continue;
+                const QPointF point(imageRect_.left() + (sample.centerXpx + 0.5) * imageRect_.width() / imageWidth_,
+                                    imageRect_.top() + (sample.centerYpx + 0.5) * imageRect_.height() / imageHeight_);
+                painter.setPen(QPen(sample.ballIndex == 0 ? QColor(QStringLiteral("#ff6f6f"))
+                                                            : QColor(QStringLiteral("#66d9a5")), 2));
+                painter.drawEllipse(point, 8, 8);
+                painter.drawLine(point + QPointF(-12, 0), point + QPointF(12, 0));
+                painter.drawLine(point + QPointF(0, -12), point + QPointF(0, 12));
+            }
         }
-        if (topBall_) {
-            painter.setPen(QColor(QStringLiteral("#ff6f6f")));
-            painter.drawText(12, 24, QStringLiteral("当前点选：上球"));
-        } else {
-            painter.setPen(QColor(QStringLiteral("#66d9a5")));
-            painter.drawText(12, 24, QStringLiteral("当前点选：下球"));
+        if (hasHoverPosition_ && imageRect_.contains(hoverPosition_)) {
+            const QPointF point = hoverPosition_;
+            painter.setPen(QPen(QColor(QStringLiteral("#ffffff")), 1));
+            painter.drawLine(QPointF(imageRect_.left(), point.y()), QPointF(imageRect_.right(), point.y()));
+            painter.drawLine(QPointF(point.x(), imageRect_.top()), QPointF(point.x(), imageRect_.bottom()));
         }
+        painter.setPen(QColor(QStringLiteral("#c8d2df")));
+        const QString coordinates = hasHoverPosition_ && imageRect_.contains(hoverPosition_)
+            ? QStringLiteral("　X %1　Y %2 px")
+                .arg((hoverPosition_.x() - imageRect_.left()) * imageWidth_ / imageRect_.width() - 0.5, 0, 'f', 2)
+                .arg((hoverPosition_.y() - imageRect_.top()) * imageHeight_ / imageRect_.height() - 0.5, 0, 'f', 2)
+            : QString{};
+        painter.drawText(12, 24, QStringLiteral("点选：%1　缩放 %2%　滚轮放大　中键拖动　方向键微调")
+            .arg(topBall_ ? QStringLiteral("上球") : QStringLiteral("下球"))
+            .arg(static_cast<int>(std::lround(zoom_ * 100.0))) + coordinates);
     }
 
     void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::MiddleButton && !image_.isNull()) {
+            panning_ = true;
+            lastPanPosition_ = event->position();
+            setCursor(Qt::ClosedHandCursor);
+            return;
+        }
         if (event->button() != Qt::LeftButton || image_.isNull() || !imageRect_.contains(event->position())) return;
-        const QPointF uv((event->position().x() - imageRect_.left()) / imageRect_.width(),
-                         (event->position().y() - imageRect_.top()) / imageRect_.height());
-        if (onClick_) onClick_(uv.x() * imageWidth_, uv.y() * imageHeight_);
+        setFocus(Qt::MouseFocusReason);
+        const double x = (event->position().x() - imageRect_.left()) * imageWidth_ / imageRect_.width() - 0.5;
+        const double y = (event->position().y() - imageRect_.top()) * imageHeight_ / imageRect_.height() - 0.5;
+        if (onCenterChanged) onCenterChanged(std::clamp(x, 0.0, static_cast<double>(imageWidth_ - 1)),
+                                             std::clamp(y, 0.0, static_cast<double>(imageHeight_ - 1)));
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (panning_) {
+            panOffset_ += event->position() - lastPanPosition_;
+            lastPanPosition_ = event->position();
+        } else {
+            hoverPosition_ = event->position();
+            hasHoverPosition_ = true;
+        }
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (!panning_ || event->button() != Qt::MiddleButton) return;
+        panning_ = false;
+        unsetCursor();
+    }
+
+    void leaveEvent(QEvent* event) override {
+        hasHoverPosition_ = false;
+        update();
+        QWidget::leaveEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (image_.isNull() || !samples_ || !onCenterChanged) {
+            QWidget::keyPressEvent(event);
+            return;
+        }
+        const double increment = event->modifiers().testFlag(Qt::ShiftModifier) ? 0.1 : 1.0;
+        double deltaX = 0.0;
+        double deltaY = 0.0;
+        switch (event->key()) {
+        case Qt::Key_Left: deltaX = -increment; break;
+        case Qt::Key_Right: deltaX = increment; break;
+        case Qt::Key_Up: deltaY = -increment; break;
+        case Qt::Key_Down: deltaY = increment; break;
+        default:
+            QWidget::keyPressEvent(event);
+            return;
+        }
+        const auto selectedBall = topBall_ ? 0u : 1u;
+        const auto sample = std::find_if(samples_->begin(), samples_->end(), [this, selectedBall](const auto& candidate) {
+            return candidate.frameIndex == frame_ && candidate.ballIndex == selectedBall;
+        });
+        if (sample == samples_->end()) {
+            QWidget::keyPressEvent(event);
+            return;
+        }
+        onCenterChanged(std::clamp(sample->centerXpx + deltaX, 0.0, static_cast<double>(imageWidth_ - 1)),
+                        std::clamp(sample->centerYpx + deltaY, 0.0, static_cast<double>(imageHeight_ - 1)));
+        event->accept();
+    }
+
+    void wheelEvent(QWheelEvent* event) override {
+        if (image_.isNull() || event->angleDelta().y() == 0) {
+            event->ignore();
+            return;
+        }
+        if (imageRect_.contains(event->position()))
+            zoomAt(event->angleDelta().y() > 0 ? 1.2 : 1.0 / 1.2, event->position());
+        else
+            zoomBy(event->angleDelta().y() > 0 ? 1.2 : 1.0 / 1.2);
+        event->accept();
     }
 
 private:
     QImage image_;
     QRectF imageRect_;
     const std::vector<CalibCenterSample>* samples_ = nullptr;
-    std::function<void(double, double)> onClick_;
     int imageWidth_ = 0;
     int imageHeight_ = 0;
     uint32_t frame_ = 0;
     bool topBall_ = true;
+    double zoom_ = 1.0;
+    QPointF panOffset_;
+    QPointF lastPanPosition_;
+    QPointF hoverPosition_;
+    bool panning_ = false;
+    bool hasHoverPosition_ = false;
 };
 
 CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
@@ -125,7 +264,7 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     auto* title = label(QStringLiteral("双球几何标定"), this);
     title->setProperty("vgFluentRole", QStringLiteral("title"));
     root->addWidget(title);
-    root->addWidget(label(QStringLiteral("加载投影后，逐帧点击上球和下球中心。每颗球至少需要 8 帧测量，帧号按原始投影序号计算。"), this));
+    root->addWidget(label(QStringLiteral("加载 UInt16 投影后，选上球或下球，再在放大图像上点击球心。滚轮放大，按住中键拖动画面，使用适合窗口恢复全图。重叠帧可以跳过。每颗球至少标注 8 帧，尽量分散到整圈。"), this));
 
     auto* frameControls = new QWidget(this);
     frameControls->setObjectName(QStringLiteral("calibrationFrameControls"));
@@ -170,7 +309,7 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     frameSlider_->setToolTip(QStringLiteral("拖动切换标定投影帧"));
     frameSlider_->setRange(1, 1);
     frameSlider_->setEnabled(false);
-    frameSlider_->setTracking(true);
+    frameSlider_->setTracking(false);
     frameSlider_->setMinimumWidth(180);
     frameLayout->addWidget(frameLabel);
     frameLayout->addWidget(frame_);
@@ -206,37 +345,82 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     settingsLayout->addLayout(form);
     auto* ballRow = new QHBoxLayout;
     topBall_ = new QRadioButton(QStringLiteral("上球"), settings);
+    topBall_->setObjectName(QStringLiteral("calibrationTopBall"));
     auto* bottomBall = new QRadioButton(QStringLiteral("下球"), settings);
+    bottomBall->setObjectName(QStringLiteral("calibrationBottomBall"));
     topBall_->setChecked(true);
     ballRow->addWidget(topBall_);
     ballRow->addWidget(bottomBall);
     settingsLayout->addLayout(ballRow);
     summary_ = label(QStringLiteral("尚未记录球心"), settings);
+    summary_->setObjectName(QStringLiteral("calibrationSampleSummary"));
     settingsLayout->addWidget(summary_);
     run_ = new QPushButton(QStringLiteral("运行标定"), settings);
+    run_->setObjectName(QStringLiteral("runCalibration"));
     vg::ui::fluent_detail::setFontAwesomeIcon(*run_, QStringLiteral("play-circle"));
     run_->setProperty("vgPrimaryAction", true);
     run_->setEnabled(false);
+    run_->setToolTip(QStringLiteral("上球和下球各至少标注 8 帧，再运行标定。"));
     settingsLayout->addWidget(run_);
     export_ = new QPushButton(QStringLiteral("导出人工圆心标注…"), settings);
     vg::ui::fluent_detail::setFontAwesomeIcon(*export_, QStringLiteral("file-export"));
     export_->setEnabled(false);
     settingsLayout->addWidget(export_);
     result_ = label(QStringLiteral("标定结果将在此显示。"), settings);
+    result_->setObjectName(QStringLiteral("calibrationResult"));
     result_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     settingsLayout->addWidget(result_);
     apply_ = new QPushButton(QStringLiteral("应用到重建参数"), settings);
+    apply_->setObjectName(QStringLiteral("applyCalibrationGeometry"));
     apply_->setEnabled(false);
     settingsLayout->addWidget(apply_);
     settingsLayout->addStretch();
     body->addWidget(settings);
     root->addLayout(body, 1);
 
+    auto* zoomControls = new QWidget(this);
+    zoomControls->setObjectName(QStringLiteral("calibrationZoomControls"));
+    auto* zoomLayout = new QHBoxLayout(zoomControls);
+    zoomLayout->setContentsMargins(0, 0, 0, 0);
+    auto* zoomOut = new QToolButton(zoomControls);
+    zoomOut->setObjectName(QStringLiteral("calibrationZoomOut"));
+    zoomOut->setText(QStringLiteral("−"));
+    zoomOut->setAccessibleName(QStringLiteral("缩小标定图像"));
+    auto* zoomIn = new QToolButton(zoomControls);
+    zoomIn->setObjectName(QStringLiteral("calibrationZoomIn"));
+    zoomIn->setText(QStringLiteral("+"));
+    zoomIn->setAccessibleName(QStringLiteral("放大标定图像"));
+    auto* zoomFit = new QPushButton(QStringLiteral("适合窗口"), zoomControls);
+    zoomFit->setObjectName(QStringLiteral("calibrationZoomFit"));
+    auto* zoomLevel = new QLabel(QStringLiteral("100%"), zoomControls);
+    zoomLevel->setObjectName(QStringLiteral("calibrationZoomLevel"));
+    zoomLevel->setMinimumWidth(50);
+    zoomLevel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    zoomLayout->addWidget(new QLabel(QStringLiteral("球心定位"), zoomControls));
+    zoomLayout->addWidget(zoomOut);
+    zoomLayout->addWidget(zoomIn);
+    zoomLayout->addWidget(zoomFit);
+    zoomLayout->addWidget(zoomLevel);
+    zoomLevel->setText(QStringLiteral("100%"));
+    zoomLayout->addStretch();
+    root->addWidget(zoomControls);
+    canvas_->onZoomChanged = [zoomLevel](double zoom) {
+        zoomLevel->setText(QStringLiteral("%1%").arg(static_cast<int>(std::lround(zoom * 100.0))));
+    };
+    connect(zoomOut, &QToolButton::clicked, this, [this] { canvas_->zoomBy(1.0 / 1.2); });
+    connect(zoomIn, &QToolButton::clicked, this, [this] { canvas_->zoomBy(1.2); });
+    connect(zoomFit, &QPushButton::clicked, canvas_, &ProjectionCanvas::fitToWindow);
+
     connect(frame_, &QSpinBox::valueChanged, this, [this] {
         updateFrame();
         updateSampleSummary();
     });
-    connect(frameSlider_, &QSlider::valueChanged, frame_, &QSpinBox::setValue);
+    connect(frameSlider_, &QSlider::valueChanged, this, [this](int value) {
+        if (frameSlider_->isSliderDown()) frame_->setValue(value);
+    });
+    connect(frameSlider_, &QSlider::sliderReleased, this, [this] {
+        if (frameSlider_->value() != frame_->value()) frame_->setValue(frameSlider_->value());
+    });
     connect(previousFrame_, &QToolButton::clicked, this, [this] {
         frame_->setValue(frame_->value() - 1);
     });
@@ -258,12 +442,17 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
         dialog->raise();
         dialog->activateWindow();
     });
+    canvas_->onCenterChanged = [this](double x, double y) { recordCenter(x, y); };
 }
 
 void CalibPage::setProjection(vg::app::AppProjectionInput::Ptr projection) {
     projection_ = std::move(projection);
     if (annotationDialog_)
         static_cast<BallAnnotationDialog*>(annotationDialog_)->setProjection(projection_);
+    canvas_->fitToWindow();
+    previewProjectionIdentity_ = nullptr;
+    previewFrameIndex_ = std::numeric_limits<std::size_t>::max();
+    previewImage_ = {};
     samples_.clear();
     hasResult_ = false;
     apply_->setEnabled(false);
@@ -273,6 +462,8 @@ void CalibPage::setProjection(vg::app::AppProjectionInput::Ptr projection) {
     const bool hasFrames = projection_ && framePixelCount > 0 && projection_->depth() > 0 &&
                            pixels.size() / framePixelCount >= projection_->depth();
     const bool usable = projection_ && projection_->type() == RawScalarType::UInt16 && hasFrames &&
+                        projection_->width() <= static_cast<std::uint32_t>(std::numeric_limits<int>::max()) &&
+                        projection_->height() <= static_cast<std::uint32_t>(std::numeric_limits<int>::max()) &&
                         projection_->depth() <= static_cast<std::uint32_t>(std::numeric_limits<int>::max());
     frame_->setEnabled(usable);
     {
@@ -295,7 +486,7 @@ void CalibPage::setProjection(vg::app::AppProjectionInput::Ptr projection) {
         frameCount_->clear();
         frameCount_->hide();
     }
-    run_->setEnabled(usable);
+    run_->setEnabled(false);
     export_->setEnabled(usable && !samples_.empty());
     if (projection_ && !usable)
         result_->setText(QStringLiteral("标定要求可寻址帧数范围内的 UInt16 投影。"));
@@ -323,18 +514,32 @@ void CalibPage::updateFrame() {
         return;
     }
     const auto framePixels = pixels.subspan(frameIndex * frameSize, frameSize);
-    const auto [minimum, maximum] = std::minmax_element(framePixels.begin(), framePixels.end());
-    QImage image(static_cast<int>(projection_->width()), static_cast<int>(projection_->height()), QImage::Format_Grayscale8);
-    const double scale = *maximum > *minimum ? 255.0 / (*maximum - *minimum) : 0.0;
-    for (uint32_t y = 0; y < projection_->height(); ++y) {
-        auto* row = image.scanLine(static_cast<int>(y));
-        const auto* source = framePixels.data() + static_cast<std::size_t>(y) * projection_->width();
-        for (uint32_t x = 0; x < projection_->width(); ++x)
-            row[x] = static_cast<uchar>(std::clamp((source[x] - *minimum) * scale, 0.0, 255.0));
+    if (previewProjectionIdentity_ != projection_.get() || previewFrameIndex_ != frameIndex || previewImage_.isNull()) {
+        const auto [minimum, maximum] = std::minmax_element(framePixels.begin(), framePixels.end());
+        previewImage_ = QImage(static_cast<int>(projection_->width()), static_cast<int>(projection_->height()),
+                               QImage::Format_Grayscale16);
+        if (previewImage_.isNull()) {
+            previewProjectionIdentity_ = nullptr;
+            previewFrameIndex_ = std::numeric_limits<std::size_t>::max();
+            canvas_->setFrame({}, 0, 0, samples_, 0, topBall_->isChecked(), {});
+            result_->setText(QStringLiteral("无法为当前 UInt16 帧分配显示图像。"));
+            return;
+        }
+        const double scale = *maximum > *minimum ? 65535.0 / (*maximum - *minimum) : 0.0;
+        for (uint32_t y = 0; y < projection_->height(); ++y) {
+            auto* row = reinterpret_cast<std::uint16_t*>(previewImage_.scanLine(static_cast<int>(y)));
+            const auto* source = framePixels.data() + static_cast<std::size_t>(y) * projection_->width();
+            for (uint32_t x = 0; x < projection_->width(); ++x)
+                row[x] = static_cast<std::uint16_t>(std::lround(
+                    std::clamp((source[x] - *minimum) * scale, 0.0, 65535.0)));
+        }
+        previewProjectionIdentity_ = projection_.get();
+        previewFrameIndex_ = frameIndex;
     }
-    canvas_->setFrame(std::move(image), static_cast<int>(projection_->width()), static_cast<int>(projection_->height()),
+    canvas_->setFrame(previewImage_, static_cast<int>(projection_->width()), static_cast<int>(projection_->height()),
                       samples_, static_cast<uint32_t>(frameIndex), topBall_->isChecked(),
                       [this](double x, double y) { recordCenter(x, y); });
+    canvas_->setFocusPolicy(Qt::StrongFocus);
 }
 
 void CalibPage::recordCenter(double x, double y) {
@@ -349,7 +554,7 @@ void CalibPage::recordCenter(double x, double y) {
     else *it = sample;
     hasResult_ = false;
     apply_->setEnabled(false);
-    updateFrame();
+    canvas_->update();
     updateSampleSummary();
 }
 
@@ -369,9 +574,28 @@ void CalibPage::updateSampleSummary() {
     const QString bottomText = bottom == samples_.end()
         ? QStringLiteral("下球：未标注")
         : QStringLiteral("下球：X %1，Y %2 px").arg(bottom->centerXpx, 0, 'f', 2).arg(bottom->centerYpx, 0, 'f', 2);
-    summary_->setText(QStringLiteral("当前帧 %1\n%2\n%3\n已标注帧数：上球 %4，下球 %5。")
-                          .arg(currentFrame).arg(topText).arg(bottomText).arg(counts[0]).arg(counts[1]));
+    summary_->setText(QStringLiteral("当前帧 %1\n%2\n%3\n已标注帧数：上球 %4 / 8，下球 %5 / 8。")
+                          .arg(currentFrame + 1).arg(topText).arg(bottomText).arg(counts[0]).arg(counts[1]));
+    setSampleCoverageEnabled();
     export_->setEnabled(projection_ && !samples_.empty());
+}
+
+void CalibPage::setSampleCoverageEnabled() {
+    const unsigned counts[2] = {
+        static_cast<unsigned>(std::count_if(samples_.begin(), samples_.end(),
+            [](const auto& sample) { return sample.ballIndex == 0; })),
+        static_cast<unsigned>(std::count_if(samples_.begin(), samples_.end(),
+            [](const auto& sample) { return sample.ballIndex == 1; }))
+    };
+    const bool ready = projection_ && counts[0] >= 8 && counts[1] >= 8;
+    run_->setEnabled(ready);
+    if (!projection_) return;
+    if (ready) {
+        run_->setToolTip(QStringLiteral("上球和下球均已记录至少 8 帧。检查角度覆盖与拟合残差后再应用结果。"));
+    } else {
+        run_->setToolTip(QStringLiteral("上球已标 %1 / 8 帧，下球已标 %2 / 8 帧。两颗球分别记录满 8 帧后才能运行标定。")
+                             .arg(counts[0]).arg(counts[1]));
+    }
 }
 
 void CalibPage::exportAnnotations() {
@@ -408,7 +632,7 @@ void CalibPage::exportAnnotations() {
                              QStringLiteral("无法写入人工标注文件。"));
         return;
     }
-    result_->setText(QStringLiteral("已导出 %1 个人工圆心标注。模型置信度由训练后的推理模型提供。")
+    result_->setText(QStringLiteral("已导出 %1 个人工圆心标注。帧号为原始投影零起始序号。")
                          .arg(samples_.size()));
 }
 

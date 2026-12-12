@@ -113,7 +113,7 @@ struct CudaFunctions {
         reinitialize=&RSCuda_Reinitialize;
         synchronize=&RSCuda_Synchronize;
 #else
-        throw BackendUnavailable("this DLL was built CPU-only; CUDA execution is unavailable");
+        throw BackendUnavailable("CUDA support is not included in this build");
 #endif
     }
 };
@@ -280,7 +280,7 @@ BackendChoice chooseBackend(ReconBackend requested,int device){
     if(probe==RC_PROBE_ERROR)throw CudaBackendFailure(message);
     const auto problem=boundedUtf8(message,sizeof(message)-1);
 #else
-    const std::string problem="this DLL was built CPU-only; CUDA execution is unavailable";
+    const std::string problem="CUDA support is not included in this build";
 #endif
     if(requested==RECON_BACKEND_CUDA)throw BackendUnavailable(problem);
     if(cudaVisibilityOverride())throw BackendUnavailable(problem+"; CUDA_VISIBLE_DEVICES is set; CPU fallback is disabled");

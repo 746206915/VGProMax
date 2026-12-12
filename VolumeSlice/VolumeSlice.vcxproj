@@ -15,11 +15,10 @@
     <CudaToolkitDir Condition="'$(CudaToolkitDir)' == ''">$(ProgramW6432)\NVIDIA GPU Computing Toolkit\CUDA\v$(CudaVersion)\</CudaToolkitDir>
     <CudaToolkitDir>$([MSBuild]::EnsureTrailingSlash('$(CudaToolkitDir)'))</CudaToolkitDir>
     <CudaMSBuildDir>$(CudaToolkitDir)extras\visual_studio_integration\MSBuildExtensions\</CudaMSBuildDir>
-    <SliceEnableCuda Condition="'$(SliceEnableCuda)' == '' and '$(ReconEnableCuda)' != 'false' and Exists('$(CudaMSBuildDir)CUDA $(CudaVersion).props')">true</SliceEnableCuda>
-    <SliceEnableCuda Condition="'$(SliceEnableCuda)' == ''">false</SliceEnableCuda>
+    <SliceEnableCuda Condition="'$(SliceEnableCuda)' == ''">true</SliceEnableCuda>
     <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == '' and '$(VULKAN_SDK)' != '' and Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h') and Exists('$(VULKAN_SDK)\Bin\glslc.exe')">true</SliceEnableVulkan>
     <SliceEnableVulkan Condition="'$(SliceEnableVulkan)' == ''">false</SliceEnableVulkan>
-    <CudaToolkitCustomDir Condition="'$(SliceEnableCuda)' == 'true'">$(CudaToolkitDir)</CudaToolkitCustomDir>
+    <CudaToolkitCustomDir>$(CudaToolkitDir)</CudaToolkitCustomDir>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Label="Configuration">
@@ -102,6 +101,10 @@
   <Target Name="CheckSliceVulkanSdk" BeforeTargets="CustomBuild;ClCompile" Condition="'$(SliceEnableVulkan)' == 'true'">
     <Error Condition="!Exists('$(VULKAN_SDK)\Include\vulkan\vulkan.h') Or !Exists('$(VULKAN_SDK)\Bin\glslc.exe')"
            Text="SliceEnableVulkan requires VULKAN_SDK to point to an SDK with headers and glslc.exe." />
+  </Target>
+  <Target Name="RequireGpuBackendForVolumeSliceBuild" BeforeTargets="PrepareForBuild"
+          Condition="'$(SliceEnableCuda)' != 'true' and '$(SliceEnableVulkan)' != 'true'">
+    <Error Text="VolumeSlice project builds require CUDA or Vulkan Compute support." />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" Condition="'$(SliceEnableCuda)' == 'true'">

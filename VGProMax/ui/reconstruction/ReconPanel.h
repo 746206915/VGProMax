@@ -31,7 +31,7 @@ public:
     Q_ENUM(BackendSelection)
 
     struct BrightFieldInput {
-        QString path; // Empty: submit without a light image (FDK default I0).
+        QString path; // Empty: submit without a light image (I0 defaults to 65535).
         // Expected frame dimensions from the loaded projection (zero if absent).
         unsigned int width = 0;
         unsigned int height = 0;

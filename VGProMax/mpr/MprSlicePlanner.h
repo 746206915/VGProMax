@@ -34,6 +34,9 @@ void appendMprDiagnostic(const QString& line);
 
 interaction::Vec3 mprVector(const std::array<double, 3>& values);
 interaction::VolumeGrid mprGrid(const vg::app::VolumeGeometry& geometry);
+std::array<double, 3> mprBodyFrameSupportExtents(
+    const vg::app::VolumeGeometry& geometry, interaction::Vec3 bodyCenter,
+    const std::array<interaction::Vec3, 3>& frameCenters);
 std::array<MprSampleFrame, 3> mprSampleFrames(
     const vg::app::VolumeGeometry& geometry, const interaction::Geometry& orientation,
     interaction::Vec3 pivot, interaction::Vec3 sourceShift,
@@ -61,6 +64,7 @@ struct MprSlicePlanResult {
 MprSlicePlanResult prepareMprSlices(
     const vg::app::VolumeGeometry& geometry, const vg::app::AppSliceSession& session,
     const std::array<MprSampleFrame, 3>& frames, ::SliceRequest request, unsigned dirtyViews,
-    const std::array<MprRaster, 3>& currentRasters, bool keepRaster = false);
+    const std::array<MprRaster, 3>& currentRasters, bool keepRaster = false,
+    bool preserveSpacing = false, const std::array<double, 3>& minimumHalfSpansMm = {});
 
 } // namespace vg::mpr::planner
