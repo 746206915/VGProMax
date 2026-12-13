@@ -20,6 +20,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -343,7 +344,7 @@ private:
             push.endpointWindow[3] = tinyFloatWindow && !nearest ? 1.0f : 0.0f;
             push.windowLevel = {window_->windowCenter_, window_->windowWidth_,
                                 textureFormat_ == VK_FORMAT_R16_UNORM ? 65535.0f : 1.0f, nearest ? 1.0f : 0.0f};
-            overlay = window_->crosshair_;
+            if (window_->crosshairVisible_) overlay = window_->crosshair_;
             if (handledGeneration_ == window_->sliceGeneration_)
                 outline = window_->reconstructionRoi_;
         }
@@ -1000,6 +1001,54 @@ void MprCanvas::setSlice(vg::imaging::SliceBuffer slice, double pixelSpacingX, d
     requestSliceRedraw();
 }
 
+bool MprCanvas::copyExportSnapshot(ExportSnapshot* snapshot, QString* error) const {
+    if (!snapshot) {
+        if (error) *error = QStringLiteral("缺少切片导出目标。");
+        return false;
+    }
+
+    ExportSnapshot pending;
+    {
+        QMutexLocker locker(&sliceMutex_);
+        if (slice_.empty()) {
+            if (error) *error = QStringLiteral("当前视图没有可保存的切片。");
+            return false;
+        }
+
+        const auto pixelBytes = vg::imaging::ScalarTypeSize(slice_.scalarType());
+        if (!vg::imaging::IsSliceBufferScalarType(slice_.scalarType()) || !pixelBytes ||
+            slice_.width() == 0 || slice_.height() == 0 ||
+            slice_.width() > std::numeric_limits<std::size_t>::max() / pixelBytes ||
+            slice_.rowBytes() != slice_.width() * pixelBytes ||
+            slice_.height() > std::numeric_limits<std::size_t>::max() / slice_.rowBytes() ||
+            slice_.byteSize() != slice_.rowBytes() * slice_.height()) {
+            if (error) *error = QStringLiteral("当前切片像素布局无效，无法导出。");
+            return false;
+        }
+
+        pending.width = slice_.width();
+        pending.height = slice_.height();
+        pending.rowBytes = slice_.rowBytes();
+        pending.scalarType = slice_.scalarType();
+        pending.pixelSpacingX = slicePixelSpacing_.x;
+        pending.pixelSpacingY = slicePixelSpacing_.y;
+        pending.displayPlane = displayPlane_;
+        try {
+            pending.pixels.assign(slice_.data(), slice_.data() + slice_.byteSize());
+        } catch (const std::bad_alloc&) {
+            if (error) *error = QStringLiteral("无法分配切片导出缓冲区。");
+            return false;
+        } catch (const std::length_error&) {
+            if (error) *error = QStringLiteral("切片导出缓冲区超出可表示范围。");
+            return false;
+        }
+    }
+
+    *snapshot = std::move(pending);
+    if (error) error->clear();
+    return true;
+}
+
 void MprCanvas::setWindowLevel(float level, float width) {
     if (!std::isfinite(level))
         level = 0.0f;
@@ -1109,6 +1158,21 @@ void MprCanvas::setCrosshairOverlay(std::optional<CrosshairOverlay> overlay) {
         crosshair_ = std::move(overlay);
     }
     requestSliceRedraw();
+}
+
+void MprCanvas::setCrosshairVisible(bool visible) {
+    {
+        QMutexLocker locker(&sliceMutex_);
+        if (crosshairVisible_ == visible) return;
+        crosshairVisible_ = visible;
+    }
+    requestSliceRedraw();
+}
+
+bool MprCanvas::crosshairVisible() const {
+    QMutexLocker locker(&sliceMutex_);
+    return crosshairVisible_ && crosshair_.has_value() &&
+        crosshair_->firstColor.isValid() && crosshair_->secondColor.isValid();
 }
 
 void MprCanvas::setReconstructionRoiOverlay(std::optional<roi::SliceOutline> outline) {
@@ -1320,7 +1384,10 @@ std::optional<MprCanvas::RightDragEvent> MprCanvas::rightDragStep(RightDragEvent
     return RightDragEvent{phase, from, to,
         referenceUvFromScreen(dragDisplayPlane_, pressUv),
         referenceUvFromScreen(dragDisplayPlane_, step->previousUv),
-        referenceUvFromScreen(dragDisplayPlane_, step->uv), step->viewportDelta, false};
+        referenceUvFromScreen(dragDisplayPlane_, step->uv), step->viewportDelta,
+        framebufferPoint(to, dragLogicalSize_, dragFramebufferSize_),
+        framebufferPoint(from, dragLogicalSize_, dragFramebufferSize_), dragFramebufferSize_,
+        dragImage_, dragDisplayPlane_, false};
 }
 
 std::optional<MprCanvas::CenterDragEvent> MprCanvas::centerDragStep(CenterDragEvent::Phase phase,
@@ -1397,7 +1464,8 @@ void MprCanvas::endDrag(QPointF position, bool canceled) {
             end = rightDragStep(RightDragEvent::Phase::End, dragPosition_, position);
         if (!end)
             end = RightDragEvent{RightDragEvent::Phase::End, dragPosition_, dragPosition_,
-                                 dragPressUv_, dragUv_, dragUv_, {}, true};
+                                 dragPressUv_, dragUv_, dragUv_, {}, {}, {}, dragFramebufferSize_,
+                                 dragImage_, dragDisplayPlane_, true};
         handler = rightDragHandler_;
     } else if (!canceled) {
         updateDrag(position);

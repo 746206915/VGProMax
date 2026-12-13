@@ -5,6 +5,7 @@
 #include "../../app/StartupLog.h"
 #include "../widgets/GrayscaleWindowController.h"
 
+#include <QButtonGroup>
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -84,11 +85,10 @@ void MprWorkspaceController::initializeModeState(const app::VolumeGeometry& geom
     if (mode == mprInput::Mode::RotateVolume && useReconstructionGrid)
         state.bodyFrameSupportExtents = mpr::planner::mprBodyFrameSupportExtents(
             geometry, mprBodyCenter(geometry, state.orientation, *state.pivot, state.sourceShift), state.centers);
-    state.blendMode = mode == view_.orientation.mode() ? view_.blendMode : 0;
-    state.slabPixels = mode == view_.orientation.mode() ? view_.slabPixels : 1;
-    state.previousSlabPixels = mode == view_.orientation.mode() ? view_.previousSlabPixels : 5;
-    state.activePlane = mode == mprInput::Mode::RotateCrosshair ? inputs_.activeMprPlane->currentIndex() : 0;
-    state.rotationStepDegrees = mode == mprInput::Mode::RotateCrosshair ? inputs_.rotationStep->value() : 0.0;
+    state.blendModes = mode == view_.orientation.mode() ? view_.blendModes : std::array<int, 3>{};
+    state.slabPixels = mode == view_.orientation.mode() ? view_.slabPixels : std::array<int, 3>{1, 1, 1};
+    state.previousSlabPixels = mode == view_.orientation.mode()
+        ? view_.previousSlabPixels : std::array<int, 3>{5, 5, 5};
     state.windowEndpoints = mode == view_.orientation.mode() ? view_.windowEndpoints : grayWindow_.mprWindowEndpoints();
 }
 
@@ -138,7 +138,7 @@ MprSlicePlanResult MprWorkspaceController::prepareInitialVolume(const app::Volum
     auto& active = activeMode == mprInput::Mode::RotateVolume ? body : crosshair;
     auto plan = prepareMprSlices(geometry, candidate,
         mprSampleFrames(geometry, active.orientation, *active.pivot, active.sourceShift, active.centers),
-        sliceRequest(active), allMprViews, active.rasters, false,
+        sliceRequests(active), allMprViews, active.rasters, false,
         activeMode == mprInput::Mode::RotateVolume,
         activeMode == mprInput::Mode::RotateVolume && useReconstructionGrid
             ? active.bodyFrameSupportExtents : std::array<double, 3>{});
@@ -164,7 +164,7 @@ MprSlicePlanResult MprWorkspaceController::prepareReconstructionVolume(const app
         active.samplingCentersMappedToGrid
             ? reconstructionSampleFrames(geometry, active.orientation, active.samplingCenters)
             : mprSampleFrames(geometry, active.orientation, *active.pivot, active.sourceShift, active.centers),
-        sliceRequest(active), allMprViews, active.rasters, false,
+        sliceRequests(active), allMprViews, active.rasters, false,
         activeMode == mprInput::Mode::RotateVolume,
         activeMode == mprInput::Mode::RotateVolume ? active.bodyFrameSupportExtents : std::array<double, 3>{});
     if (plan.success) {
@@ -180,7 +180,7 @@ MprSlicePlanResult MprWorkspaceController::prepareModeSlices(const app::VolumeGe
     const app::AppSliceSession& candidate, ViewState& state, Slices& slices, bool keepRaster) const {
     auto prepared = prepareMprSlices(geometry, candidate,
         mprSampleFrames(geometry, state.orientation, *state.pivot, state.sourceShift, state.centers),
-        sliceRequest(state), allMprViews, state.rasters, keepRaster,
+        sliceRequests(state), allMprViews, state.rasters, keepRaster,
         state.orientation.mode() == mprInput::Mode::RotateVolume,
         state.orientation.mode() == mprInput::Mode::RotateVolume ? state.bodyFrameSupportExtents
                                                                   : std::array<double, 3>{});
@@ -201,13 +201,10 @@ void MprWorkspaceController::installVolume(PreparedVolume&& prepared) {
     view_.windowEndpoints = crosshairView_.windowEndpoints = bodyView_.windowEndpoints =
         grayWindow_.mprWindowEndpoints();
     {
-        const QSignalBlocker blocker(inputs_.sliceIndex);
-        inputs_.sliceIndex->setRange(0, prepared.maxLayer_);
-        inputs_.sliceIndex->setValue(view_.layer);
-        inputs_.sliceIndex->setEnabled(true);
+        const QSignalBlocker modeBlocker(inputs_.rotationModes);
+        if (prepared.activeMode_ == mprInput::Mode::RotateVolume) inputs_.rotateVolume->setChecked(true);
+        else inputs_.rotateCrosshair->setChecked(true);
     }
-    if (prepared.activeMode_ == mprInput::Mode::RotateVolume) inputs_.rotateVolume->setChecked(true);
-    else inputs_.rotateCrosshair->setChecked(true);
     const auto centerDragButton = prepared.activeMode_ == mprInput::Mode::RotateVolume
         ? Qt::RightButton : Qt::LeftButton;
     for (auto* canvas : views_.canvases)
@@ -244,15 +241,15 @@ void MprWorkspaceController::clearVolume() {
     bodyView_.orientation.setMode(mprInput::Mode::RotateVolume);
     view_.orientation.setMode(mode);
     modeStatesInitialized_ = false;
-    if (mode == mprInput::Mode::RotateVolume) inputs_.rotateVolume->setChecked(true);
-    else inputs_.rotateCrosshair->setChecked(true);
+    {
+        const QSignalBlocker modeBlocker(inputs_.rotationModes);
+        if (mode == mprInput::Mode::RotateVolume) inputs_.rotateVolume->setChecked(true);
+        else inputs_.rotateCrosshair->setChecked(true);
+    }
     syncModeControls();
-    syncBodyAngles(view_.orientation, true);
+    syncBodyAngles(bodyView_.orientation, true);
     syncOffsetFields(true);
     grayWindow_.installMprHistogram({}, {});
-    const QSignalBlocker blocker(inputs_.sliceIndex);
-    inputs_.sliceIndex->setRange(0, 0);
-    inputs_.sliceIndex->setEnabled(false);
     inputs_.sliceIndexLabel->setText(QStringLiteral("未加载体数据"));
     inputs_.outputSpacing->clear();
     for (auto* canvas : views_.canvases) {

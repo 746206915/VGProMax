@@ -79,7 +79,11 @@ MainWindow::MainWindow() {
         *this, footer, *dataTabs_, workspace.mpr, panels.mpr, volumeDisplay_->sliceSession(), *reconPanel_,
         workspace.volume3DCanvas, *grayWindow_,
         std::bind_front(&VolumeDisplayController::currentGeometry, volumeDisplay_.get()),
-        std::bind_front(&MainWindow::canBeginImport, this));
+        std::bind_front(&MainWindow::canBeginImport, this),
+        [this] {
+            const QString volumeDirectory = volumeDisplay_->sourceDirectory();
+            return volumeDirectory.isEmpty() ? projectionPage_->sourceDirectory() : volumeDirectory;
+        });
     reconstruction_ = std::make_unique<ReconstructionWorkflowController>(
         *reconPanel_, *importController_, *volumeDisplay_, *mprWorkspace_,
         std::bind_front(&MainWindow::updateVolumeActions, this));

@@ -40,6 +40,7 @@ public:
     std::uint32_t height() const noexcept { return data_.height; }
     std::uint32_t depth() const noexcept { return data_.depth; }
     RawScalarType type() const noexcept { return data_.type; }
+    const QString& sourcePath() const noexcept { return data_.sourcePath; }
     bool sourceBigEndian() const noexcept { return data_.sourceBigEndian; }
     // Preview aspect-ratio inputs, not FDK calibration. For uncalibrated RAW
     // projections (1,1) is a unitless square-pixel ratio, not a millimetre pitch.

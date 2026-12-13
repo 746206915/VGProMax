@@ -4,6 +4,7 @@
 #include "../widgets/GrayscaleWindowController.h"
 
 #include <QLabel>
+#include <QFileInfo>
 #include <QLoggingCategory>
 #include <QThread>
 #include <QTimer>
@@ -107,6 +108,12 @@ bool VolumeDisplayController::hasVolumeLease() const noexcept {
     return cudaVolume_ || hasHostVolume();
 }
 
+QString VolumeDisplayController::sourceDirectory() const {
+    if (sourcePath_.isEmpty()) return {};
+    const QFileInfo info(sourcePath_);
+    return info.isAbsolute() ? info.absolutePath() : QString{};
+}
+
 bool VolumeDisplayController::installImported(RawVolumeData candidate, MprWorkspaceController& mpr,
                                               QString& error) {
     return installHostVolume(std::move(candidate), mpr, error, HostVolumeSource::Imported, nullptr, std::nullopt);
@@ -146,6 +153,7 @@ bool VolumeDisplayController::installHostVolume(RawVolumeData candidate, MprWork
     }
 
     sliceSession_ = std::move(session);
+    sourcePath_ = candidate.sourcePath;
     hostVolume_ = std::move(candidate);
     const auto voxels = std::span(hostVolume_.bytes.constData(), static_cast<std::size_t>(hostVolume_.bytes.size()));
     grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(hostVolume_.type, std::array{std::as_bytes(voxels)}),
@@ -246,6 +254,7 @@ bool VolumeDisplayController::retire(MprWorkspaceController& mpr, QString& error
     const bool wasCuda = static_cast<bool>(cudaVolume_);
     if (retired) cudaVolume_.reset(); // Keep the application lease after a failed GPU wait.
     hostVolume_ = {};
+    sourcePath_.clear();
     mpr.clearVolume();
     volumeInfo_.setText(QStringLiteral("未加载体数据"));
     if (!retired) {

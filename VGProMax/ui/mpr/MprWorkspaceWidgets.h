@@ -12,9 +12,11 @@ class QComboBox;
 class QLabel;
 class QPushButton;
 class QSlider;
+class QSpinBox;
 class QSplitter;
 class QToolButton;
 class QWidget;
+class QStackedWidget;
 
 namespace vg::mpr::interaction {
 enum class Plane;
@@ -28,32 +30,31 @@ struct MprWorkspaceViewWidgets {
     QSplitter* top = nullptr;
     QSplitter* bottom = nullptr;
     std::array<MprCanvas*, 3> canvases{};
+    std::array<ParameterComboBox*, 3> slabModes{};
+    std::array<ParameterSpinBox*, 3> slabPixels{};
+    std::array<QToolButton*, 3> saveFullRange{};
+    std::array<QToolButton*, 3> saveWindowed{};
+    std::array<QToolButton*, 3> crosshairToggles{};
     QComboBox* layouts = nullptr;
     QToolButton* reset = nullptr;
     QCheckBox* showReconstructionRoi = nullptr;
 };
 
 struct MprWorkspaceInputWidgets {
+    QStackedWidget* inspectorPages = nullptr;
     QButtonGroup* rotationModes = nullptr;
     QPushButton* rotateCrosshair = nullptr;
     QPushButton* rotateVolume = nullptr;
     QLabel* rotationHelp = nullptr;
-    QWidget* rotationControls = nullptr;
     QWidget* bodyControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
     QPushButton* applyBody = nullptr;
-    QComboBox* activeMprPlane = nullptr;
-    ParameterDoubleSpinBox* rotationStep = nullptr;
-    QPushButton* rotateByStep = nullptr;
-    QSlider* sliceIndex = nullptr;
     QLabel* sliceIndexLabel = nullptr;
+    std::array<NoWheelSlider*, 3> centerSliders{};
     QLabel* outputSpacing = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> centers{};
     QLabel* centerTitle = nullptr;
-    QPushButton* applyBodyCenter = nullptr;
-    QComboBox* blend = nullptr;
-    ParameterSpinBox* slabPixels = nullptr;
     QPushButton* saveSlice = nullptr;
 };
 

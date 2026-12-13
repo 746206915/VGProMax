@@ -3,6 +3,7 @@
 #include "../../app/AppProjectionInput.h"
 
 #include <QWidget>
+#include <QString>
 
 class QLabel;
 class QSlider;
@@ -24,6 +25,7 @@ public:
 
     MprCanvas& canvas() const noexcept;
     QSpinBox& frameEditor() const noexcept;
+    QString sourceDirectory() const;
 
 private:
     void changeFrame(int frameNumber);

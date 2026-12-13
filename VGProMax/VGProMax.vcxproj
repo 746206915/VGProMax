@@ -60,6 +60,7 @@
     <ClCompile Include="app\AppVolumeLoadJob.cpp" />
     <ClCompile Include="app\main.cpp" />
     <ClCompile Include="imaging\RawData.cpp" />
+    <ClCompile Include="imaging\MprTiffWriter.cpp" />
     <ClCompile Include="mpr\MprCore.cpp" />
     <ClCompile Include="mpr\MprSlicePlanner.cpp" />
     <ClCompile Include="recon\ReconTask.cpp" />
@@ -104,6 +105,7 @@
     <ClInclude Include="app\CudaVolume.h" />
     <ClInclude Include="app\StartupLog.h" />
     <ClInclude Include="imaging\RawData.h" />
+    <ClInclude Include="imaging\MprTiffWriter.h" />
     <ClInclude Include="imaging\ScalarType.h" />
     <ClInclude Include="mpr\MprCore.h" />
     <ClInclude Include="mpr\MprInteractionGeometry.h" />
