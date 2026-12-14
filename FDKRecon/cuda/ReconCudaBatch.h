@@ -21,7 +21,7 @@
 extern "C" {
 RC_API uint32_t RC_CALL RSCuda_BatchCapacity(void* session);
 RC_API int RC_CALL RSCuda_EnqueueFrame(void* session, const uint16_t* raw,
-    const float* coefficients, char* error, size_t capacity);
+    const float* coefficients, uint32_t frameIndex, char* error, size_t capacity);
 RC_API int RC_CALL RSCuda_Flush(void* session, char* error, size_t capacity);
 RC_API int RC_CALL RSCuda_EnableUInt16Output(void* session,char* error,size_t capacity);
 RC_API int RC_CALL RSCuda_BeginUInt16WindowPass(void* session,char* error,size_t capacity);

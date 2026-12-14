@@ -152,7 +152,8 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
     // Only pin the 3D window, before its container can expose it. The MPR
     // windows continue to use their own existing Vulkan adapter selection.
     const bool pinned = window->configureCudaDevice(cudaOrdinal);
-    qCDebug(volume3DAdapter) << "3D CUDA adapter configuration" << cudaOrdinal << pinned;
+    const bool configured = pinned || window->configureHostRenderingDevice();
+    qCDebug(volume3DAdapter) << "3D rendering device configuration" << cudaOrdinal << pinned << configured;
     auto* surface = QWidget::createWindowContainer(window, frame);
     surface->setMinimumSize(230, 140);
     root->addWidget(surface, 1);

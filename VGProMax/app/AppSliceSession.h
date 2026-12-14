@@ -30,6 +30,8 @@ public:
     bool installImported(const RawVolumeData& volume, QString* error = nullptr);
     // Bind the real CUDA source; failure never installs a Host substitute.
     bool install(const CudaVolume& volume, QString* error = nullptr);
+    // Bind a shared, mapped system-memory volume without copying its voxels.
+    bool installSharedHost(const CudaVolume& volume, QString* error = nullptr);
     // Serialize calls to a session. Extraction may switch an imported volume's backend.
     bool extract(const ::SliceRequest& request, vg::imaging::SliceBuffer* output,
                  QString* error = nullptr) const;
@@ -51,6 +53,7 @@ private:
 
     QByteArray bytes_;
     CudaVolume cudaVolume_;
+    const void* sharedHostData_ = nullptr;
     SliceCreateInfo hostInfo_{};
     mutable SliceHandle* handle_ = nullptr;
     mutable SliceBackend backend_ = SLICE_BACKEND_CPU;

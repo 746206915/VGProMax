@@ -39,7 +39,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(ProjectDir)..\FDKRecon\include;$(ProjectDir)..\IterativeRecon\include;$(ProjectDir)..\Calib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);$(ProjectDir)..\FDKRecon\include;$(ProjectDir)..\IterativeRecon\include;$(ProjectDir)..\Calib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;QT_NO_KEYWORDS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
@@ -146,8 +146,20 @@
     <None Include="ui\mpr\MprCanvas.vert" />
     <None Include="ui\reconstruction\ReconstructionRoi.frag" />
     <None Include="ui\reconstruction\ReconstructionRoi.vert" />
-    <None Include="ui\volume3d\Volume3DCanvas.frag" />
-    <None Include="ui\volume3d\Volume3DCanvas.vert" />
+    <CustomBuild Include="ui\volume3d\Volume3DCanvas.vert">
+      <Message>Compiling 3D canvas vertex shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -I "$(ProjectDir)ui\volume3d" -mfmt=c -o "$(IntDir)Volume3DCanvasVertexSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DCanvasVertexSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
+    <CustomBuild Include="ui\volume3d\Volume3DCanvas.frag">
+      <Message>Compiling 3D canvas fragment shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -I "$(ProjectDir)ui\volume3d" -mfmt=c -o "$(IntDir)Volume3DCanvasFragmentSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DCanvasFragmentSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\FDKRecon\FDKRecon.vcxproj">
@@ -170,6 +182,10 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(QtMsBuild)\qt.targets" />
   <Import Project="$(VGProMaxProjectRoot)QtVarsCache.targets" />
+  <Target Name="CheckVolume3DShaderCompiler" BeforeTargets="CustomBuild;ClCompile">
+    <Error Condition="!Exists('$(VULKAN_SDK)\Bin\glslc.exe')"
+           Text="Volume3DCanvas requires VULKAN_SDK to point to an SDK containing Bin\glslc.exe." />
+  </Target>
   <Target Name="PrepareVGProMaxExternalDependencies" BeforeTargets="PrepareForBuild"
           Condition="'$(DesignTimeBuild)' != 'true'">
     <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Build-ExternalDependencies.ps1&quot; -Configuration &quot;$(Configuration)&quot; -CacheRoot &quot;$(VGProMaxDepsRoot)&quot; -VisualStudioPath &quot;$(VGProMax_VS_INSTALL_DIR)&quot;" />

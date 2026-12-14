@@ -24,16 +24,16 @@ constexpr uint32_t kSliceSpirv[] =
 #include "SliceVulkanSpirv.inc"
 ;
 
-struct alignas(32) Geometry {
-    std::array<double, 4> voxelSpacing, axisX, axisY, axisZ, offset, axisU, axisV, normal;
+struct alignas(16) Geometry {
+    std::array<float, 4> voxelSpacing, axisX, axisY, axisZ, offset, axisU, axisV, normal;
     std::array<uint32_t, 4> volumeDimensionsAndSamples, sliceDimensionsAndTypes;
-    double spacing;
-    std::array<unsigned char, 24> padding{};
+    float spacing;
+    std::array<unsigned char, 12> padding{};
 };
-static_assert(offsetof(Geometry, volumeDimensionsAndSamples) == 256);
-static_assert(offsetof(Geometry, sliceDimensionsAndTypes) == 272);
-static_assert(offsetof(Geometry, spacing) == 288);
-static_assert(sizeof(Geometry) == 320);
+static_assert(offsetof(Geometry, volumeDimensionsAndSamples) == 128);
+static_assert(offsetof(Geometry, sliceDimensionsAndTypes) == 144);
+static_assert(offsetof(Geometry, spacing) == 160);
+static_assert(sizeof(Geometry) == 176);
 
 struct Band {
     uint32_t firstColumn, firstRow, pixelCount, projection;
@@ -58,7 +58,7 @@ SliceStatus MapResult(VkResult result) noexcept {
 }
 
 #define SLICE_VK_INSTANCE_FUNCTIONS(X) \
-    X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceFeatures) \
+    X(DestroyInstance) X(EnumeratePhysicalDevices) \
     X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) X(CreateDevice) X(GetDeviceProcAddr)
 #define SLICE_VK_DEVICE_FUNCTIONS(X) \
@@ -136,10 +136,8 @@ struct Vulkan {
         // display device can be different because slices leave through Host.
         for (const auto physical : devices) {
             VkPhysicalDeviceProperties properties{};
-            VkPhysicalDeviceFeatures features{};
             GetPhysicalDeviceProperties(physical, &properties);
-            GetPhysicalDeviceFeatures(physical, &features);
-            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || !features.shaderFloat64 ||
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
                 volumeBytes > properties.limits.maxStorageBufferRange) continue;
             uint32_t count = 0;
             GetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
@@ -163,12 +161,9 @@ struct Vulkan {
         queueInfo.queueFamilyIndex = queueFamily;
         queueInfo.queueCount = 1;
         queueInfo.pQueuePriorities = &priority;
-        VkPhysicalDeviceFeatures enabled{};
-        enabled.shaderFloat64 = VK_TRUE;
         VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
-        deviceInfo.pEnabledFeatures = &enabled;
         result = CreateDevice(selected, &deviceInfo, nullptr, &device);
         if (result != VK_SUCCESS) return MapResult(result);
 
@@ -259,8 +254,8 @@ private:
     }
 };
 
-std::array<double, 4> Components(const mpr::Vec3d& vector) noexcept {
-    return {vector.x, vector.y, vector.z, 0.0};
+std::array<float, 4> Components(const mpr::Vec3d& vector) noexcept {
+    return {static_cast<float>(vector.x), static_cast<float>(vector.y), static_cast<float>(vector.z), 0.0f};
 }
 
 } // namespace
@@ -494,14 +489,15 @@ SliceStatus Extract(Context& state, const mpr::VolumeView& volume, const mpr::Sl
     const bool packedUInt16 = pixelBytes == 2;
     const auto& vk = state.vk;
     const Geometry parameters{
-        {volume.spacingX, volume.spacingY, volume.spacingZ, 0.0},
+        {static_cast<float>(volume.spacingX), static_cast<float>(volume.spacingY),
+         static_cast<float>(volume.spacingZ), 0.0f},
         Components(volume.axisX), Components(volume.axisY), Components(volume.axisZ),
         Components(request.plane.center), Components(request.plane.u), Components(request.plane.v),
         Components(request.plane.normal),
         {static_cast<uint32_t>(volume.sizeX), static_cast<uint32_t>(volume.sizeY),
          static_cast<uint32_t>(volume.sizeZ), samples},
         {static_cast<uint32_t>(request.width), static_cast<uint32_t>(request.height),
-         static_cast<uint32_t>(volume.scalarType), outputType}, request.spacingU};
+         static_cast<uint32_t>(volume.scalarType), outputType}, static_cast<float>(request.spacingU)};
     std::memcpy(state.geometry.mapped, &parameters, sizeof(parameters));
     auto status = state.geometry.flush();
     if (status != SLICE_STATUS_OK) return status;

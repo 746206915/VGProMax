@@ -50,6 +50,16 @@ struct ReconParam
 };
 #pragma pack(pop)
 
+enum ReconFilterType {
+    RECON_FILTER_RAMP = 0,
+    RECON_FILTER_HANN_RAM_LAK = 1
+};
+
+typedef struct ReconOptions {
+    int32_t enableParkerWeighting;
+    ReconFilterType filterType;
+} ReconOptions;
+
 #if defined(_WIN32)
 #define RECON_CALL __stdcall
 #if defined(FDKRECON_EXPORTS)
@@ -121,6 +131,19 @@ RECON_API ReconResult RECON_CALL Recon_Create(
  */
 RECON_API ReconResult RECON_CALL Recon_CreateWithBackend(
     const ReconParam* param, ReconBackend backend, ReconHandle* outHandle);
+RECON_API ReconResult RECON_CALL Recon_CreateWithOptions(
+    const ReconParam* param, ReconBackend backend, const ReconOptions* options, ReconHandle* outHandle);
+/**
+ * @brief 创建 CUDA 重建句柄，并在分配工作区前绑定唯一全分辨率输出。
+ * @param output CUDA 设备指针，或 hostMapped 为 true 时对应的 CUDA 映射别名。
+ * @param hostAddress 仅 hostMapped=true 时必需；其生命周期由调用方负责。
+ * @param byteLength 必须与体素维度和 DataType 精确匹配。
+ * @param hostMapped 表示 output 与 hostAddress 是同一映射主机分配的 CUDA 别名。
+ * @return 成功返回已绑定共享输出的 CUDA 句柄；失败时输出句柄为 nullptr。
+ */
+RECON_API ReconResult RECON_CALL Recon_CreateSharedWithOptions(
+    const ReconParam* param, ReconBackend backend, const ReconOptions* options,
+    void* output, void* hostAddress, size_t byteLength, bool hostMapped, ReconHandle* outHandle);
 /**
  * @brief 预检设备可见性、CUDA 内核或 Vulkan compute pipeline 的可加载性。
  *        可初始化计算设备，不分配重建体或验证体参数及后续可驻留性。
@@ -150,6 +173,28 @@ RECON_API ReconResult RECON_CALL Recon_ProbeBackend(
  *       不支持逐批 Recon_PushProjections。选择 Automatic 不会自动启用约束。
  */
 RECON_API ReconResult RECON_CALL Recon_RequireDeviceOutput(ReconHandle handle);
+/**
+ * @brief Use caller-owned CUDA memory as the full-volume reconstruction result.
+ *        Float32 is emitted per Z slab, so its final volume need not fit in CUDA's
+ *        ordinary allocation budget. UInt16 retains the global-window replay path.
+ *        The pointer must be a writable CUDA device allocation on the selected
+ *        device and remain alive and unchanged in ownership until the handle is
+ *        destroyed. This function never frees the supplied allocation.
+ * @param[in] handle CUDA reconstruction handle; call before Recon_Run.
+ * @param[in] output pointer to contiguous Float32 or UInt16 output memory.
+ * @param[in] byteLength exact output allocation size in bytes.
+ * @return RECON_SUCCESS when validated and bound; otherwise an error code.
+ */
+RECON_API ReconResult RECON_CALL Recon_RequireSharedDeviceOutput(
+    ReconHandle handle, void* output, size_t byteLength);
+/**
+ * @brief Bind caller-owned pinned host memory mapped into the selected CUDA device as output.
+ *        The pointer must be the CUDA-visible alias for mapped pinned memory; ordinary,
+ *        pageable, managed, or unmapped host pointers are rejected. The caller retains
+ *        ownership and must keep the allocation valid through handle destruction.
+ */
+RECON_API ReconResult RECON_CALL Recon_RequireSharedHostOutput(
+    ReconHandle handle, void* hostAddress, void* deviceAlias, size_t byteLength);
 /** @brief 查询创建时请求的后端；无效句柄返回 RECON_BACKEND_NONE。 */
 RECON_API ReconBackend RECON_CALL Recon_GetRequestedBackend(ReconHandle handle);
 /** @brief 查询实际已选中的可执行后端；无效句柄返回 RECON_BACKEND_NONE。 */

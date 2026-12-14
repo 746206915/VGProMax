@@ -19,8 +19,11 @@ namespace {
     X(init, cuInit) X(deviceGet, cuDeviceGet) X(uuid, cuDeviceGetUuid) X(luid, cuDeviceGetLuid) \
     X(pointerAttribute, cuPointerGetAttribute) X(addressRange, cuMemGetAddressRange) \
     X(pushContext, cuCtxPushCurrent) X(popContext, cuCtxPopCurrent) X(contextDevice, cuCtxGetDevice) \
+    X(primaryContextRetain, cuDevicePrimaryCtxRetain) X(primaryContextRelease, cuDevicePrimaryCtxRelease) \
+    X(hostRegister, cuMemHostRegister) X(hostUnregister, cuMemHostUnregister) X(hostGetDevicePointer, cuMemHostGetDevicePointer) \
     X(streamCreate, cuStreamCreate) X(streamSync, cuStreamSynchronize) X(streamDestroy, cuStreamDestroy) \
-    X(importMemory, cuImportExternalMemory) X(destroyMemory, cuDestroyExternalMemory) \
+    X(importMemory, cuImportExternalMemory) X(destroyMemory, cuDestroyExternalMemory) X(memoryFree, cuMemFree) \
+    X(mapBuffer, cuExternalMemoryGetMappedBuffer) \
     X(importSemaphore, cuImportExternalSemaphore) X(destroySemaphore, cuDestroyExternalSemaphore) \
     X(mapArray, cuExternalMemoryGetMappedMipmappedArray) X(getArray, cuMipmappedArrayGetLevel) \
     X(destroyArray, cuMipmappedArrayDestroy) X(wait, cuWaitExternalSemaphoresAsync) \
@@ -78,6 +81,151 @@ public:
     explicit operator bool() const noexcept { return pushed_; }
 private:
     bool pushed_;
+};
+
+class BufferImportMapping final : public BufferMapping {
+public:
+    BufferImportMapping(CUcontext context, bool ownsPrimaryContext) noexcept
+        : context_(context), ownsPrimaryContext_(ownsPrimaryContext) {}
+
+    ~BufferImportMapping() override {
+        drain();
+        if (!context_) return;
+        const auto& d = driver();
+        {
+            const ContextScope scope(context_);
+            if (!scope)
+                return;
+            if (stream_) check(d.streamDestroy(stream_), "destroy shared volume CUDA stream");
+            if (devicePointer_ && memory_) check(d.memoryFree(devicePointer_), "unmap shared Vulkan volume buffer");
+            if (ready_) check(d.destroySemaphore(ready_), "destroy imported CUDA ready semaphore");
+            if (writable_) check(d.destroySemaphore(writable_), "destroy imported Vulkan release semaphore");
+            if (memory_) check(d.destroyMemory(memory_), "destroy imported shared volume buffer");
+            if (hostRegistered_) check(d.hostUnregister(host_), "unregister shared system-memory volume");
+        }
+        if (ownsPrimaryContext_) check(d.primaryContextRelease(device_), "release shared volume CUDA context");
+    }
+
+    bool importDevice(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
+                      void* writableSemaphoreHandle, void* readySemaphoreHandle) noexcept {
+        if (!initializeContext(ordinal) || !memoryHandle || !allocationBytes ||
+            !writableSemaphoreHandle || !readySemaphoreHandle)
+            return false;
+        const auto& d = driver();
+        const ContextScope scope(context_);
+        if (!scope)
+            return false;
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC memoryDesc{};
+        memoryDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
+        memoryDesc.handle.win32.handle = memoryHandle;
+        memoryDesc.size = allocationBytes;
+        memoryDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        if (!check(d.importMemory(&memory_, &memoryDesc), "import shared Vulkan volume buffer"))
+            return false;
+        if (!importSemaphore(writableSemaphoreHandle, &writable_, "import Vulkan volume release semaphore") ||
+            !importSemaphore(readySemaphoreHandle, &ready_, "import CUDA volume ready semaphore"))
+            return false;
+        return mapImportedBuffer(allocationBytes) &&
+               check(d.streamCreate(&stream_, CU_STREAM_NON_BLOCKING), "create shared volume CUDA stream");
+    }
+
+    bool registerHost(int ordinal, void* host, std::uint64_t byteLength, void* writableSemaphoreHandle,
+                      void* readySemaphoreHandle) noexcept {
+        if (!initializeContext(ordinal) || !host || !byteLength || !writableSemaphoreHandle || !readySemaphoreHandle ||
+            byteLength > static_cast<std::uint64_t>(static_cast<std::size_t>(-1)))
+            return false;
+        const auto& d = driver();
+        const ContextScope scope(context_);
+        if (!scope)
+            return false;
+        if (!check(d.hostRegister(host, static_cast<std::size_t>(byteLength),
+                                  CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE),
+                    "register shared system-memory volume with CUDA"))
+            return false;
+        hostRegistered_ = true;
+        host_ = host;
+        if (!importSemaphore(writableSemaphoreHandle, &writable_, "import Vulkan volume release semaphore") ||
+            !importSemaphore(readySemaphoreHandle, &ready_, "import CUDA volume ready semaphore"))
+            return false;
+        return check(d.hostGetDevicePointer(&devicePointer_, host, 0),
+                     "map shared system-memory volume into CUDA") &&
+               check(d.streamCreate(&stream_, CU_STREAM_NON_BLOCKING), "create shared volume CUDA stream");
+    }
+
+    void* devicePointer() const noexcept override {
+        return reinterpret_cast<void*>(static_cast<std::uintptr_t>(devicePointer_));
+    }
+    void* hostPointer() const noexcept override { return host_; }
+    void* context() const noexcept override { return context_; }
+
+    bool drain() noexcept override {
+        if (!stream_ || !context_) return true;
+        const ContextScope scope(context_);
+        return scope && check(driver().streamSync(stream_), "drain shared volume CUDA stream");
+    }
+
+    bool waitWritable() noexcept override {
+        if (!stream_ || !context_)
+            return false;
+        const ContextScope scope(context_);
+        if (!scope)
+            return false;
+        if (writable_) {
+            CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS params{};
+            if (!check(driver().wait(&writable_, &params, 1, stream_), "wait for Vulkan shared volume release"))
+                return false;
+        }
+        return check(driver().streamSync(stream_), "join shared volume writable wait");
+    }
+
+    bool signalReady() noexcept override {
+        if (!stream_ || !ready_ || !context_)
+            return false;
+        const ContextScope scope(context_);
+        if (!scope)
+            return false;
+        CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS params{};
+        return check(driver().signal(&ready_, &params, 1, stream_), "signal shared volume ready") &&
+               check(driver().streamSync(stream_), "join shared volume ready signal");
+    }
+
+private:
+    bool mapImportedBuffer(std::uint64_t bytes) noexcept {
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bufferDesc{};
+        bufferDesc.size = bytes;
+        return check(driver().mapBuffer(&devicePointer_, memory_, &bufferDesc),
+                     "map shared Vulkan volume buffer");
+    }
+
+    bool initializeContext(int ordinal) noexcept {
+        const auto& d = driver();
+        CUdevice device = -1;
+        if (ordinal < 0 || !d.available || !check(d.init(0), "initialize CUDA driver") ||
+            !check(d.deviceGet(&device, ordinal), "select shared volume CUDA device") ||
+            !check(d.primaryContextRetain(&context_, device), "retain shared volume CUDA context"))
+            return false;
+        device_ = device;
+        ownsPrimaryContext_ = true;
+        return true;
+    }
+
+    bool importSemaphore(void* handle, CUexternalSemaphore* semaphore, const char* operation) noexcept {
+        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC desc{};
+        desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32;
+        desc.handle.win32.handle = handle;
+        return check(driver().importSemaphore(semaphore, &desc), operation);
+    }
+
+    CUcontext context_ = nullptr;
+    CUdevice device_ = -1;
+    CUdeviceptr devicePointer_ = 0;
+    CUexternalMemory memory_ = nullptr;
+    CUexternalSemaphore writable_ = nullptr;
+    CUexternalSemaphore ready_ = nullptr;
+    CUstream stream_ = nullptr;
+    void* host_ = nullptr;
+    bool hostRegistered_ = false;
+    bool ownsPrimaryContext_ = false;
 };
 
 class ImageTransfer final : public Transfer {
@@ -234,6 +382,23 @@ bool deviceId(int ordinal, DeviceId& id) noexcept {
     static_assert(sizeof(uuid.bytes) == std::tuple_size_v<decltype(id.uuid)>);
     std::memcpy(id.uuid.data(), uuid.bytes, sizeof(uuid.bytes));
     return id.nodeMask != 0 && (id.nodeMask & (id.nodeMask - 1)) == 0;
+}
+
+std::shared_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
+                                            void* writableSemaphoreHandle, void* readySemaphoreHandle) {
+    auto mapping = std::make_shared<BufferImportMapping>(nullptr, false);
+    if (!mapping->importDevice(ordinal, memoryHandle, allocationBytes, writableSemaphoreHandle, readySemaphoreHandle))
+        return {};
+    return mapping;
+}
+
+std::shared_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
+                                                  void* writableSemaphoreHandle, void* readySemaphoreHandle) {
+    auto mapping = std::make_shared<BufferImportMapping>(nullptr, false);
+    if (!mapping->registerHost(ordinal, hostPointer, byteLength,
+                               writableSemaphoreHandle, readySemaphoreHandle))
+        return {};
+    return mapping;
 }
 
 std::unique_ptr<Transfer> importImage(const app::CudaVolume& volume, void* memory, void* released,

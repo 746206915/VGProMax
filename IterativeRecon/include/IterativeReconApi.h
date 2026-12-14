@@ -52,9 +52,9 @@ extern "C" {
 /**
  * Creates a CUDA reconstruction context using ReconParam geometry. The
  * iterative solution is calculated in Float32 attenuation, in inverse
- * millimetres. DataType selects Float32 or copied UInt16 output. UInt16 output
- * uses a global sampled P99.9 automatic window. CGLS requires relaxation ==
- * 1.0. lightImage is copied during creation.
+ * millimetres. DataType selects Float32 or UInt16 output. UInt16 output uses a
+ * global sampled P99.9 automatic window. CGLS requires relaxation == 1.0.
+ * lightImage is copied during creation.
  */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Create(
     const ReconParam* param, const IterReconOptions* options, IterReconHandle* outHandle);
@@ -62,6 +62,14 @@ ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Create(
 /** Verifies a CUDA device ordinal and optionally returns its name. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_ProbeCuda(
     int deviceId, char* deviceName, size_t nameCapacity);
+
+/**
+ * Binds the canonical output allocation before IterRecon_Run. devicePointer
+ * may be CUDA device memory or a CUDA-mapped system-memory alias. Its byte
+ * length and type must match ReconParam::DataType and the volume dimensions.
+ */
+ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_RequireSharedOutput(
+    IterReconHandle handle, void* devicePointer, size_t byteLength);
 
 /** Runs the selected method on frame-major UInt16 projection data. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_Run(
@@ -75,7 +83,7 @@ ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_CopyOutput(
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_CopyOutputUInt16(
     IterReconHandle handle, uint16_t* output, size_t elementCount);
 
-/** Returns the handle-owned completed Float32 volume. */
+/** Returns the completed Float32 volume unless output was bound externally. */
 ITER_RECON_API IterReconResult ITER_RECON_CALL IterRecon_GetOutput(
     IterReconHandle handle, const float** output);
 

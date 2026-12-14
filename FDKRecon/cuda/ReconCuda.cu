@@ -1,5 +1,6 @@
 // All string literals ASCII for nvcc/MSVC source-codepage portability.
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <cufft.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -35,11 +36,13 @@ static_assert(sizeof(BatchGeometry)+128<=4096,"backprojection launch argument li
 enum class Accumulation : uint8_t { Writable, Finalized, Invalid };
 struct Session {
     int device;
-    uint32_t rw,rh,w,h,n,nx,ny,nz,slab,z0,depth;
+    uint32_t rw,rh,w,h,n,nx,ny,nz,viewCount,slab,z0,depth;
     uint32_t batchCapacity,pending;
     size_t framePixels,planePixels;
     size_t outputVoxels;
     bool uint16Output;
+    bool ownsOutputUInt16;
+    bool accumIsSharedOutput;
     bool uint16WindowPass;
     bool uint16StorePass;
     bool convertedUInt16Output;
@@ -52,12 +55,16 @@ struct Session {
     cudaStream_t stream;
     cufftHandle fftForward,fftInverse;
     uint16_t *raw,*light;
-    float *line,*col,*row,*weight,*filtered,*filteredTail,*accum;
+    float *line,*col,*row,*weight,*parker,*filtered,*filteredTail,*accum;
     uint16_t* outputUInt16;
+    void* sharedOutput;
+    size_t sharedOutputBytes;
+    int sharedOutputType;
+    bool sharedOutputHostMapped;
     float* sampleScratch;
     size_t sampleScratchCount;
     float2 *a,*kernel;
-    const float *hostCol,*hostRow,*hostWeight;
+    const float *hostCol,*hostRow,*hostWeight,*hostParkerWeights;
     const double *hostKernelReal,*hostKernelImag;
     const uint16_t* hostLight;
     BatchGeometry geometry;
@@ -71,11 +78,13 @@ void releaseWorkspace(Session* s){
     cudaFree(s->col);s->col=nullptr;
     cudaFree(s->row);s->row=nullptr;
     cudaFree(s->weight);s->weight=nullptr;
+    cudaFree(s->parker);s->parker=nullptr;
     cudaFree(s->filtered);s->filtered=nullptr;
     cudaFree(s->filteredTail);s->filteredTail=nullptr;
     cudaFree(s->a);s->a=nullptr;
     cudaFree(s->kernel);s->kernel=nullptr;
-    cudaFree(s->accum);s->accum=nullptr;
+    if(!s->accumIsSharedOutput)cudaFree(s->accum);
+    s->accum=nullptr;s->accumIsSharedOutput=false;
     cudaFree(s->sampleScratch);s->sampleScratch=nullptr;s->sampleScratchCount=0;
     if(s->fftForward)cufftDestroy(s->fftForward);
     if(s->fftInverse)cufftDestroy(s->fftInverse);
@@ -87,6 +96,63 @@ void releaseWorkspace(Session* s){
     if(!s->uint16Output||s->uint16WrittenZ!=s->nz)s->uint16StorePass=false;
     if(!s->uint16Output)s->accumulation=Accumulation::Invalid;
     s->workspaceReleased=true;
+}
+int validateSharedOutput(Session* s,void* output,void* hostAddress,size_t byteLength,
+    int dataType,bool hostMapped,char* message,size_t cap){
+    if(!s||!output||(dataType!=RC_OUTPUT_FLOAT32&&dataType!=RC_OUTPUT_UINT16)||
+       hostMapped!=static_cast<bool>(hostAddress)){
+        snprintf(message,cap,"invalid shared CUDA output arguments");return 1;
+    }
+    const size_t scalarBytes=dataType==RC_OUTPUT_UINT16?sizeof(uint16_t):sizeof(float);
+    if(s->outputVoxels>SIZE_MAX/scalarBytes||byteLength!=s->outputVoxels*scalarBytes||
+       reinterpret_cast<uintptr_t>(output)%scalarBytes){
+        snprintf(message,cap,"shared CUDA output size or alignment does not match the volume");return 1;
+    }
+    const cudaError_t selected=cudaSetDevice(s->device);
+    if(selected!=cudaSuccess){snprintf(message,cap,"select CUDA device: %s",cudaGetErrorString(selected));return 1;}
+    const auto address=reinterpret_cast<CUdeviceptr>(output);
+    if(hostMapped){
+        if(reinterpret_cast<uintptr_t>(hostAddress)>UINTPTR_MAX-(byteLength-1)||
+           reinterpret_cast<uintptr_t>(output)>UINTPTR_MAX-(byteLength-1)){
+            snprintf(message,cap,"shared host output has an invalid host range");return 1;
+        }
+        cudaPointerAttributes attributes{},lastAttributes{};
+        void* mappedAlias=nullptr;
+        void* mappedLastAlias=nullptr;
+        const auto lastHostByte=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(hostAddress)+byteLength-1);
+        if(cudaPointerGetAttributes(&attributes,hostAddress)!=cudaSuccess||
+           attributes.type!=cudaMemoryTypeHost||
+           cudaPointerGetAttributes(&lastAttributes,lastHostByte)!=cudaSuccess||
+           lastAttributes.type!=cudaMemoryTypeHost||
+           cudaHostGetDevicePointer(&mappedAlias,hostAddress,0)!=cudaSuccess||mappedAlias!=output||
+           cudaHostGetDevicePointer(&mappedLastAlias,lastHostByte,0)!=cudaSuccess||
+           reinterpret_cast<uintptr_t>(mappedLastAlias)!=reinterpret_cast<uintptr_t>(mappedAlias)+byteLength-1){
+            snprintf(message,cap,"shared host output must be mapped pinned memory for the reconstruction device");return 1;
+        }
+    }else{
+        cudaPointerAttributes attributes{};
+        unsigned ordinal=~0u,managed=0,memoryType=0;
+        CUdeviceptr allocationBase=0;
+        size_t allocationBytes=0;
+        if(cudaPointerGetAttributes(&attributes,output)!=cudaSuccess||
+           attributes.type!=cudaMemoryTypeDevice||attributes.device!=s->device||
+           cuPointerGetAttribute(&ordinal,CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,address)!=CUDA_SUCCESS||
+           ordinal!=static_cast<unsigned>(s->device)||
+           cuPointerGetAttribute(&managed,CU_POINTER_ATTRIBUTE_IS_MANAGED,address)!=CUDA_SUCCESS||managed||
+           cuPointerGetAttribute(&memoryType,CU_POINTER_ATTRIBUTE_MEMORY_TYPE,address)!=CUDA_SUCCESS||
+           memoryType!=CU_MEMORYTYPE_DEVICE||
+           cuPointerGetAttribute(&allocationBase,CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,address)!=CUDA_SUCCESS||
+           cuPointerGetAttribute(&allocationBytes,CU_POINTER_ATTRIBUTE_RANGE_SIZE,address)!=CUDA_SUCCESS||
+           address<allocationBase||address-allocationBase>allocationBytes||
+           byteLength>allocationBytes-(address-allocationBase)){
+            snprintf(message,cap,"shared CUDA output must be device memory on the reconstruction device");return 1;
+        }
+    }
+    s->sharedOutput=output;
+    s->sharedOutputBytes=byteLength;
+    s->sharedOutputType=dataType;
+    s->sharedOutputHostMapped=hostMapped;
+    return 0;
 }
 int err(cudaError_t e,const char* where,char* message,size_t cap){
     if(e==cudaSuccess)return 0;
@@ -114,6 +180,10 @@ uint32_t internalLimit(const char* name,uint32_t upper){
     const unsigned long limit=strtoul(value,&end,10);
     return !*end&&limit&&limit<upper?uint32_t(limit):upper;
 }
+uint32_t sharedSlabLimit(uint32_t nz,uint32_t slab){
+    if(slab>=nz&&nz>1)return nz-1;
+    return slab;
+}
 __device__ float2 mul(float2 a,float2 b){return make_float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 __global__ void lineIntegral(const uint16_t* raw,const uint16_t* light,float* line,size_t count){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=count)return;
@@ -130,11 +200,12 @@ __device__ float interpFilter(const float* data,uint32_t w,uint32_t h,double col
     return float(top*(1-fr)+bot*fr);
 }
 __global__ void prepare(const float* line,uint32_t rw,uint32_t rh,const float* col,const float* row,
-    const float* weight,float2* a,uint32_t w,uint32_t h,uint32_t n){
+    const float* weight,const float* parker,uint32_t frameIndex,float2* a,uint32_t w,uint32_t h,uint32_t n){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(n)*h)return;
     uint32_t x=uint32_t(i%n),y=uint32_t(i/n);float q=0;
     // Preserve the FP32 interpolation output boundary on the filtering path.
-    if(x<w){size_t p=size_t(y)*w+x;float v=interpFilter(line,rw,rh,col[p],row[p]);q=float(double(v)*weight[p]);}
+    if(x<w){size_t p=size_t(y)*w+x;float v=interpFilter(line,rw,rh,col[p],row[p]);q=float(double(v)*weight[p]);
+        if(parker)q=float(double(q)*parker[size_t(frameIndex)*w+x]);}
     a[size_t(y)*n+x]=make_float2(q,0);
 }
 __global__ void multiplySpectrum(float2* a,const float2* kernel,size_t count,uint32_t n){
@@ -196,6 +267,10 @@ __global__ void project(const float* filtered,const float* filteredTail,float* a
 __global__ void finish(float* values,size_t n,float scale){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)values[i]=__fmul_rn(values[i],scale);
 }
+__global__ void storeFloat32Slab(const float* values,float* output,size_t n,float scale,size_t outputOffset){
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<n)output[outputOffset+i]=__fmul_rn(values[i],scale);
+}
 __global__ void finishToUInt16(const float* values,uint16_t* output,size_t n,float scale,
     float low,float high,size_t outputOffset){
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -214,6 +289,11 @@ __global__ void clearUInt16Output(uint16_t* output,size_t n){
     for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=stride)
         output[i]=0;
 }
+__global__ void clearFloatOutput(float* output,size_t n){
+    const size_t stride=size_t(gridDim.x)*blockDim.x;
+    for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=stride)
+        output[i]=0.0f;
+}
 __global__ void gatherWindowSamples(const float* values,float* samples,size_t firstIndex,
     size_t stride,size_t sampleCount){
     const size_t index=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -223,7 +303,7 @@ int cufftErr(cufftResult e,const char* where,char* message,size_t cap){
     if(e==CUFFT_SUCCESS)return 0;
     if(cap)snprintf(message,cap,"%s: cuFFT error %d",where,int(e));return 1;
 }
-int allocate(Session* s,const float* col,const float* row,const float* weight,const double* re,const double* im,
+int allocate(Session* s,const float* col,const float* row,const float* weight,const float* parker,const double* re,const double* im,
     const uint16_t* light,char* message,size_t cap){
     CHECK(cudaSetDevice(s->device));
     s->slab=s->z0=s->depth=s->batchCapacity=s->pending=s->uint16WrittenZ=0;
@@ -256,6 +336,14 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     CHECK(cudaMalloc((void**)&s->col,ideal*sizeof(float)));
     CHECK(cudaMalloc((void**)&s->row,ideal*sizeof(float)));
     CHECK(cudaMalloc((void**)&s->weight,ideal*sizeof(float)));
+    if(parker){
+        size_t parkerCount=0;
+        if(!checkedMul(s->viewCount,s->w,parkerCount)||parkerCount>SIZE_MAX/sizeof(float)){
+            snprintf(message,cap,"CUDA Parker table size overflow");return 1;
+        }
+        CHECK(cudaMalloc((void**)&s->parker,parkerCount*sizeof(float)));
+        CHECK(cudaMemcpy(s->parker,parker,parkerCount*sizeof(float),cudaMemcpyHostToDevice));
+    }
     // The mandatory slot comes first. Extra views may only use the remaining
     // budget after reserving the same slab depth as a single-view session.
     CHECK(cudaMalloc((void**)&s->filtered,frameBytes));
@@ -274,14 +362,18 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     size_t available=0,total=0;CHECK(cudaMemGetInfo(&available,&total));
     size_t budget=budgetFor(available);
     if(s->uint16Output){
-        if(!s->outputUInt16)
+        if(!s->outputUInt16&&s->sharedOutputType==1)
+            s->outputUInt16=static_cast<uint16_t*>(s->sharedOutput);
+        if(!s->outputUInt16){
             CHECK(cudaMalloc((void**)&s->outputUInt16,s->outputVoxels*sizeof(uint16_t)));
+            s->ownsOutputUInt16=true;
+        }
         if(!s->sampleScratch){
             s->sampleScratchCount=size_t{1}<<20;
             CHECK(cudaMalloc((void**)&s->sampleScratch,s->sampleScratchCount*sizeof(float)));
         }
     }
-    if(s->uint16Output&&s->outputUInt16){
+    if(s->uint16Output&&s->outputUInt16&&!s->sharedOutput){
             const size_t requiredClearBlocks=blocks(s->outputVoxels);
             const unsigned clearBlocks=static_cast<unsigned>(requiredClearBlocks>size_t(maxGrid)
                 ? size_t(maxGrid) : requiredClearBlocks);
@@ -293,15 +385,26 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     }
     const size_t maxLaunchPixels=size_t(maxGrid)>SIZE_MAX/threads?SIZE_MAX:size_t(maxGrid)*threads;
     size_t layers=budget/perSlice;
+    if(s->sharedOutput&&s->sharedOutputType==RC_OUTPUT_FLOAT32&&!s->sharedOutputHostMapped)
+        layers=s->nz;
     if(layers>maxLaunchPixels/plane)layers=maxLaunchPixels/plane;
-    s->slab=internalLimit("SSSSS_RECON_CUDA_MAX_SLAB_DEPTH",uint32_t(layers>s->nz?s->nz:layers));
+    uint32_t plannedSlab=internalLimit("SSSSS_RECON_CUDA_MAX_SLAB_DEPTH",
+        uint32_t(layers>s->nz?s->nz:layers));
+    s->slab=s->sharedOutput&&(s->sharedOutputType==RC_OUTPUT_UINT16||s->sharedOutputHostMapped)
+        ?sharedSlabLimit(s->nz,plannedSlab):plannedSlab;
     if(!s->slab){snprintf(message,cap,"insufficient VRAM for one reconstruction Z layer");return 1;}
     // Float32 resident mode uses the full allocation as the result. UInt16
     // resident mode uses a bounded FP32 accumulator slab and writes each
     // quantized slab into the full-volume UInt16 allocation.
-    CHECK(cudaMalloc((void**)&s->accum,plane*s->slab*sizeof(float)));
+    if(s->sharedOutput&&s->sharedOutputType==RC_OUTPUT_FLOAT32&&!s->sharedOutputHostMapped){
+        s->accum=static_cast<float*>(s->sharedOutput);
+        s->accumIsSharedOutput=true;
+    }else{
+        CHECK(cudaMalloc((void**)&s->accum,plane*s->slab*sizeof(float)));
+    }
     const uint32_t upper=internalLimit("VGPROMAX_FDK_CUDA_MAX_BATCH",maxBatch);
-    const size_t extraBudget=(budget-perSlice*s->slab)/frameBytes;
+    const size_t slabBudget=s->accumIsSharedOutput?0:perSlice*s->slab;
+    const size_t extraBudget=budget>slabBudget?(budget-slabBudget)/frameBytes:0;
     uint32_t extra=extraBudget>=upper-1?upper-1:uint32_t(extraBudget);
     while(extra){
         e=cudaMalloc((void**)&s->filteredTail,size_t(extra)*frameBytes);
@@ -320,12 +423,13 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     return 0;
 }
 
-int enqueueFilter(Session* s,const uint16_t* raw,float* destination,char* message,size_t cap){
+int enqueueFilter(Session* s,const uint16_t* raw,float* destination,uint32_t frameIndex,char* message,size_t cap){
     const size_t rawCount=size_t(s->rw)*s->rh;
     CHECK(cudaMemcpyAsync(s->raw,raw,rawCount*sizeof(uint16_t),cudaMemcpyHostToDevice,s->stream));
     lineIntegral<<<grid(rawCount),threads,0,s->stream>>>(s->raw,s->light,s->line,rawCount);
     CHECK(cudaGetLastError());
-    prepare<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->line,s->rw,s->rh,s->col,s->row,s->weight,s->a,s->w,s->h,s->n);
+    prepare<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->line,s->rw,s->rh,s->col,s->row,s->weight,
+        s->parker,s->parker?frameIndex:0,s->a,s->w,s->h,s->n);
     CHECK(cudaGetLastError());
     if(cufftErr(cufftExecC2C(s->fftForward,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_FORWARD),"forward FFT",message,cap))return 1;
     multiplySpectrum<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->a,s->kernel,size_t(s->n)*s->h,s->n);
@@ -336,7 +440,8 @@ int enqueueFilter(Session* s,const uint16_t* raw,float* destination,char* messag
 }
 int enqueueProject(Session* s,uint32_t z0,uint32_t depth,uint32_t count,const BatchGeometry& geometry,
     char* message,size_t cap){
-    project<<<grid(s->planePixels*depth),threads,0,s->stream>>>(s->filtered,s->filteredTail,s->accum,s->w,s->h,
+    float* slabAccum=s->accumIsSharedOutput?s->accum+size_t(z0)*s->planePixels:s->accum;
+    project<<<grid(s->planePixels*depth),threads,0,s->stream>>>(s->filtered,s->filteredTail,slabAccum,s->w,s->h,
         s->nx,s->ny,depth,z0,count,geometry,s->distance,s->axisDistance,s->u0,s->v0,s->px,s->py);
     CHECK(cudaGetLastError());return 0;
 }
@@ -367,7 +472,6 @@ int validateOutput(const Session* s,float scale,char* message,size_t cap){
 }
 }
 extern "C" {
-RC_EXPORT int RC_CALL RSCuda_Version(){return RC_ABI_VERSION;}
 RC_EXPORT bool RC_CALL RSCuda_GetBelowFloorPciAddress(int device,RSCudaPciAddress* address){
     cudaDeviceProp prop{};
     if(cudaGetDeviceProperties(&prop,device)!=cudaSuccess||!belowFloor(prop))return false;
@@ -418,16 +522,18 @@ RC_EXPORT void RC_CALL RSCuda_Synchronize(void* session){
 }
 RC_EXPORT void RC_CALL RSCuda_Destroy(void* session){
     Session* s=(Session*)session;if(!s)return;cudaSetDevice(s->device);
-    releaseWorkspace(s);cudaFree(s->outputUInt16);s->outputUInt16=nullptr;free(s);
+    releaseWorkspace(s);if(s->ownsOutputUInt16)cudaFree(s->outputUInt16);s->outputUInt16=nullptr;free(s);
 }
 RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t w,uint32_t h,uint32_t n,
-    uint32_t nx,uint32_t ny,uint32_t nz,const float* col,const float* row,const float* weight,
+    uint32_t nx,uint32_t ny,uint32_t nz,uint32_t viewCount,const float* col,const float* row,const float* weight,
+    const float* parkerWeights,
     const double* re,const double* im,float u0,float v0,float px,float py,float distance,float axisDistance,
-    const uint16_t* light,void** out,char* message,size_t cap){
+    const uint16_t* light,void* sharedOutput,void* hostAddress,size_t outputBytes,int outputType,int hostMapped,
+    void** out,char* message,size_t cap){
     if(!out){snprintf(message,cap,"missing CUDA session output");return 1;}
     *out=nullptr;
     // w <= radix-2 n and h <= 2^31 keep clamped FP32 indices convertible.
-    if(!rw||!rh||!w||!h||h>0x80000000u||n<2||(n&(n-1))||w>n||!nx||!ny||!nz||!col||!row||!weight||!re||!im){
+    if(!rw||!rh||!w||!h||h>0x80000000u||n<2||(n&(n-1))||w>n||!nx||!ny||!nz||!viewCount||!col||!row||!weight||!re||!im){
         snprintf(message,cap,"invalid CUDA reconstruction dimensions or filter coefficients");return 1;
     }
     if(!isfinite(u0)||!isfinite(v0)||!isfinite(px)||!isfinite(py)||!isfinite(distance)||
@@ -441,24 +547,75 @@ RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t 
         snprintf(message,cap,"CUDA output volume size overflow");return 1;
     }
     Session* s=(Session*)calloc(1,sizeof(Session));if(!s){snprintf(message,cap,"session allocation failed");return 1;}
-    s->device=device;s->rw=rw;s->rh=rh;s->w=w;s->h=h;s->n=n;s->nx=nx;s->ny=ny;s->nz=nz;
+    s->device=device;s->rw=rw;s->rh=rh;s->w=w;s->h=h;s->n=n;s->nx=nx;s->ny=ny;s->nz=nz;s->viewCount=viewCount;
     s->outputVoxels=outputVoxels;
-    s->hostCol=col;s->hostRow=row;s->hostWeight=weight;
+    s->hostCol=col;s->hostRow=row;s->hostWeight=weight;s->hostParkerWeights=parkerWeights;
     s->hostKernelReal=re;s->hostKernelImag=im;s->hostLight=light;
     s->u0=u0;s->v0=v0;s->px=px;s->py=py;s->distance=distance;s->axisDistance=axisDistance;
-    if(allocate(s,col,row,weight,re,im,light,message,cap)){RSCuda_Destroy(s);return 1;}
+    if(sharedOutput&&validateSharedOutput(s,sharedOutput,hostAddress,outputBytes,outputType,
+                                          hostMapped!=0,message,cap)){
+        RSCuda_Destroy(s);return 1;
+    }
+    if(allocate(s,col,row,weight,parkerWeights,re,im,light,message,cap)){RSCuda_Destroy(s);return 1;}
     *out=s;return 0;
 }
 RC_EXPORT uint32_t RC_CALL RSCuda_SlabDepth(void* session){return ((Session*)session)->slab;}
 RC_EXPORT uint32_t RC_CALL RSCuda_BatchCapacity(void* session){return session?((Session*)session)->batchCapacity:0;}
+int bindOutput(Session* s,void* output,void* hostAddress,size_t byteLength,int dataType,bool hostMapped,
+    char* message,size_t cap){
+    if(!s||!output||(dataType!=0&&dataType!=1)||s->z0||s->depth||s->pending||s->uint16Output){
+        snprintf(message,cap,"shared CUDA output must be bound before reconstruction starts");return 1;
+    }
+    if(validateSharedOutput(s,output,hostAddress,byteLength,dataType,hostMapped,message,cap))return 1;
+    releaseWorkspace(s);
+    if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,
+                s->hostKernelReal,s->hostKernelImag,s->hostLight,message,cap)){
+        releaseWorkspace(s);
+        return 1;
+    }
+    return 0;
+}
+RC_EXPORT int RC_CALL RSCuda_BindOutput(void* session,void* output,size_t byteLength,int dataType,
+    char* message,size_t cap){
+    return bindOutput((Session*)session,output,nullptr,byteLength,dataType,false,message,cap);
+}
+RC_EXPORT int RC_CALL RSCuda_BindHostOutput(void* session,void* hostAddress,void* deviceAlias,
+    size_t byteLength,int dataType,
+    char* message,size_t cap){
+    return bindOutput((Session*)session,deviceAlias,hostAddress,byteLength,dataType,true,message,cap);
+}
+RC_EXPORT int RC_CALL RSCuda_StoreFloat32Slab(void* session,float scale,size_t outputOffset,
+    char* message,size_t cap){
+    Session* s=(Session*)session;CHECK(cudaSetDevice(s->device));
+    const size_t count=s->planePixels*s->depth;
+    const bool lastSlab=s->depth==s->nz-s->z0;
+    if(!s->sharedOutput||s->sharedOutputType!=0||!s->depth||s->pending||
+       s->accumulation!=Accumulation::Writable||!isfinite(scale)||
+       outputOffset!=size_t(s->z0)*s->planePixels||
+       outputOffset>s->outputVoxels||count>s->outputVoxels-outputOffset){
+        snprintf(message,cap,"invalid shared Float32 output slab state");return 1;
+    }
+    if(s->accumIsSharedOutput){
+        finish<<<grid(count),threads,0,s->stream>>>(static_cast<float*>(s->sharedOutput)+outputOffset,count,scale);
+    }else{
+        storeFloat32Slab<<<grid(count),threads,0,s->stream>>>(s->accum,static_cast<float*>(s->sharedOutput),
+            count,scale,outputOffset);
+    }
+    CHECK(cudaGetLastError());CHECK(cudaStreamSynchronize(s->stream));
+    s->accumulation=Accumulation::Finalized;
+    s->finalizedScale=scale;
+    if(lastSlab&&!s->workspaceReleased)releaseWorkspace(s);
+    return 0;
+}
 RC_EXPORT int RC_CALL RSCuda_EnableUInt16Output(void* session,char* message,size_t cap){
     Session* s=(Session*)session;
     if(!s){snprintf(message,cap,"missing CUDA session");return 1;}
     if(s->uint16Output)return 0;
     if(s->z0||s->depth||s->pending){snprintf(message,cap,"UInt16 output must be enabled before CUDA reconstruction begins");return 1;}
     releaseWorkspace(s);
+    if(s->sharedOutput&&s->sharedOutputType!=1){snprintf(message,cap,"shared UInt16 output type does not match the reconstruction");return 1;}
     s->uint16Output=true;
-    if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostKernelReal,s->hostKernelImag,
+    if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,s->hostKernelReal,s->hostKernelImag,
                 s->hostLight,message,cap)){
         releaseWorkspace(s);
         return 1;
@@ -471,9 +628,10 @@ RC_EXPORT int RC_CALL RSCuda_Reinitialize(void* session,char* message,size_t cap
     CHECK(cudaSetDevice(s->device));
     if(!s->workspaceReleased){
         CHECK(cudaStreamSynchronize(s->stream));
-        if(!s->uint16Output&&s->outputUInt16){
+        if(!s->uint16Output&&s->outputUInt16&&s->ownsOutputUInt16){
             CHECK(cudaFree(s->outputUInt16));
             s->outputUInt16=nullptr;
+            s->ownsOutputUInt16=false;
         }
         s->pending=0;
         s->legacyFiltered=false;
@@ -488,11 +646,12 @@ RC_EXPORT int RC_CALL RSCuda_Reinitialize(void* session,char* message,size_t cap
         return 0;
     }
     if(s->convertedUInt16Output){
-        CHECK(cudaFree(s->outputUInt16));
+        if(s->ownsOutputUInt16)CHECK(cudaFree(s->outputUInt16));
         s->outputUInt16=nullptr;
+        s->ownsOutputUInt16=false;
         s->convertedUInt16Output=false;
     }
-    if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostKernelReal,s->hostKernelImag,
+    if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,s->hostKernelReal,s->hostKernelImag,
                 s->hostLight,message,cap)){
         releaseWorkspace(s);
         return 1;
@@ -510,37 +669,45 @@ RC_EXPORT int RC_CALL RSCuda_Begin(void* session,uint32_t z0,uint32_t depth,char
     s->accumulation=Accumulation::Invalid;
     CHECK(cudaStreamSynchronize(s->stream));
     s->pending=0;s->legacyFiltered=false;
-    CHECK(cudaMemsetAsync(s->accum,0,s->planePixels*depth*sizeof(float),s->stream));
+    float* slabAccum=s->accumIsSharedOutput?s->accum+size_t(z0)*s->planePixels:s->accum;
+    const size_t slabValues=s->planePixels*depth;
+    if(s->accumIsSharedOutput){
+        clearFloatOutput<<<grid(slabValues),threads,0,s->stream>>>(slabAccum,slabValues);
+        CHECK(cudaGetLastError());
+    }else{
+        CHECK(cudaMemsetAsync(slabAccum,0,slabValues*sizeof(float),s->stream));
+    }
     s->z0=z0;s->depth=depth;s->accumulation=Accumulation::Writable;return 0;
 }
-RC_EXPORT int RC_CALL RSCuda_Filter(void* session,const uint16_t* raw,char* message,size_t cap){
+RC_EXPORT int RC_CALL RSCuda_Filter(void* session,const uint16_t* raw,uint32_t frameIndex,char* message,size_t cap){
     Session* s=(Session*)session;CHECK(cudaSetDevice(s->device));
     if(!raw||s->pending){snprintf(message,cap,"CUDA single-view filter needs valid input and no pending batch");return 1;}
     s->legacyFiltered=false;
-    if(enqueueFilter(s,raw,s->filtered,message,cap)){
+    if(frameIndex>=s->viewCount){snprintf(message,cap,"CUDA Parker frame index is out of range");return 1;}
+    if(enqueueFilter(s,raw,s->filtered,frameIndex,message,cap)){
         cudaStreamSynchronize(s->stream);return 1;
     }
     CHECK(cudaStreamSynchronize(s->stream));s->legacyFiltered=true;return 0;
 }
-RC_EXPORT int RC_CALL RSCuda_EnqueueFrame(void* session,const uint16_t* raw,const float* coefficients,char* message,size_t cap){
+RC_EXPORT int RC_CALL RSCuda_EnqueueFrame(void* session,const uint16_t* raw,const float* coefficients,uint32_t frameIndex,char* message,size_t cap){
     Session* s=(Session*)session;CHECK(cudaSetDevice(s->device));
-    if(!raw||!coefficients||!s->depth){snprintf(message,cap,"CUDA enqueue needs raw data, geometry and an active slab");return 1;}
+    if(!raw||!coefficients||!s->depth||frameIndex>=s->viewCount){snprintf(message,cap,"CUDA enqueue needs raw data, geometry, frame index and an active slab");return 1;}
     if(s->accumulation!=Accumulation::Writable){snprintf(message,cap,"CUDA volume is not writable; begin a new slab before enqueueing");return 1;}
     if(s->pending==s->batchCapacity){snprintf(message,cap,"CUDA batch is full; flush before enqueueing");return 1;}
     s->legacyFiltered=false;
     const auto slot=s->pending;
     float* destination=slot?s->filteredTail+size_t(slot-1)*s->framePixels:s->filtered;
-    if(enqueueFilter(s,raw,destination,message,cap))return 1;
+    if(enqueueFilter(s,raw,destination,frameIndex,message,cap))return 1;
     memcpy(s->geometry.view[slot].q,coefficients,sizeof(Coeff));
     ++s->pending;return 0;
 }
 RC_EXPORT int RC_CALL RSCuda_Flush(void* session,char* message,size_t cap){
     Session* s=(Session*)session;CHECK(cudaSetDevice(s->device));return flush(s,message,cap);
 }
-RC_EXPORT int RC_CALL RSCuda_Frame(void* session,const uint16_t* raw,const float* coefficients,char* message,size_t cap){
+RC_EXPORT int RC_CALL RSCuda_Frame(void* session,const uint16_t* raw,const float* coefficients,uint32_t frameIndex,char* message,size_t cap){
     Session* s=(Session*)session;
     if(s->pending){snprintf(message,cap,"CUDA single-frame path requires no pending batch");return 1;}
-    if(RSCuda_EnqueueFrame(s,raw,coefficients,message,cap)||RSCuda_Flush(s,message,cap)){
+    if(RSCuda_EnqueueFrame(s,raw,coefficients,frameIndex,message,cap)||RSCuda_Flush(s,message,cap)){
         RSCuda_Synchronize(s);return 1;
     }
     s->legacyFiltered=true;return 0;
@@ -712,6 +879,7 @@ RC_EXPORT int RC_CALL RSCuda_ConvertFloat32ToUInt16(void* session,float low,floa
             snprintf(message,cap,"UInt16 device output size overflow");return 1;
         }
         CHECK(cudaMalloc((void**)&s->outputUInt16,outputBytes));
+        s->ownsOutputUInt16=true;
     }
     s->convertedUInt16Output=false;
     finishToUInt16<<<grid(s->outputVoxels),threads,0,s->stream>>>(

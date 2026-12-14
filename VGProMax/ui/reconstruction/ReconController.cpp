@@ -219,23 +219,23 @@ void ReconController::start() {
     if (!panel_ || isActive()) return;
     // Freeze the accepted submission before any UI notifications. No geometry,
     // backend policy or bright-field settings are read from widgets after this.
-    auto settings = panel_->reconstructionSettings();
-    request_ = settings.parameters;
-    iterativeRequest_ = settings.algorithm != 0;
-    iterativeOptions_.algorithm = settings.algorithm == 0 ? ITER_RECON_ALGORITHM_SIRT
-        : static_cast<IterReconAlgorithm>(settings.algorithm);
-    iterativeOptions_.iterations = settings.iterations;
-    iterativeOptions_.relaxation = settings.relaxation;
-    iterativeOptions_.subsetCount = settings.subsetCount;
+    settings_ = panel_->reconstructionSettings();
+    request_ = settings_.parameters;
+    iterativeRequest_ = settings_.algorithm != 0;
+    iterativeOptions_.algorithm = settings_.algorithm == 0 ? ITER_RECON_ALGORITHM_SIRT
+        : static_cast<IterReconAlgorithm>(settings_.algorithm);
+    iterativeOptions_.iterations = settings_.iterations;
+    iterativeOptions_.relaxation = settings_.relaxation;
+    iterativeOptions_.subsetCount = settings_.subsetCount;
     request_.lightImage = nullptr;
-    requestedBackend_ = static_cast<ReconBackend>(settings.backend);
+    requestedBackend_ = static_cast<ReconBackend>(settings_.backend);
     if (iterativeRequest_ && requestedBackend_ != RECON_BACKEND_AUTOMATIC &&
         requestedBackend_ != RECON_BACKEND_CUDA) {
         fail(QStringLiteral("迭代算法当前仅支持 CUDA 后端，请选择自动或 CUDA。"));
         return;
     }
     productLog::event(productLog::Level::Info, "recon.request.begin", requestedBackend_);
-    auto& brightField = settings.brightField;
+    auto& brightField = settings_.brightField;
     // The panel clears the path to disable external bright-field correction.
     brightField.path = brightField.path.trimmed();
     if (!brightField.path.isEmpty()) brightField.path = QFileInfo(brightField.path).absoluteFilePath();
@@ -272,7 +272,8 @@ void ReconController::start() {
         fail(QStringLiteral("Reconstruction output size exceeds the addressable range."));
         return;
     }
-    if (iterativeRequest_ ? !installVolume_ : (!installVolume_ && !installDeviceVolume_)) {
+    if (iterativeRequest_ ? (!installDeviceVolume_ || !allocateSharedOutput_)
+                          : (!installVolume_ && !installDeviceVolume_)) {
         fail(QStringLiteral("No reconstruction result handler is available."));
         return;
     }
@@ -311,12 +312,12 @@ void ReconController::start() {
     }
     convertResidentOutputToUInt16_ = !iterativeRequest_ && request_.DataType == RECON_DATA_UINT16 &&
                                      probed == RECON_BACKEND_CUDA;
-    if (iterativeRequest_ ? !installVolume_ :
+    if (iterativeRequest_ ? (!installDeviceVolume_ || !allocateSharedOutput_) :
         (probed == RECON_BACKEND_CUDA ? !installDeviceVolume_ : !installVolume_)) {
         fail(QStringLiteral("当前后端没有可用的重建结果接收方。现有体数据未改变。"));
         return;
     }
-    prepareAndRun(brightField);
+    prepareAndRun(brightField, iterativeRequest_ || probed == RECON_BACKEND_CUDA);
 }
 
 bool ReconController::runStartGate(StartStage stage) {
@@ -355,8 +356,9 @@ bool ReconController::runStartGate(StartStage stage) {
     return true;
 }
 
-void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
+void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, bool requireSharedOutput) {
     if (!panel_ || phase_ != Phase::Preparing) return;
+    pendingStartError_.clear();
     panel_->cancelButton()->setEnabled(false);
     std::vector<uint16_t> lightImage;
     auto projection = projection_;
@@ -396,6 +398,16 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
             << "DataType=" << (request_.DataType == RECON_DATA_FLOAT32 ? "Float32" : "UInt16")
             << "requested=" << BackendName(requestedBackend_);
         ReconParam taskParam = request_;
+        if (!iterativeRequest_) {
+            if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting))
+                throw std::runtime_error("Unable to configure the selected FDK filter.");
+        }
+        vg::app::SharedVolumeOutput sharedOutput;
+        if (requireSharedOutput) {
+            sharedOutput = allocateSharedOutput_(request_, convertResidentOutputToUInt16_);
+            if (!sharedOutput)
+                throw std::runtime_error("无法分配单份全分辨率体数据：显存和系统内存后备均不可用。");
+        }
         if (convertResidentOutputToUInt16_) taskParam.DataType = RECON_DATA_FLOAT32;
         taskParam.lightImage = lightImage.empty() ? nullptr : lightImage.data();
         started = iterativeRequest_
@@ -405,7 +417,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
                     return ReconTask::WritableOutput{bytes, bytes->data(), byteCount};
                 }, [this, id = requestId_](const ReconTask::BackendSelection& selection) {
                     QMetaObject::invokeMethod(this, [this, id, selection] { publishActualBackend(id, selection); }, Qt::QueuedConnection);
-                })
+                }, std::move(sharedOutput), false)
             : task_.StartForDisplay(taskParam, {std::move(projection), pixels}, requestedBackend_,
             [](size_t byteCount) {
                 auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
@@ -415,7 +427,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
                 QMetaObject::invokeMethod(this, [this, id, selection] {
                     publishActualBackend(id, selection);
                 }, Qt::QueuedConnection);
-            }, convertResidentOutputToUInt16_);
+            }, convertResidentOutputToUInt16_, std::move(sharedOutput), false);
         reconTimer_.start();
     } catch (const std::exception& exception) {
         fail(QString::fromUtf8(exception.what()));
@@ -434,6 +446,10 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input) {
 
 void ReconController::setDeviceResultCallback(DeviceResultCallback installVolume) {
     installDeviceVolume_ = installVolume ? std::make_shared<DeviceResultCallback>(std::move(installVolume)) : nullptr;
+}
+
+void ReconController::setSharedOutputAllocator(SharedOutputAllocator allocateOutput) {
+    allocateSharedOutput_ = std::move(allocateOutput);
 }
 
 void ReconController::cancel() {
@@ -488,6 +504,11 @@ void ReconController::poll() {
         if (phase_ != Phase::Cancelling && status.state != ReconTask::State::Cancelled) {
             productLog::event(productLog::Level::Error, "error.recon.worker.result", status.code);
             fail(QString::fromStdString(status.message));
+            return;
+        }
+        if (!pendingStartError_.isEmpty()) {
+            const auto error = std::exchange(pendingStartError_, {});
+            fail(error);
             return;
         }
         productLog::event(productLog::Level::Info, "recon.cancelled");
@@ -561,6 +582,8 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         return;
     }
     if (result.cudaVolume) {
+        const auto* volume = result.cudaVolume.view();
+        const bool systemMemory = volume && volume->systemMemory;
         const auto callback = installDeviceVolume_;
         if (!panel_ || !callback || !result.cudaVolume || result.code != RECON_SUCCESS ||
             (result.dataType != RECON_DATA_FLOAT32 && result.dataType != RECON_DATA_UINT16) || result.hostOutput) {
@@ -581,7 +604,8 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         if (guard && panel_) panel_->setProgress(100);
         if (guard) {
             productLog::event(productLog::Level::Info, "recon.result.installed");
-            finish(QStringLiteral("Reconstruction completed: CUDA volume remains on device."));
+            finish(systemMemory ? QStringLiteral("Reconstruction completed: shared system-memory volume installed.")
+                                : QStringLiteral("Reconstruction completed: shared GPU volume installed."));
         }
         return;
     }
@@ -656,6 +680,7 @@ void ReconController::finish(const QString& status, const QString& error) {
         if (panel_ && !error.isEmpty()) panel_->setErrorText(error);
     }
     phase_ = Phase::Idle;
+    pendingStartError_.clear();
     if (beforeStart_) {
         try { (*beforeStart_)(StartStage::Settled, request_, requestedBackend_); } catch (...) {}
     }

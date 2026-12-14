@@ -17,12 +17,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <malloc.h>
+#include <memory>
 #include <new>
 #include <optional>
 #include <utility>
@@ -110,8 +114,11 @@ struct Camera {
     std::array<float, 4> projection;
     std::array<float, 4> window;
     std::array<float, 4> center;
+    std::array<std::uint32_t, 4> volumeInfo;
+    std::array<std::uint32_t, 2> volumeAddress;
 };
-static_assert(sizeof(Camera) == 96 && offsetof(Camera, projection) == 48 && offsetof(Camera, center) == 80);
+static_assert(sizeof(Camera) == 120 && offsetof(Camera, projection) == 48 && offsetof(Camera, center) == 80 &&
+              offsetof(Camera, volumeInfo) == 96 && offsetof(Camera, volumeAddress) == 112);
 constexpr VkShaderStageFlags kCameraStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
 struct VolumeFrame {
@@ -119,6 +126,13 @@ struct VolumeFrame {
     roi::Vec3 centerMm;
     double unitMm = 0.0;
 };
+
+void setVolumeAddress(Camera& camera, const vg::app::CudaVolumeView& source) noexcept {
+    const auto address = source.vulkanDeviceAddress;
+    camera.volumeInfo = {source.geometry.sizeXYZ[0], source.geometry.sizeXYZ[1], source.geometry.sizeXYZ[2],
+                         source.scalarType == vg::imaging::ScalarType::UInt16 ? 1u : 0u};
+    camera.volumeAddress = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32)};
+}
 
 float projectedHalfSpan(const Camera& camera, std::size_t component) {
     return std::abs(camera.axisX[component]) * camera.axisX[3]
@@ -249,6 +263,9 @@ constexpr auto kExternalMemory = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
 constexpr auto kExternalSemaphore = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
 constexpr auto kExternalMemoryExtension = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
 constexpr auto kExternalSemaphoreExtension = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+constexpr auto kExternalMemoryHostExtension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+constexpr auto kBufferDeviceAddressExtension = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+constexpr auto kMemoryBudgetExtension = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
 
 template<typename Function>
 Function instanceProc(QVulkanInstance* instance, const char* name) {
@@ -292,6 +309,88 @@ bool cudaGeometry(const vg::app::CudaVolumeView& view, vg::mpr::VolumeView& geom
 struct NtHandle {
     HANDLE value = nullptr;
     ~NtHandle() { if (value) CloseHandle(value); }
+};
+
+struct SharedStorage final {
+    QVulkanDeviceFunctions* functions = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory allocation = VK_NULL_HANDLE;
+    VkSemaphore ready = VK_NULL_HANDLE;
+    VkSemaphore writable = VK_NULL_HANDLE;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    VkDeviceSize barrierBytes = 0;
+    int deviceOrdinal = -1;
+    std::uint32_t memoryTypeIndex = 0;
+    VkDeviceSize allocationBytes = 0;
+    bool systemMemory = false;
+    std::atomic_bool readyPending{false};
+    void* host = nullptr;
+    std::shared_ptr<std::atomic_bool> deviceAlive;
+    std::shared_ptr<cudaInterop::BufferMapping> mapping;
+
+    void destroyVulkanResources() noexcept {
+        if (functions) {
+            if (ready) functions->vkDestroySemaphore(device, ready, nullptr);
+            if (writable) functions->vkDestroySemaphore(device, writable, nullptr);
+            if (buffer) functions->vkDestroyBuffer(device, buffer, nullptr);
+            if (allocation) functions->vkFreeMemory(device, allocation, nullptr);
+        }
+        ready = VK_NULL_HANDLE;
+        writable = VK_NULL_HANDLE;
+        buffer = VK_NULL_HANDLE;
+        allocation = VK_NULL_HANDLE;
+        address = 0;
+    }
+
+    ~SharedStorage() {
+        if (mapping && !mapping->drain()) {
+            qCritical("Volume3DCanvas: shared volume CUDA work could not be drained; quarantining its resources.");
+            (void)new SharedStorage(std::move(*this));
+            return;
+        }
+        mapping.reset();
+        if (deviceAlive && deviceAlive->load(std::memory_order_acquire)) {
+            destroyVulkanResources();
+        }
+        if (host)
+            _aligned_free(host);
+    }
+
+    SharedStorage() = default;
+    SharedStorage(const SharedStorage&) = delete;
+    SharedStorage& operator=(const SharedStorage&) = delete;
+    SharedStorage(SharedStorage&& other) noexcept
+        : functions(std::exchange(other.functions, nullptr)), device(std::exchange(other.device, VK_NULL_HANDLE)),
+          buffer(std::exchange(other.buffer, VK_NULL_HANDLE)), allocation(std::exchange(other.allocation, VK_NULL_HANDLE)),
+          ready(std::exchange(other.ready, VK_NULL_HANDLE)), writable(std::exchange(other.writable, VK_NULL_HANDLE)),
+          address(std::exchange(other.address, 0)), bytes(std::exchange(other.bytes, 0)),
+          barrierBytes(std::exchange(other.barrierBytes, 0)),
+          deviceOrdinal(std::exchange(other.deviceOrdinal, -1)), memoryTypeIndex(std::exchange(other.memoryTypeIndex, 0)),
+          allocationBytes(std::exchange(other.allocationBytes, 0)), systemMemory(std::exchange(other.systemMemory, false)),
+          readyPending(other.readyPending.load(std::memory_order_acquire)), host(std::exchange(other.host, nullptr)),
+          deviceAlive(std::move(other.deviceAlive)), mapping(std::move(other.mapping)) {}
+};
+
+struct VulkanOutputExceptionCleanup final {
+    QVulkanDeviceFunctions* functions = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer& buffer;
+    VkDeviceMemory& allocation;
+    VkSemaphore& ready;
+    VkSemaphore& writable;
+    const bool& ownershipTransferred;
+    int uncaughtExceptions = std::uncaught_exceptions();
+
+    ~VulkanOutputExceptionCleanup() {
+        if (std::uncaught_exceptions() <= uncaughtExceptions || ownershipTransferred || !functions)
+            return;
+        if (ready) functions->vkDestroySemaphore(device, ready, nullptr);
+        if (writable) functions->vkDestroySemaphore(device, writable, nullptr);
+        if (buffer) functions->vkDestroyBuffer(device, buffer, nullptr);
+        if (allocation) functions->vkFreeMemory(device, allocation, nullptr);
+    }
 };
 
 template<typename Handle, typename Create>
@@ -445,6 +544,7 @@ private:
 
 class Volume3DCanvasRenderer final : public QVulkanWindowRenderer {
 public:
+    friend class Volume3DCanvas;
     Volume3DCanvasRenderer(Volume3DCanvas& window, const QColor& background)
         : window_(window), clearColor_{{background.redF(), background.greenF(),
                                        background.blueF(), 1.0f}} {}
@@ -511,13 +611,19 @@ public:
             drawVolume(commandBuffer, pass.renderArea);
         functions_->vkCmdEndRenderPass(commandBuffer);
         window_.frameReady();
-        if (useVolume && stagingBuffer_)
-            window_.requestUpdate();
     }
 
 private:
+    enum class BarrierResult { Failed, Complete, Uncertain };
     bool createBindings();
+    vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
+    bool installSharedVolume(const Volume3DCanvas::DeviceState& state, std::uint64_t revision, std::stop_token stop);
+    BarrierResult submitBufferBarrier(VkBuffer buffer, VkDeviceSize byteLength, std::uint32_t sourceFamily,
+                            std::uint32_t destinationFamily, VkSemaphore waitSemaphore,
+                            VkSemaphore signalSemaphore, VkAccessFlags sourceAccess,
+                            VkAccessFlags destinationAccess, bool hostMemory = false);
     bool allocateVolumeDescriptor();
+    VkDeviceAddress getBufferDeviceAddress(VkBuffer buffer) const;
     VkShaderModule createShader(const std::uint32_t* code, std::size_t bytes);
     bool allocateMemory(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
                         VkMemoryPropertyFlags preferred, VkDeviceMemory& memory,
@@ -538,6 +644,8 @@ private:
     bool releaseVolumeAfterIdle();
     void destroyStaging();
     void destroyTexture();
+    void destroySharedBuffer();
+    bool createRenderBuffer(VkDeviceSize byteLength);
 
     Volume3DCanvas& window_;
     const VkClearColorValue clearColor_;
@@ -554,6 +662,18 @@ private:
     VkImage texture_ = VK_NULL_HANDLE;
     VkDeviceMemory textureMemory_ = VK_NULL_HANDLE;
     VkImageView textureView_ = VK_NULL_HANDLE;
+    VkBuffer sharedBuffer_ = VK_NULL_HANDLE;
+    VkDeviceAddress sharedAddress_ = 0;
+    VkDeviceSize sharedBytes_ = 0;
+    vg::app::CudaVolume sharedSource_;
+    std::shared_ptr<SharedStorage> sharedStorage_;
+    bool sharedSystemMemory_ = false;
+    bool sharedNeedsReadyWait_ = false;
+    VkSemaphore sharedReadySemaphore_ = VK_NULL_HANDLE;
+    VkBuffer renderBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory renderMemory_ = VK_NULL_HANDLE;
+    VkDeviceAddress renderAddress_ = 0;
+    VkDeviceSize renderBytes_ = 0;
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory stagingMemory_ = VK_NULL_HANDLE;
     int stagingFrame_ = -1;
@@ -562,6 +682,7 @@ private:
     bool textureReady_ = false;
     bool volumeBusy_ = false;
     bool deviceLost_ = false;
+    std::shared_ptr<std::atomic_bool> deviceAlive_ = std::make_shared<std::atomic_bool>(true);
     VkFormat volumeFormat_ = VK_FORMAT_UNDEFINED;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     std::unique_ptr<VulkanUpload> interopUpload_;
@@ -572,6 +693,7 @@ private:
 
 void Volume3DCanvasRenderer::initResources() {
     deviceLost_ = false;
+    deviceAlive_ = std::make_shared<std::atomic_bool>(true);
     device_ = window_.device();
     QVulkanInstance* instance = window_.vulkanInstance();
     functions_ = instance->deviceFunctions(device_);
@@ -582,35 +704,9 @@ void Volume3DCanvasRenderer::initResources() {
 }
 
 bool Volume3DCanvasRenderer::createBindings() {
-    VkDescriptorSetLayoutBinding binding{};
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo descriptorInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    descriptorInfo.bindingCount = 1;
-    descriptorInfo.pBindings = &binding;
-    if (!checkVk(functions_->vkCreateDescriptorSetLayout(device_, &descriptorInfo, nullptr, &descriptorLayout_),
-                 "create volume descriptor layout")) {
-        descriptorLayout_ = VK_NULL_HANDLE;
-        return false;
-    }
-
-    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    samplerInfo.magFilter = VK_FILTER_NEAREST;
-    samplerInfo.minFilter = VK_FILTER_NEAREST;
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (!checkVk(functions_->vkCreateSampler(device_, &samplerInfo, nullptr, &sampler_),
-                 "create volume sampler")) {
-        sampler_ = VK_NULL_HANDLE;
-        return false;
-    }
-
     VkPushConstantRange cameraRange{kCameraStages, 0, sizeof(Camera)};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &descriptorLayout_;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &cameraRange;
     if (!checkVk(functions_->vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &pipelineLayout_),
@@ -621,24 +717,560 @@ bool Volume3DCanvasRenderer::createBindings() {
     return true;
 }
 
-bool Volume3DCanvasRenderer::allocateVolumeDescriptor() {
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
-    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    if (!checkVk(functions_->vkCreateDescriptorPool(device_, &poolInfo, nullptr, &pool),
-                 "create volume descriptor pool"))
+bool Volume3DCanvasRenderer::createRenderBuffer(VkDeviceSize byteLength) {
+    if (renderBuffer_)
+        return renderBytes_ == byteLength;
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = byteLength;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (!checkVk(functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &renderBuffer_),
+                 "create Host 3D rendering buffer"))
         return false;
-    descriptorPool_ = pool;
+    VkMemoryRequirements requirements{};
+    functions_->vkGetBufferMemoryRequirements(device_, renderBuffer_, &requirements);
+    VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if (!allocateMemory(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        renderMemory_, nullptr, &addressFlags))
+        return false;
+    if (!checkVk(functions_->vkBindBufferMemory(device_, renderBuffer_, renderMemory_, 0),
+                 "bind Host 3D rendering buffer"))
+        return false;
+    renderAddress_ = getBufferDeviceAddress(renderBuffer_);
+    if (!renderAddress_) return false;
+    renderBytes_ = byteLength;
+    return true;
+}
 
-    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    setInfo.descriptorPool = descriptorPool_;
-    setInfo.descriptorSetCount = 1;
-    setInfo.pSetLayouts = &descriptorLayout_;
-    return checkVk(functions_->vkAllocateDescriptorSets(device_, &setInfo, &descriptorSet_),
-                   "allocate volume descriptor set");
+VkDeviceAddress Volume3DCanvasRenderer::getBufferDeviceAddress(VkBuffer buffer) const {
+    if (!buffer || !device_ || !window_.vulkanInstance())
+        return 0;
+    const auto getAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(
+        window_.vulkanInstance()->functions()->vkGetDeviceProcAddr(device_, "vkGetBufferDeviceAddressKHR"));
+    if (!getAddress)
+        return 0;
+    VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    addressInfo.buffer = buffer;
+    return getAddress(device_, &addressInfo);
+}
+
+bool Volume3DCanvasRenderer::allocateVolumeDescriptor() {
+    return true;
+}
+
+Volume3DCanvasRenderer::BarrierResult Volume3DCanvasRenderer::submitBufferBarrier(VkBuffer buffer, VkDeviceSize byteLength,
+        std::uint32_t sourceFamily, std::uint32_t destinationFamily, VkSemaphore waitSemaphore,
+        VkSemaphore signalSemaphore, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess,
+        bool hostMemory) {
+    if (!buffer || !functions_) return BarrierResult::Failed;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = window_.graphicsQueueFamilyIndex();
+    if (!checkVk(functions_->vkCreateCommandPool(device_, &poolInfo, nullptr, &pool), "create shared volume barrier pool"))
+        return BarrierResult::Failed;
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    bool success = checkVk(functions_->vkAllocateCommandBuffers(device_, &allocation, &command), "allocate shared volume barrier command");
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (success) success = checkVk(functions_->vkCreateFence(device_, &fenceInfo, nullptr, &fence), "create shared volume barrier fence");
+    bool submitAttempted = false;
+    if (success) {
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        success = checkVk(functions_->vkBeginCommandBuffer(command, &begin), "begin shared volume barrier command");
+    }
+    if (success) {
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = sourceAccess;
+        barrier.dstAccessMask = destinationAccess;
+        barrier.srcQueueFamilyIndex = hostMemory ? VK_QUEUE_FAMILY_IGNORED : sourceFamily;
+        barrier.dstQueueFamilyIndex = hostMemory ? VK_QUEUE_FAMILY_IGNORED : destinationFamily;
+        barrier.buffer = buffer;
+        barrier.offset = 0;
+        barrier.size = byteLength;
+        const auto sourceStage = hostMemory ? (sourceAccess & VK_ACCESS_HOST_WRITE_BIT
+            ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
+            : sourceFamily == VK_QUEUE_FAMILY_EXTERNAL ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                                       : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        const auto destinationStage = (destinationFamily == VK_QUEUE_FAMILY_EXTERNAL ||
+                                       (hostMemory && (destinationAccess & VK_ACCESS_MEMORY_WRITE_BIT)))
+            ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        functions_->vkCmdPipelineBarrier(command, sourceStage, destinationStage,
+            0, 0, nullptr, 1, &barrier, 0, nullptr);
+        success = checkVk(functions_->vkEndCommandBuffer(command), "end shared volume barrier command");
+    }
+    if (success) {
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (waitSemaphore) {
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &waitSemaphore;
+            submit.pWaitDstStageMask = &stage;
+        }
+        if (signalSemaphore) {
+            submit.signalSemaphoreCount = 1;
+            submit.pSignalSemaphores = &signalSemaphore;
+        }
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &command;
+        submitAttempted = true;
+        const VkResult submitResult = functions_->vkQueueSubmit(window_.graphicsQueue(), 1, &submit, fence);
+        success = checkVk(submitResult, "submit shared volume barrier");
+    }
+    bool uncertain = false;
+    if (success) {
+        const VkResult waitResult = functions_->vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        success = checkVk(waitResult, "join shared volume barrier");
+        if (!success) {
+            const VkResult idleResult = functions_->vkQueueWaitIdle(window_.graphicsQueue());
+            if (idleResult == VK_SUCCESS)
+                success = true;
+            else
+                uncertain = true;
+        }
+    } else if (submitAttempted && functions_->vkQueueWaitIdle(window_.graphicsQueue()) != VK_SUCCESS) {
+        uncertain = true;
+    }
+    if (uncertain) {
+        qCritical("Volume3DCanvas: shared volume barrier completion is uncertain; quarantining its command resources.");
+        (void)new VkCommandPool(pool);
+        (void)new VkFence(fence);
+        return BarrierResult::Uncertain;
+    }
+    if (fence) functions_->vkDestroyFence(device_, fence, nullptr);
+    functions_->vkDestroyCommandPool(device_, pool, nullptr);
+    return success ? BarrierResult::Complete : BarrierResult::Failed;
+}
+
+bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceState& state,
+        std::uint64_t revision, std::stop_token stop) {
+    const auto* source = state.source.view();
+    vg::mpr::VolumeView geometry;
+    VolumeFrame frame{};
+    if (!source || !source->sharedStorage ||
+        source->vulkanReadySemaphore == 0 || !cudaGeometry(*source, geometry) || !makeCamera(geometry, frame))
+        return false;
+    cudaInterop::DeviceId id;
+    if (!cudaInterop::deviceId(source->deviceOrdinal, id) ||
+        !sameAdapter(window_.vulkanInstance(), window_.physicalDevice(), id))
+        return false;
+    auto storage = std::static_pointer_cast<SharedStorage>(source->sharedStorage);
+    if (!storage || !storage->deviceAlive || !storage->deviceAlive->load(std::memory_order_acquire) ||
+        storage->device != device_ || storage->buffer == VK_NULL_HANDLE || storage->address != source->vulkanDeviceAddress ||
+        storage->bytes != source->byteLength || storage->deviceOrdinal != source->deviceOrdinal)
+        return false;
+    if (stop.stop_requested()) return false;
+    const bool waitForCuda = storage->readyPending.exchange(false, std::memory_order_acq_rel);
+    const VkSemaphore waitSemaphore = waitForCuda ? storage->ready : VK_NULL_HANDLE;
+    const bool systemMemory = source->systemMemory;
+    if (systemMemory) {
+        const auto result = submitBufferBarrier(storage->buffer, storage->barrierBytes, VK_QUEUE_FAMILY_IGNORED,
+                                 VK_QUEUE_FAMILY_IGNORED, waitSemaphore, VK_NULL_HANDLE,
+                                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, true);
+        if (result != BarrierResult::Complete) {
+            if (result == BarrierResult::Uncertain) {
+                deviceLost_ = true;
+                interopQuarantined_ = true;
+                (void)new std::shared_ptr<SharedStorage>(storage);
+            } else {
+                storage->readyPending.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+    } else {
+        const auto result = submitBufferBarrier(storage->buffer, storage->barrierBytes, VK_QUEUE_FAMILY_EXTERNAL,
+                                    window_.graphicsQueueFamilyIndex(), waitSemaphore, VK_NULL_HANDLE, 0,
+                                    VK_ACCESS_SHADER_READ_BIT);
+        if (result != BarrierResult::Complete) {
+            if (result == BarrierResult::Uncertain) {
+                deviceLost_ = true;
+                interopQuarantined_ = true;
+                (void)new std::shared_ptr<SharedStorage>(storage);
+            } else {
+                storage->readyPending.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+    }
+    frame.camera.window = source->scalarType == vg::imaging::ScalarType::UInt16
+        ? std::array<float, 4>{0.0f, 1.0f, 0.0f, 0.0f}
+        : std::array<float, 4>{state.displayLow, state.displayHigh - state.displayLow, 1.0f, 0.0f};
+    setVolumeAddress(frame.camera, *source);
+    sharedBuffer_ = storage->buffer;
+    sharedStorage_ = storage;
+    sharedReadySemaphore_ = storage->ready;
+    sharedAddress_ = storage->address;
+    sharedBytes_ = storage->barrierBytes;
+    sharedSource_ = state.source;
+    sharedSystemMemory_ = systemMemory;
+    sharedNeedsReadyWait_ = false;
+    storage->readyPending.store(false, std::memory_order_release);
+    volumeFrame_ = frame;
+    attemptedRevision_ = revision;
+    textureReady_ = true;
+    return true;
+}
+
+vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint64_t byteLength) {
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    if (!functions_ || !device_ || byteLength == 0 || sharedBuffer_ || texture_ || sharedSource_)
+        return {};
+    if (byteLength > std::numeric_limits<VkDeviceSize>::max() - 3)
+        return {};
+    const VkDeviceSize bufferBytes = (static_cast<VkDeviceSize>(byteLength) + 3) & ~VkDeviceSize{3};
+    const auto instance = window_.vulkanInstance();
+    const auto physical = window_.physicalDevice();
+    const auto deviceProc = [this, instance](const char* name) {
+        return instance->functions()->vkGetDeviceProcAddr(device_, name);
+    };
+    const auto exportMemory = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(deviceProc("vkGetMemoryWin32HandleKHR"));
+    const auto exportSemaphore = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(deviceProc("vkGetSemaphoreWin32HandleKHR"));
+    const auto getExternalBufferProperties = instanceProc<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+        instance, "vkGetPhysicalDeviceExternalBufferProperties");
+    const auto getSemaphoreProperties = instanceProc<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+        instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
+    if (!exportMemory || !exportSemaphore || !getExternalBufferProperties || !getSemaphoreProperties)
+        return {};
+    VkPhysicalDeviceExternalBufferInfo externalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    externalInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    externalInfo.handleType = kExternalMemory;
+    VkExternalBufferProperties externalProperties{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    getExternalBufferProperties(physical, &externalInfo, &externalProperties);
+    if (!(externalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
+        !(externalProperties.externalMemoryProperties.compatibleHandleTypes & kExternalMemory))
+        return {};
+
+    VkPhysicalDeviceExternalSemaphoreInfo semaphoreInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+    semaphoreInfo.handleType = kExternalSemaphore;
+    VkExternalSemaphoreProperties semaphoreProperties{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    getSemaphoreProperties(physical, &semaphoreInfo, &semaphoreProperties);
+    if (!(semaphoreProperties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) ||
+        !(semaphoreProperties.compatibleHandleTypes & kExternalSemaphore))
+        return {};
+
+    const auto findDeviceMemoryType = [&](const VkMemoryRequirements& requirements) {
+        if (window_.memoryBudgetEnabled_) {
+            const auto queryBudget = instanceProc<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+                instance, "vkGetPhysicalDeviceMemoryProperties2");
+            if (!queryBudget) return memoryProperties_.memoryTypeCount;
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+            properties.pNext = &budget;
+            queryBudget(physical, &properties);
+            for (std::uint32_t index = 0; index < properties.memoryProperties.memoryTypeCount; ++index) {
+                if (!(requirements.memoryTypeBits & (1u << index)) ||
+                    !(properties.memoryProperties.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                    continue;
+                const auto heapIndex = properties.memoryProperties.memoryTypes[index].heapIndex;
+                if (budget.heapBudget[heapIndex] > budget.heapUsage[heapIndex] &&
+                    requirements.size <= budget.heapBudget[heapIndex] - budget.heapUsage[heapIndex])
+                    return index;
+            }
+            return properties.memoryProperties.memoryTypeCount;
+        }
+        for (std::uint32_t index = 0; index < memoryProperties_.memoryTypeCount; ++index)
+            if ((requirements.memoryTypeBits & (1u << index)) &&
+                (memoryProperties_.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                return index;
+        return memoryProperties_.memoryTypeCount;
+    };
+
+    auto fillOutput = [&](const std::shared_ptr<SharedStorage>& storage, const HANDLE writableHandle,
+                          const HANDLE readyHandle) {
+        vg::app::SharedVolumeOutput output;
+        output.devicePointer = storage->mapping->devicePointer();
+        output.hostPointer = storage->host;
+        output.vulkanDeviceAddress = storage->address;
+        output.vulkanReadySemaphore = reinterpret_cast<std::uintptr_t>(storage->ready);
+        output.byteLength = storage->bytes;
+        output.deviceOrdinal = storage->deviceOrdinal;
+        output.context = storage->mapping->context();
+        output.cudaReleaseSemaphoreHandle = writableHandle;
+        output.cudaReadySemaphoreHandle = readyHandle;
+        output.systemMemory = storage->systemMemory;
+        output.waitWritable = [mapping = storage->mapping] { return mapping && mapping->waitWritable(); };
+        output.signalReady = [storage] {
+            if (!storage->mapping || !storage->mapping->signalReady()) return false;
+            storage->readyPending.store(true, std::memory_order_release);
+            return true;
+        };
+        output.owner = storage;
+        return output;
+    };
+
+    bool deviceResourcesOwned = false;
+    {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory allocation = VK_NULL_HANDLE;
+        VkSemaphore ready = VK_NULL_HANDLE;
+        VkSemaphore writable = VK_NULL_HANDLE;
+        VulkanOutputExceptionCleanup exceptionCleanup{
+            functions_, device_, buffer, allocation, ready, writable, deviceResourcesOwned};
+        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        external.handleTypes = kExternalMemory;
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bufferInfo.pNext = &external;
+        bufferInfo.size = bufferBytes;
+        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) == VK_SUCCESS) {
+            VkMemoryRequirements requirements{};
+            functions_->vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+            const std::uint32_t typeIndex = findDeviceMemoryType(requirements);
+            if (typeIndex != memoryProperties_.memoryTypeCount) {
+                VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+                exportInfo.handleTypes = kExternalMemory;
+                VkMemoryDedicatedAllocateInfo dedicatedInfo{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+                dedicatedInfo.buffer = buffer;
+                dedicatedInfo.pNext = &exportInfo;
+                VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+                addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+                addressFlags.pNext = &dedicatedInfo;
+                VkMemoryAllocateInfo allocationInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                allocationInfo.pNext = &addressFlags;
+                allocationInfo.allocationSize = requirements.size;
+                allocationInfo.memoryTypeIndex = typeIndex;
+                const bool allocationReady =
+                    functions_->vkAllocateMemory(device_, &allocationInfo, nullptr, &allocation) == VK_SUCCESS &&
+                    functions_->vkBindBufferMemory(device_, buffer, allocation, 0) == VK_SUCCESS;
+                if (allocationReady) {
+                    const VkDeviceAddress address = getBufferDeviceAddress(buffer);
+                    VkExportSemaphoreCreateInfo externalSemaphore{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+                    externalSemaphore.handleTypes = kExternalSemaphore;
+                    VkSemaphoreCreateInfo semaphoreInfoCreate{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                    semaphoreInfoCreate.pNext = &externalSemaphore;
+                    if (address && functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &ready) == VK_SUCCESS &&
+                        functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &writable) == VK_SUCCESS) {
+                        NtHandle memoryHandle, writableHandle, readyHandle;
+                        VkMemoryGetWin32HandleInfoKHR getMemory{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+                        getMemory.memory = allocation;
+                        getMemory.handleType = kExternalMemory;
+                        VkSemaphoreGetWin32HandleInfoKHR getWritable{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+                        getWritable.semaphore = writable;
+                        getWritable.handleType = kExternalSemaphore;
+                        VkSemaphoreGetWin32HandleInfoKHR getReady{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+                        getReady.semaphore = ready;
+                        getReady.handleType = kExternalSemaphore;
+                        if (exportMemory(device_, &getMemory, &memoryHandle.value) == VK_SUCCESS &&
+                            exportSemaphore(device_, &getWritable, &writableHandle.value) == VK_SUCCESS &&
+                            exportSemaphore(device_, &getReady, &readyHandle.value) == VK_SUCCESS) {
+                            auto mapping = cudaInterop::importBuffer(window_.cudaDeviceOrdinal_, memoryHandle.value,
+                                requirements.size, writableHandle.value, readyHandle.value);
+                            if (mapping) {
+                                auto storage = std::make_shared<SharedStorage>();
+                                deviceResourcesOwned = true;
+                                storage->device = device_;
+                                storage->functions = functions_;
+                                storage->buffer = buffer;
+                                storage->allocation = allocation;
+                                storage->ready = ready;
+                                storage->writable = writable;
+                                storage->address = address;
+                                storage->bytes = byteLength;
+                                storage->barrierBytes = bufferBytes;
+                                storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
+                                storage->memoryTypeIndex = typeIndex;
+                                storage->allocationBytes = requirements.size;
+                                storage->deviceAlive = deviceAlive_;
+                                storage->mapping = std::move(mapping);
+                                const auto barrier = submitBufferBarrier(buffer, bufferBytes,
+                                    window_.graphicsQueueFamilyIndex(), VK_QUEUE_FAMILY_EXTERNAL,
+                                    VK_NULL_HANDLE, writable, 0, 0);
+                                if (barrier == BarrierResult::Uncertain) {
+                                    deviceLost_ = true;
+                                    deviceAlive_->store(false, std::memory_order_release);
+                                    (void)new std::shared_ptr<SharedStorage>(std::move(storage));
+                                    return {};
+                                } else if (barrier == BarrierResult::Failed) {
+                                    storage.reset();
+                                } else {
+                                    return fillOutput(storage, writableHandle.value, readyHandle.value);
+                                }
+                            }
+                        }
+                        if (!deviceResourcesOwned) {
+                            if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
+                            if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
+                        }
+                    } else {
+                        if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
+                        if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
+                    }
+                    if (!deviceResourcesOwned && allocation) functions_->vkFreeMemory(device_, allocation, nullptr);
+                } else if (allocation) {
+                    functions_->vkFreeMemory(device_, allocation, nullptr);
+                }
+            }
+            if (!deviceResourcesOwned) functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        }
+    }
+
+    VkPhysicalDeviceExternalBufferInfo hostExternalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    hostExternalInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    hostExternalInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkExternalBufferProperties hostExternalProperties{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    getExternalBufferProperties(physical, &hostExternalInfo, &hostExternalProperties);
+    if (!window_.externalHostMemoryEnabled_ || window_.externalHostProperties_.minImportedHostPointerAlignment == 0 ||
+        !(hostExternalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+        !(hostExternalProperties.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT))
+        return {};
+    const VkDeviceSize hostAlignment = std::max<VkDeviceSize>(
+        window_.externalHostProperties_.minImportedHostPointerAlignment, alignof(void*));
+    if (byteLength > std::numeric_limits<std::size_t>::max() ||
+        hostAlignment > std::numeric_limits<std::size_t>::max())
+        return {};
+    const auto getHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+        deviceProc("vkGetMemoryHostPointerPropertiesEXT"));
+    if (!getHostPointerProperties) return {};
+    VkExternalMemoryBufferCreateInfo externalHost{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    externalHost.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.pNext = &externalHost;
+    bufferInfo.size = bufferBytes;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory allocation = VK_NULL_HANDLE;
+    VkSemaphore ready = VK_NULL_HANDLE;
+    VkSemaphore writable = VK_NULL_HANDLE;
+    bool hostResourcesOwned = false;
+    VulkanOutputExceptionCleanup hostExceptionCleanup{
+        functions_, device_, buffer, allocation, ready, writable, hostResourcesOwned};
+    if (functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
+        return {};
+    VkMemoryRequirements requirements{};
+    functions_->vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+    const VkDeviceSize importAlignment = std::max<VkDeviceSize>(requirements.alignment, hostAlignment);
+    if (requirements.alignment == 0 || importAlignment > std::numeric_limits<std::size_t>::max() ||
+        byteLength > std::numeric_limits<VkDeviceSize>::max() - (requirements.alignment - 1)) {
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    const VkDeviceSize requirementSize = std::max<VkDeviceSize>(requirements.size,
+        ((byteLength + requirements.alignment - 1) / requirements.alignment) * requirements.alignment);
+    if (requirementSize > std::numeric_limits<std::size_t>::max() ||
+        requirementSize > std::numeric_limits<std::size_t>::max() - static_cast<std::size_t>(importAlignment - 1)) {
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    const auto hostAllocationSize = ((static_cast<std::size_t>(requirementSize) +
+        static_cast<std::size_t>(importAlignment) - 1) / static_cast<std::size_t>(importAlignment)) *
+        static_cast<std::size_t>(importAlignment);
+    std::unique_ptr<void, decltype(&_aligned_free)> host(
+        _aligned_malloc(hostAllocationSize, static_cast<std::size_t>(importAlignment)), &_aligned_free);
+    if (!host) {
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    VkMemoryHostPointerPropertiesEXT refreshedHostPointerProperties{
+        VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (getHostPointerProperties(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                 host.get(), &refreshedHostPointerProperties) != VK_SUCCESS) {
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    const auto supportedTypes = requirements.memoryTypeBits & refreshedHostPointerProperties.memoryTypeBits;
+    std::uint32_t typeIndex = memoryProperties_.memoryTypeCount;
+    for (std::uint32_t index = 0; index < memoryProperties_.memoryTypeCount; ++index) {
+        if ((supportedTypes & (1u << index)) &&
+            (memoryProperties_.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            typeIndex = index;
+            break;
+        }
+    }
+    if (typeIndex == memoryProperties_.memoryTypeCount) {
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    VkImportMemoryHostPointerInfoEXT importHost{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    importHost.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    importHost.pHostPointer = host.get();
+    VkMemoryDedicatedAllocateInfo dedicatedHost{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicatedHost.buffer = buffer;
+    dedicatedHost.pNext = &importHost;
+    VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    addressFlags.pNext = &dedicatedHost;
+    VkMemoryAllocateInfo allocationInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocationInfo.pNext = &addressFlags;
+    allocationInfo.allocationSize = static_cast<VkDeviceSize>(hostAllocationSize);
+    allocationInfo.memoryTypeIndex = typeIndex;
+    if (functions_->vkAllocateMemory(device_, &allocationInfo, nullptr, &allocation) != VK_SUCCESS ||
+        functions_->vkBindBufferMemory(device_, buffer, allocation, 0) != VK_SUCCESS) {
+        if (allocation) functions_->vkFreeMemory(device_, allocation, nullptr);
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    const VkDeviceAddress address = getBufferDeviceAddress(buffer);
+    VkExportSemaphoreCreateInfo externalSemaphore{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+    externalSemaphore.handleTypes = kExternalSemaphore;
+    VkSemaphoreCreateInfo semaphoreInfoCreate{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    semaphoreInfoCreate.pNext = &externalSemaphore;
+    if (!address || functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &ready) != VK_SUCCESS ||
+        functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &writable) != VK_SUCCESS) {
+        if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
+        functions_->vkFreeMemory(device_, allocation, nullptr);
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    NtHandle writableHandle, readyHandle;
+    VkSemaphoreGetWin32HandleInfoKHR getWritable{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+    getWritable.semaphore = writable;
+    getWritable.handleType = kExternalSemaphore;
+    VkSemaphoreGetWin32HandleInfoKHR getReady{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+    getReady.semaphore = ready;
+    getReady.handleType = kExternalSemaphore;
+    if (exportSemaphore(device_, &getWritable, &writableHandle.value) != VK_SUCCESS ||
+        exportSemaphore(device_, &getReady, &readyHandle.value) != VK_SUCCESS) {
+        functions_->vkDestroySemaphore(device_, writable, nullptr);
+        functions_->vkDestroySemaphore(device_, ready, nullptr);
+        functions_->vkFreeMemory(device_, allocation, nullptr);
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    auto mapping = cudaInterop::registerHostBuffer(window_.cudaDeviceOrdinal_, host.get(), bufferBytes,
+                                                   writableHandle.value, readyHandle.value);
+    if (!mapping) {
+        functions_->vkDestroySemaphore(device_, writable, nullptr);
+        functions_->vkDestroySemaphore(device_, ready, nullptr);
+        functions_->vkFreeMemory(device_, allocation, nullptr);
+        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+        return {};
+    }
+    auto storage = std::make_shared<SharedStorage>();
+    storage->host = host.release();
+    hostResourcesOwned = true;
+    storage->device = device_;
+    storage->functions = functions_;
+    storage->buffer = buffer;
+    storage->allocation = allocation;
+    storage->ready = ready;
+    storage->writable = writable;
+    storage->address = address;
+    storage->bytes = byteLength;
+    storage->barrierBytes = bufferBytes;
+    storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
+    storage->systemMemory = true;
+    storage->deviceAlive = deviceAlive_;
+    storage->mapping = std::move(mapping);
+    const auto barrier = submitBufferBarrier(buffer, bufferBytes, VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED, VK_NULL_HANDLE, writable, 0, 0, true);
+    if (barrier != BarrierResult::Complete) {
+        if (barrier == BarrierResult::Uncertain) {
+            deviceAlive_->store(false, std::memory_order_release);
+            deviceLost_ = true;
+            (void)new SharedStorage(std::move(*storage));
+        }
+        return {};
+    }
+    return fillOutput(storage, writableHandle.value, readyHandle.value);
+#else
+    Q_UNUSED(byteLength);
+    return {};
+#endif
 }
 
 VkShaderModule Volume3DCanvasRenderer::createShader(const std::uint32_t* code, std::size_t bytes) {
@@ -728,6 +1360,7 @@ void Volume3DCanvasRenderer::releaseSwapChainResources() {
 }
 
 void Volume3DCanvasRenderer::releaseResources() {
+    deviceAlive_->store(false, std::memory_order_release);
     if (functions_) {
         releaseSwapChainResources();
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
@@ -746,15 +1379,31 @@ void Volume3DCanvasRenderer::releaseResources() {
             interopUpload_.reset();
             interopQuarantined_ = true;
         }
+        if (sharedStorage_ && sharedStorage_->mapping && !sharedStorage_->mapping->drain()) {
+            qCritical("Volume3DCanvas: CUDA did not drain before Vulkan teardown; quarantining shared storage.");
+            (void)new std::shared_ptr<SharedStorage>(std::move(sharedStorage_));
+        } else if (sharedStorage_) {
+            // Other application-side volume tokens may outlive this Vulkan
+            // device. Destroy its objects here while the device is still valid;
+            // keep only their CUDA mapping and host allocation alive.
+            sharedStorage_->destroyVulkanResources();
+        }
 #endif
         destroyTexture();
+        destroySharedBuffer();
+        if (renderBuffer_) functions_->vkDestroyBuffer(device_, renderBuffer_, nullptr);
+        if (renderMemory_) functions_->vkFreeMemory(device_, renderMemory_, nullptr);
+        renderBuffer_ = VK_NULL_HANDLE;
+        renderMemory_ = VK_NULL_HANDLE;
+        renderAddress_ = 0;
+        renderBytes_ = 0;
         functions_->vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
-        functions_->vkDestroyDescriptorSetLayout(device_, descriptorLayout_, nullptr);
-        functions_->vkDestroySampler(device_, sampler_, nullptr);
     }
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorLayout_ = VK_NULL_HANDLE;
     sampler_ = VK_NULL_HANDLE;
+    descriptorPool_ = VK_NULL_HANDLE;
+    descriptorSet_ = VK_NULL_HANDLE;
     attemptedRevision_.reset();
     functions_ = nullptr;
     device_ = VK_NULL_HANDLE;
@@ -893,24 +1542,18 @@ void Volume3DCanvasRenderer::recordUpload(VkCommandBuffer commandBuffer, const V
 }
 
 void Volume3DCanvasRenderer::updateVolumeDescriptor() {
-    VkDescriptorImageInfo imageInfo{sampler_, textureView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet_;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &imageInfo;
-    functions_->vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 }
 
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
 DeviceStatus Volume3DCanvasRenderer::installDeviceVolume(const Volume3DCanvas::DeviceState& state,
                                                          std::uint64_t revision, std::stop_token stop) {
-    if (volumeBusy_ || texture_ || interopQuarantined_)
+    if (volumeBusy_ || texture_ || sharedBuffer_ || interopQuarantined_)
         return DeviceStatus::Busy;
     if (!functions_ || !pipeline_ || deviceLost_)
         return DeviceStatus::NotReady;
     const QScopedValueRollback guard(volumeBusy_, true);
-    const auto status = loadDeviceTexture(state, stop);
+    const auto status = installSharedVolume(state, revision, stop)
+        ? DeviceStatus::Installed : stop.stop_requested() ? DeviceStatus::Cancelled : DeviceStatus::TransferFailed;
     if (status == DeviceStatus::Installed)
         attemptedRevision_ = revision;
     return status;
@@ -918,163 +1561,12 @@ DeviceStatus Volume3DCanvasRenderer::installDeviceVolume(const Volume3DCanvas::D
 
 DeviceStatus Volume3DCanvasRenderer::loadDeviceTexture(const Volume3DCanvas::DeviceState& state,
                                                        std::stop_token stop) {
-    if (stop.stop_requested())
-        return DeviceStatus::Cancelled;
-    const auto* source = state.source.view();
-    vg::mpr::VolumeView geometry;
-    VolumeFrame frame{};
-    if (!source || !cudaGeometry(*source, geometry) || !makeCamera(geometry, frame))
-        return DeviceStatus::InvalidVolume;
-    const VkFormat format = volumeFormatFor(source->scalarType);
-    const auto instance = window_.vulkanInstance();
-    const auto physical = window_.physicalDevice();
-    cudaInterop::DeviceId id;
-    if (!cudaInterop::deviceId(source->deviceOrdinal, id))
-        return DeviceStatus::Unsupported;
-    if (!sameAdapter(instance, physical, id)) {
-        qWarning("Volume3DCanvas: CUDA and Vulkan adapters differ; no cross-adapter 3D volume transfer.");
-        return DeviceStatus::WrongAdapter;
-    }
-
-    const auto getImageProperties = instanceProc<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
-        instance, "vkGetPhysicalDeviceImageFormatProperties2");
-    const auto getSemaphoreProperties = instanceProc<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
-        instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
-    const auto getDeviceProc = [this, instance](const char* name) {
-        return instance->functions()->vkGetDeviceProcAddr(device_, name);
-    };
-    const auto exportMemory = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(getDeviceProc("vkGetMemoryWin32HandleKHR"));
-    const auto exportSemaphore = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(getDeviceProc("vkGetSemaphoreWin32HandleKHR"));
-    if (!exportMemory || !exportSemaphore || !getImageProperties || !getSemaphoreProperties)
-        return DeviceStatus::Unsupported;
-
-    VkPhysicalDeviceExternalImageFormatInfo externalQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
-    externalQuery.handleType = kExternalMemory;
-    VkPhysicalDeviceImageFormatInfo2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
-    query.pNext = &externalQuery;
-    query.format = format;
-    query.type = VK_IMAGE_TYPE_3D;
-    query.tiling = VK_IMAGE_TILING_OPTIMAL;
-    query.usage = kVolumeUsage;
-    VkExternalImageFormatProperties externalProps{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
-    VkImageFormatProperties2 props{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
-    props.pNext = &externalProps;
-    VkPhysicalDeviceExternalSemaphoreInfo semInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
-    semInfo.handleType = kExternalSemaphore;
-    VkExternalSemaphoreProperties semProps{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
-    getSemaphoreProperties(physical, &semInfo, &semProps);
-    if (!(semProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) ||
-        !(semProps.compatibleHandleTypes & kExternalSemaphore) ||
-        !checkVk(getImageProperties(physical, &query, &props), "query exportable 3D volume image") ||
-        !(externalProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
-        !(externalProps.externalMemoryProperties.compatibleHandleTypes & kExternalMemory))
-        return DeviceStatus::Unsupported;
-
-    const auto size = source->geometry.sizeXYZ;
-    volumeFormat_ = volumeFormatFor(source->scalarType);
-    const VkExtent3D extent{size[0], size[1], size[2]};
-    const auto limit = props.imageFormatProperties;
-    if (extent.width > limit.maxExtent.width || extent.height > limit.maxExtent.height ||
-        extent.depth > limit.maxExtent.depth || source->byteLength > limit.maxResourceSize)
-        return DeviceStatus::Unsupported;
-
-    const auto transfer = [&]() -> DeviceStatus {
-        VkExternalMemoryImageCreateInfo externalImage{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
-        externalImage.handleTypes = kExternalMemory;
-        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        image.pNext = &externalImage;
-        image.imageType = VK_IMAGE_TYPE_3D;
-        image.format = volumeFormat_;
-        image.extent = extent;
-        image.mipLevels = image.arrayLayers = 1;
-        image.samples = VK_SAMPLE_COUNT_1_BIT;
-        image.tiling = VK_IMAGE_TILING_OPTIMAL;
-        image.usage = kVolumeUsage;
-        if (!checkVk(functions_->vkCreateImage(device_, &image, nullptr, &texture_), "create exportable 3D volume image")) {
-            texture_ = VK_NULL_HANDLE;
-            return DeviceStatus::TransferFailed;
-        }
-
-        VkMemoryRequirements requirements{};
-        functions_->vkGetImageMemoryRequirements(device_, texture_, &requirements);
-        VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
-        exportInfo.handleTypes = kExternalMemory;
-        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
-        dedicated.pNext = &exportInfo;
-        dedicated.image = texture_;
-        if (!allocateMemory(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, textureMemory_, nullptr, &dedicated))
-            return DeviceStatus::OutOfMemory;
-        if (!checkVk(functions_->vkBindImageMemory(device_, texture_, textureMemory_, 0), "bind exportable 3D image") ||
-            !createVolumeView() || !allocateVolumeDescriptor())
-            return DeviceStatus::TransferFailed;
-
-        interopUpload_ = std::make_unique<VulkanUpload>(window_, functions_);
-        if (!interopUpload_->create())
-            return DeviceStatus::TransferFailed;
-        {
-            // Win32 opaque imports do not consume these handles.
-            NtHandle memory, released, ready;
-            VkMemoryGetWin32HandleInfoKHR memInfo{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-            memInfo.memory = textureMemory_;
-            memInfo.handleType = kExternalMemory;
-            if (!createInteropObject(memory.value, "export 3D image allocation", [&](HANDLE* out) {
-                    return exportMemory(device_, &memInfo, out);
-                }) ||
-                !interopUpload_->exportSemaphores(exportSemaphore, released, ready))
-                return DeviceStatus::TransferFailed;
-            cudaTransfer_ = cudaInterop::importImage(state.source, memory.value, released.value, ready.value,
-                                                      requirements.size);
-            if (!cudaTransfer_)
-                return DeviceStatus::TransferFailed;
-        }
-        if (stop.stop_requested())
-            return DeviceStatus::Cancelled;
-        if (!interopUpload_->submit(texture_, true))
-            return DeviceStatus::TransferFailed;
-        const auto copied = cudaTransfer_->copy(stop);
-        if (copied == cudaInterop::Transfer::Result::Cancelled)
-            return DeviceStatus::Cancelled;
-        if (copied != cudaInterop::Transfer::Result::Ready)
-            return DeviceStatus::TransferFailed;
-        if (stop.stop_requested())
-            return DeviceStatus::Cancelled;
-        if (!interopUpload_->submit(texture_, false))
-            return DeviceStatus::TransferFailed;
-        return stop.stop_requested() ? DeviceStatus::Cancelled : DeviceStatus::Installed;
-    };
-    DeviceStatus status = DeviceStatus::TransferFailed;
-    try {
-        status = transfer();
-    } catch (const std::bad_alloc&) {
-        status = DeviceStatus::OutOfMemory;
-    }
-    if (interopUpload_ && interopUpload_->deviceLost())
-        deviceLost_ = true;
-    if (!finishInteropTransfer()) {
-        // Nothing is sampled and no new source can replace these resources
-        // until retirement is able to establish completion in both APIs.
-        return DeviceStatus::TransferFailed;
-    }
-    if (status != DeviceStatus::Installed) {
-        destroyTexture();
-        return status;
-    }
-    updateVolumeDescriptor();
-    frame.camera.window = source->scalarType == vg::imaging::ScalarType::UInt16
-        ? std::array<float, 4>{0.0f, 1.0f, 0.0f, 0.0f}
-        : std::array<float, 4>{state.displayLow, state.displayHigh - state.displayLow, 1.0f, 0.0f};
-    volumeFrame_ = frame;
-    textureReady_ = true;
-    return status;
+    Q_UNUSED(state);
+    Q_UNUSED(stop);
+    return DeviceStatus::Unsupported;
 }
 
 bool Volume3DCanvasRenderer::finishInteropTransfer() {
-    if (interopUpload_ && interopUpload_->pending())
-        return false;
-    if (cudaTransfer_ && !cudaTransfer_->drain())
-        return false;
-    cudaTransfer_.reset();
-    interopUpload_.reset();
     return true;
 }
 #endif
@@ -1093,8 +1585,8 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     attemptedRevision_ = state.revision;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (!deviceLost_ && state.device.source) {
-        const auto status = loadDeviceTexture(state.device, {});
-        if (status != DeviceStatus::Installed)
+        const auto status = installSharedVolume(state.device, state.revision, {});
+        if (!status)
             qWarning("Volume3DCanvas: could not restore CUDA 3D image (status %d).", static_cast<int>(status));
         return;
     }
@@ -1105,22 +1597,10 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     const auto volume = state.snapshot.view();
     // Host integer volumes keep the existing min/max normalization into R32.
     // CUDA resident UInt16 volumes use R16_UNORM without an intermediate copy.
-    const VkFormat format = volume.scalarType == vg::mpr::ScalarType::UInt16
-        ? VK_FORMAT_R32_SFLOAT : volumeFormatFor(volume.scalarType);
-    VkImageFormatProperties limits{};
-    if (!checkVk(window_.vulkanInstance()->functions()->vkGetPhysicalDeviceImageFormatProperties(
-                     window_.physicalDevice(), format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
-                     kVolumeUsage, 0, &limits), "query support for sampled 3D volume images"))
-        return;
     const std::size_t sourceBytesPerVoxel = vg::imaging::ScalarTypeSize(volume.scalarType);
-    const std::size_t textureBytesPerVoxel = volumeFormatBytes(format);
     const std::size_t count = volume.byteLength / sourceBytesPerVoxel;
-    if (volume.sizeX > limits.maxExtent.width || volume.sizeY > limits.maxExtent.height ||
-        volume.sizeZ > limits.maxExtent.depth || count > limits.maxResourceSize / textureBytesPerVoxel ||
-        count > std::numeric_limits<std::size_t>::max() / textureBytesPerVoxel) {
-        qWarning("Volume3DCanvas: %zu x %zu x %zu volume exceeds the GPU 3D image limits (%u x %u x %u, %llu bytes).",
-                 volume.sizeX, volume.sizeY, volume.sizeZ, limits.maxExtent.width, limits.maxExtent.height,
-                 limits.maxExtent.depth, static_cast<unsigned long long>(limits.maxResourceSize));
+    if (count > std::numeric_limits<std::size_t>::max() / sourceBytesPerVoxel) {
+        qWarning("Volume3DCanvas: host volume byte count exceeds addressable memory.");
         return;
     }
     if (!makeCamera(volume, volumeFrame_)) {
@@ -1128,16 +1608,43 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
         return;
     }
 
-    const VkExtent3D extent{static_cast<std::uint32_t>(volume.sizeX),
-                            static_cast<std::uint32_t>(volume.sizeY),
-                            static_cast<std::uint32_t>(volume.sizeZ)};
-    volumeFormat_ = format;
-    if (!createImage(extent) || !allocateVolumeDescriptor() || !prepareStaging(volume, count)) {
-        destroyStaging();
-        destroyTexture();
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sourceBytesPerVoxel;
+    if (bytes > std::numeric_limits<VkDeviceSize>::max() - 3) {
+        qWarning("Volume3DCanvas: host volume render buffer size overflows Vulkan limits.");
         return;
     }
-    recordUpload(commandBuffer, extent);
+    const VkDeviceSize bufferBytes = (bytes + 3) & ~VkDeviceSize{3};
+    if (!createRenderBuffer(bufferBytes)) {
+        return;
+    }
+    void* mapped = nullptr;
+    if (!checkVk(functions_->vkMapMemory(device_, renderMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
+                 "map host volume render buffer"))
+        return;
+    std::memcpy(mapped, volume.data, static_cast<std::size_t>(bytes));
+    if (bufferBytes > bytes)
+        std::memset(static_cast<std::uint8_t*>(mapped) + bytes, 0,
+                    static_cast<std::size_t>(bufferBytes - bytes));
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = renderMemory_;
+    range.size = VK_WHOLE_SIZE;
+    const auto status = functions_->vkFlushMappedMemoryRanges(device_, 1, &range);
+    functions_->vkUnmapMemory(device_, renderMemory_);
+    if (status != VK_SUCCESS) return;
+    volumeFrame_.camera.volumeInfo = {static_cast<std::uint32_t>(volume.sizeX),
+        static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ),
+        volume.scalarType == vg::mpr::ScalarType::UInt16 ? 1u : 0u};
+    volumeFrame_.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
+        static_cast<std::uint32_t>(renderAddress_ >> 32)};
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = renderBuffer_;
+    barrier.size = bufferBytes;
+    functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    volumeFrame_.camera.window = {0.0f, 1.0f, 0.0f, 0.0f};
     textureReady_ = true;
 }
 
@@ -1177,8 +1684,6 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     functions_->vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
     functions_->vkCmdSetScissor(commandBuffer, 0, 1, &area);
     functions_->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    functions_->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                                       0, 1, &descriptorSet_, 0, nullptr);
     if (volumeFitsView) {
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
@@ -1213,7 +1718,8 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     if (interopQuarantined_)
         return false;
 #endif
-    if (!stagingBuffer_ && !stagingMemory_ && !descriptorPool_ && !textureView_ && !texture_ && !textureMemory_)
+    if (!stagingBuffer_ && !stagingMemory_ && !sharedBuffer_ && !sharedReadySemaphore_ &&
+        !descriptorPool_ && !textureView_ && !texture_ && !textureMemory_ && !renderBuffer_ && !renderMemory_)
         return true;
     if (!functions_)
         return false;
@@ -1228,6 +1734,21 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     // Qt handles recovery; do not upload again on this logical device.
     if (result == VK_ERROR_DEVICE_LOST)
         deviceLost_ = true;
+    if (sharedStorage_ && sharedBuffer_ && result == VK_SUCCESS) {
+        const bool systemMemory = sharedStorage_->systemMemory;
+        const auto barrier = submitBufferBarrier(sharedBuffer_, sharedBytes_, window_.graphicsQueueFamilyIndex(),
+            systemMemory ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_EXTERNAL,
+            VK_NULL_HANDLE, sharedStorage_->writable, VK_ACCESS_SHADER_READ_BIT,
+            0, systemMemory);
+        if (barrier != BarrierResult::Complete) {
+            if (barrier == BarrierResult::Uncertain) {
+                deviceLost_ = true;
+                interopQuarantined_ = true;
+                (void)new std::shared_ptr<SharedStorage>(sharedStorage_);
+            }
+            return false;
+        }
+    }
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (interopUpload_) interopUpload_->confirmIdle();
     if (!finishInteropTransfer())
@@ -1235,6 +1756,13 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
 #endif
     destroyStaging();
     destroyTexture();
+    destroySharedBuffer();
+    if (renderBuffer_) functions_->vkDestroyBuffer(device_, renderBuffer_, nullptr);
+    if (renderMemory_) functions_->vkFreeMemory(device_, renderMemory_, nullptr);
+    renderBuffer_ = VK_NULL_HANDLE;
+    renderMemory_ = VK_NULL_HANDLE;
+    renderAddress_ = 0;
+    renderBytes_ = 0;
     if (result == VK_ERROR_DEVICE_LOST)
         checkVk(result, "device lost while retiring the 3D volume");
     return true;
@@ -1251,20 +1779,31 @@ void Volume3DCanvasRenderer::destroyStaging() {
 }
 
 void Volume3DCanvasRenderer::destroyTexture() {
-    if (descriptorPool_)
-        functions_->vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
     if (textureView_)
         functions_->vkDestroyImageView(device_, textureView_, nullptr);
     if (texture_)
         functions_->vkDestroyImage(device_, texture_, nullptr);
     if (textureMemory_)
         functions_->vkFreeMemory(device_, textureMemory_, nullptr);
-    descriptorPool_ = VK_NULL_HANDLE;
-    descriptorSet_ = VK_NULL_HANDLE;
     textureView_ = VK_NULL_HANDLE;
     texture_ = VK_NULL_HANDLE;
     textureMemory_ = VK_NULL_HANDLE;
     volumeFormat_ = VK_FORMAT_UNDEFINED;
+    textureReady_ = false;
+    volumeFrame_ = {};
+}
+
+void Volume3DCanvasRenderer::destroySharedBuffer() {
+    if (!functions_)
+        return;
+    sharedStorage_.reset();
+    sharedReadySemaphore_ = VK_NULL_HANDLE;
+    sharedBuffer_ = VK_NULL_HANDLE;
+    sharedAddress_ = 0;
+    sharedBytes_ = 0;
+    sharedSource_.reset();
+    sharedSystemMemory_ = false;
+    sharedNeedsReadyWait_ = false;
     textureReady_ = false;
     volumeFrame_ = {};
 }
@@ -1294,6 +1833,66 @@ Volume3DCanvas::Volume3DCanvas(QVulkanInstance* instance, QColor background)
     : background_(background.isValid() ? std::move(background) : QColor(12, 15, 18)) {
     setVulkanInstance(instance);
     setMinimumSize(QSize(180, 140));
+}
+
+bool Volume3DCanvas::configureHostRenderingDevice() {
+    if (QThread::currentThread() != thread() || renderer_ || isExposed() || !vulkanInstance() ||
+        !vulkanInstance()->isValid() || vulkanInstance()->apiVersion() < QVersionNumber(1, 1))
+        return false;
+
+    auto* instance = vulkanInstance();
+    auto* functions = instance->functions();
+    std::uint32_t count = 0;
+    if (functions->vkEnumeratePhysicalDevices(instance->vkInstance(), &count, nullptr) != VK_SUCCESS || !count)
+        return false;
+    QList<VkPhysicalDevice> devices;
+    devices.resize(count);
+    if (functions->vkEnumeratePhysicalDevices(instance->vkInstance(), &count, devices.data()) != VK_SUCCESS ||
+        count != static_cast<std::uint32_t>(availablePhysicalDevices().size()))
+        return false;
+    const auto getFeatures = instanceProc<PFN_vkGetPhysicalDeviceFeatures2>(instance,
+        "vkGetPhysicalDeviceFeatures2");
+    if (!getFeatures)
+        return false;
+
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto physical = devices.at(static_cast<qsizetype>(index));
+        std::uint32_t extensionCount = 0;
+        if (functions->vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr) != VK_SUCCESS ||
+            !extensionCount)
+            continue;
+        QList<VkExtensionProperties> extensions;
+        extensions.resize(extensionCount);
+        if (functions->vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount,
+                                                              extensions.data()) != VK_SUCCESS)
+            continue;
+        const bool hasAddressExtension = std::any_of(extensions.cbegin(), extensions.cend(),
+            [](const VkExtensionProperties& extension) {
+                return std::strcmp(extension.extensionName,
+                                   VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0;
+            });
+        if (!hasAddressExtension)
+            continue;
+
+        VkPhysicalDeviceBufferDeviceAddressFeatures supportedAddress{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        supported.pNext = &supportedAddress;
+        getFeatures(physical, &supported);
+        if (!supportedAddress.bufferDeviceAddress)
+            continue;
+
+        setPhysicalDeviceIndex(static_cast<int>(index));
+        setDeviceExtensions(QByteArrayList{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME});
+        enabledBufferAddressFeatures_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        enabledBufferAddressFeatures_.bufferDeviceAddress = VK_TRUE;
+        setEnabledFeaturesModifier(QVulkanWindow::EnabledFeatures2Modifier([this](VkPhysicalDeviceFeatures2& enabled) {
+            enabled.pNext = &enabledBufferAddressFeatures_;
+        }));
+        setFlags(flags() | QVulkanWindow::PersistentResources);
+        return true;
+    }
+    return false;
 }
 
 Volume3DCanvas::~Volume3DCanvas() {
@@ -1354,17 +1953,53 @@ bool Volume3DCanvas::configureCudaDevice(int ordinal) {
                 return std::strcmp(name, p.extensionName) == 0;
             });
         };
-        if (!has(kExternalMemoryExtension) || !has(kExternalSemaphoreExtension))
+        if (!has(kExternalMemoryExtension) || !has(kExternalSemaphoreExtension) || !has(kBufferDeviceAddressExtension))
             continue;
         setPhysicalDeviceIndex(static_cast<int>(i));
-        setDeviceExtensions({kExternalMemoryExtension, kExternalSemaphoreExtension});
+        QByteArrayList enabledExtensions{kExternalMemoryExtension, kExternalSemaphoreExtension, kBufferDeviceAddressExtension};
+        externalHostMemoryEnabled_ = has(kExternalMemoryHostExtension);
+        if (externalHostMemoryEnabled_) enabledExtensions.append(kExternalMemoryHostExtension);
+        memoryBudgetEnabled_ = has(kMemoryBudgetExtension);
+        if (memoryBudgetEnabled_) enabledExtensions.append(kMemoryBudgetExtension);
+        setDeviceExtensions(enabledExtensions);
+        bufferAddressFeatures_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        const auto queryFeatures = instanceProc<PFN_vkGetPhysicalDeviceFeatures2>(instance,
+            "vkGetPhysicalDeviceFeatures2");
+        if (!queryFeatures) return false;
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features.pNext = &bufferAddressFeatures_;
+        queryFeatures(device, &features);
+        if (!bufferAddressFeatures_.bufferDeviceAddress) return false;
+        enabledBufferAddressFeatures_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        enabledBufferAddressFeatures_.bufferDeviceAddress = VK_TRUE;
+        externalHostProperties_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        if (has(kExternalMemoryHostExtension)) {
+            VkPhysicalDeviceProperties2 externalProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            externalProperties.pNext = &externalHostProperties_;
+            instance->functions()->vkGetPhysicalDeviceProperties2(device, &externalProperties);
+        }
+        setEnabledFeaturesModifier(QVulkanWindow::EnabledFeatures2Modifier([this](VkPhysicalDeviceFeatures2& enabled) {
+            enabled.pNext = &enabledBufferAddressFeatures_;
+        }));
         setFlags(flags() | QVulkanWindow::PersistentResources);
+        cudaDeviceOrdinal_ = ordinal;
         return true;
     }
 #else
     Q_UNUSED(ordinal);
 #endif
     return false;
+}
+
+vg::app::SharedVolumeOutput Volume3DCanvas::createSharedOutput(std::uint64_t byteLength) {
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    if (QThread::currentThread() != thread() || !renderer_ || cudaDeviceOrdinal_ < 0 || !byteLength)
+        return {};
+    return renderer_->createSharedOutput(byteLength);
+#else
+    Q_UNUSED(byteLength);
+    return {};
+#endif
 }
 
 Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(const vg::app::CudaVolume& source,

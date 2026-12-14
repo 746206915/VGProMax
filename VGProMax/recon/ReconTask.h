@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <span>
 #include <string>
@@ -91,20 +92,27 @@ public:
     // Copies projections (and optional lightImage) before returning.
     bool Start(const ReconParam& param, const std::vector<uint16_t>& projections, bool useCuda);
     bool Start(const ReconParam& param, const std::vector<uint16_t>& projections, ReconBackend backend);
+    bool SetFilterType(ReconFilterType filterType, bool enableParkerWeighting = false);
     // Retains the projection owner, not a copy of the pixels. Copies lightImage.
     bool StartWithHostOutput(const ReconParam& param, ProjectionInput projections,
                              ReconBackend backend, OutputAllocator allocateOutput);
     // Formal display path: Host allocator for the CPU backend, resident ownership for CUDA.
+    // A deferred CUDA output is reserved from the acknowledged backend-selection
+    // callback, allowing the session workspace to claim VRAM first.
     bool StartForDisplay(const ReconParam& param, ProjectionInput projections,
                          ReconBackend backend, OutputAllocator allocateHostOutput,
                          SelectionCallback onSelected = {},
-                         bool convertFloat32DeviceOutputToUInt16 = false);
+                         bool convertFloat32DeviceOutputToUInt16 = false,
+                         vg::app::SharedVolumeOutput sharedOutput = {},
+                         bool deferSharedOutput = false);
     bool StartIterative(const ReconParam& param, ProjectionInput projections,
                         ReconBackend backend, const IterReconOptions& options,
-                        OutputAllocator allocateHostOutput, SelectionCallback onSelected = {});
+                        OutputAllocator allocateHostOutput, SelectionCallback onSelected = {},
+                        vg::app::SharedVolumeOutput sharedOutput = {}, bool deferSharedOutput = false);
     static vg::app::VolumeGeometry DescribeOutputGeometry(const ReconParam& param) noexcept;
     void Cancel();
     void CancelAndWait();
+    bool SetSharedOutput(vg::app::SharedVolumeOutput output);
     void AcknowledgeSelection();
     bool IsRunning() const;
     bool TakeResult(Result* result);
@@ -115,7 +123,9 @@ private:
                    bool copyProjections, ReconBackend backend, OutputAllocator allocateOutput,
                    bool keepCudaResident = false, SelectionCallback onSelected = {},
                    bool convertFloat32DeviceOutputToUInt16 = false,
-                   const IterReconOptions* iterativeOptions = nullptr);
+                   const IterReconOptions* iterativeOptions = nullptr,
+                   vg::app::SharedVolumeOutput sharedOutput = {},
+                   bool deferSharedOutput = false);
     bool IsCancellationRequested() const;
     void ReleaseInputs();
     ReconResult CopyResult(ReconHandle handle, std::size_t voxelCount, Result& result);
@@ -129,10 +139,17 @@ private:
     std::condition_variable selectionGate_;
     std::thread worker_;
     ReconParam param_{};
+    ReconFilterType filterType_ = RECON_FILTER_RAMP;
+    bool enableParkerWeighting_ = false;
+    ReconFilterType activeFilterType_ = RECON_FILTER_RAMP;
+    bool activeParkerWeighting_ = false;
     ProjectionInput projections_;
     std::vector<uint16_t> lightImage_;
     OutputAllocator allocateOutput_;
     SelectionCallback onSelected_;
+    vg::app::SharedVolumeOutput sharedOutput_;
+    bool sharedOutputRequired_ = false;
+    std::size_t sharedOutputBytes_ = 0;
     bool keepCudaResident_ = false;
     bool convertFloat32DeviceOutputToUInt16_ = false;
     ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;

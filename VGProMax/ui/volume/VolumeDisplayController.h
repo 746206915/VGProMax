@@ -7,6 +7,7 @@
 #include <QObject>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <QString>
 
@@ -36,6 +37,7 @@ public:
     bool installCuda(app::CudaVolume candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference,
                      MprWorkspaceController::BodyRotation gridRotation);
+    app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength, QString& error);
     bool retire(MprWorkspaceController& mpr, QString& error);
 
     void stopForShutdown() noexcept;

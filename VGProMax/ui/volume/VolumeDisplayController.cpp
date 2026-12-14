@@ -114,6 +114,20 @@ QString VolumeDisplayController::sourceDirectory() const {
     return info.isAbsolute() ? info.absolutePath() : QString{};
 }
 
+app::SharedVolumeOutput VolumeDisplayController::createSharedOutput(std::uint64_t byteLength, QString& error) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (shuttingDown_ || hasVolumeLease()) {
+        error = QStringLiteral("旧体数据尚未退役，拒绝分配重建体数据。");
+        return {};
+    }
+    auto output = canvas3D_.createSharedOutput(byteLength);
+    if (!output)
+        error = QStringLiteral("无法创建重建与 MPR/3D 共用的全分辨率缓冲；GPU 和系统内存均不可用。");
+    else
+        error.clear();
+    return output;
+}
+
 bool VolumeDisplayController::installImported(RawVolumeData candidate, MprWorkspaceController& mpr,
                                               QString& error) {
     return installHostVolume(std::move(candidate), mpr, error, HostVolumeSource::Imported, nullptr, std::nullopt);
@@ -184,7 +198,11 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     }
 
     app::AppSliceSession session;
-    if (!session.install(candidate, &error)) return false;
+    if (source->systemMemory) {
+        if (!session.installSharedHost(candidate, &error)) return false;
+    } else if (!session.install(candidate, &error)) {
+        return false;
+    }
     auto prepared = mpr.prepareVolume(source->geometry, session, error, reference, gridRotation);
     if (!prepared) return false;
     const auto& slices = prepared->slices();
@@ -198,6 +216,7 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     const auto bytes = source->byteLength;
     const auto device = source->deviceOrdinal;
     const auto type = source->scalarType;
+    const bool systemMemory = source->systemMemory;
     sliceSession_ = std::move(session);
     cudaVolume_ = std::move(candidate);
     grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(RawScalarType::Float32, planes, range),
@@ -206,9 +225,13 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     // The 3D transfer function is independent of the MPR window.
     const auto [displayLow, displayHigh] = displayEndpoints(range);
     installCuda3D(++cudaVolumeRevision_, displayLow, displayHigh, 25);
-    volumeInfo_.setText(QStringLiteral("CUDA %1 重建体 · %2 MiB · 设备 %3")
-                            .arg(RawScalarTypeName(type)).arg(bytes / (1024 * 1024)).arg(device));
-    qCDebug(displayVolumeLifecycle) << "FDK: resident CUDA volume installed" << device << bytes;
+    volumeInfo_.setText(systemMemory
+        ? QStringLiteral("系统内存共享重建体 · %1 MiB · CUDA 设备 %2")
+              .arg(bytes / (1024 * 1024)).arg(device)
+        : QStringLiteral("CUDA %1 重建体 · %2 MiB · 设备 %3")
+              .arg(RawScalarTypeName(type)).arg(bytes / (1024 * 1024)).arg(device));
+    qCDebug(displayVolumeLifecycle) << "FDK: shared reconstruction volume installed"
+                                    << (systemMemory ? "system memory" : "device memory") << device << bytes;
     return true;
 }
 

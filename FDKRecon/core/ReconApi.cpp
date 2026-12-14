@@ -1,5 +1,6 @@
 #include "ReconApi.h"
 #include "ReconGeometry.h"
+#include "filter/Filter.h"
 #include "../cuda/ReconCudaBatch.h"
 #ifdef FDKRECON_HAS_VULKAN
 #include "../vulkan/ReconVulkanBackprojector.h"
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <cstdint>
 #ifdef _WIN32
 #include <windows.h>
 #include <setupapi.h>
@@ -46,9 +48,13 @@
 #pragma comment(linker, "/EXPORT:Recon_Reset,@14")
 #pragma comment(linker, "/EXPORT:Recon_Run,@15")
 #pragma comment(linker, "/EXPORT:Recon_RequireDeviceOutput,@16")
+#pragma comment(linker, "/EXPORT:Recon_RequireSharedDeviceOutput,@20")
 #pragma comment(linker, "/EXPORT:Recon_ProbeBackend,@17")
 #pragma comment(linker, "/EXPORT:Recon_GetDeviceOutputInfo,@18")
 #pragma comment(linker, "/EXPORT:Recon_ConvertDeviceOutputToUInt16,@19")
+#pragma comment(linker, "/EXPORT:Recon_CreateWithOptions,@21")
+#pragma comment(linker, "/EXPORT:Recon_RequireSharedHostOutput,@22")
+#pragma comment(linker, "/EXPORT:Recon_CreateSharedWithOptions,@23")
 #endif
 
 namespace {
@@ -67,7 +73,8 @@ constexpr const char* kVulkanUnavailable =
 #endif
 
 struct CudaFunctions {
-    decltype(&RSCuda_Create) create=nullptr;
+    using Create = decltype(&RSCuda_Create);
+    Create create=nullptr;
     decltype(&RSCuda_Destroy) destroy=nullptr;
     decltype(&RSCuda_SlabDepth) slabDepth=nullptr;
     decltype(&RSCuda_Begin) begin=nullptr;
@@ -80,6 +87,9 @@ struct CudaFunctions {
     decltype(&RSCuda_Synchronize) synchronize=nullptr;
     decltype(&RSCuda_Read) read=nullptr;
     decltype(&RSCuda_GetOutputPointer) getOutputPointer=nullptr;
+    decltype(&RSCuda_BindOutput) bindOutput=nullptr;
+    decltype(&RSCuda_BindHostOutput) bindHostOutput=nullptr;
+    decltype(&RSCuda_StoreFloat32Slab) storeFloat32Slab=nullptr;
     decltype(&RSCuda_EnableUInt16Output) enableUInt16Output=nullptr;
     decltype(&RSCuda_BeginUInt16WindowPass) beginUInt16WindowPass=nullptr;
     decltype(&RSCuda_BeginUInt16StorePass) beginUInt16StorePass=nullptr;
@@ -99,6 +109,9 @@ struct CudaFunctions {
         batchCapacity=&RSCuda_BatchCapacity;enqueueFrame=&RSCuda_EnqueueFrame;flush=&RSCuda_Flush;
         filter=&RSCuda_Filter;accumulateHost=&RSCuda_AccumulateHost;
         getOutputPointer=&RSCuda_GetOutputPointer;
+        bindOutput=&RSCuda_BindOutput;
+        bindHostOutput=&RSCuda_BindHostOutput;
+        storeFloat32Slab=&RSCuda_StoreFloat32Slab;
         enableUInt16Output=&RSCuda_EnableUInt16Output;
         beginUInt16WindowPass=&RSCuda_BeginUInt16WindowPass;
         beginUInt16StorePass=&RSCuda_BeginUInt16StorePass;
@@ -320,6 +333,9 @@ struct ReconContext {
     std::mutex runMutex;
     // Handle-lifetime state protected by runMutex; reset() does not clear it.
     bool deviceOutputRequired=false,executionStarted=false;
+    bool sharedDeviceOutput=false;
+    bool sharedHostOutput=false;
+    void* sharedOutput=nullptr;
     bool uint16OutputComplete=false;
     bool convertedDeviceUInt16=false;
     bool deviceOutputNeedsReinitialize=false;
@@ -332,14 +348,21 @@ struct ReconContext {
     std::vector<float> hostOutputFloat;
     std::vector<uint16_t> hostOutputU16;
     std::string error;
-    explicit ReconContext(const ReconParam& p,ReconBackend backend):
-        param(p),geom(p),fft(geom.fftLength),kernel(recon::ramp(fft,p.PxSize)),requestedBackend(backend) {
+    explicit ReconContext(const ReconParam& p,ReconBackend backend,const ReconOptions* options,
+        void* sharedOutputBuffer=nullptr,void* hostAddress=nullptr,size_t sharedBytes=0,bool hostMapped=false):
+        param(p),geom(p,options&&options->enableParkerWeighting==1),fft(geom.fftLength),
+        kernel(recon::buildFilter(fft,p.PxSize,static_cast<ReconFilterType>(options?options->filterType:RECON_FILTER_RAMP))),
+        requestedBackend(backend) {
         if (!isValidBackend(backend)) throw std::invalid_argument("invalid reconstruction backend");
         if (backend == RECON_BACKEND_CPU) {
+            if(sharedOutputBuffer)
+                throw BackendUnavailable("shared reconstruction output requires CUDA");
             selectedBackend = RECON_BACKEND_CPU;
             return;
         }
         if (backend == RECON_BACKEND_VULKAN_COMPUTE) {
+            if(sharedOutputBuffer)
+                throw BackendUnavailable("shared reconstruction output requires CUDA");
 #ifdef FDKRECON_HAS_VULKAN
             vulkan = std::make_unique<recon::VulkanBackprojector>(p.deviceId);
             vulkan->configure(p, geom);
@@ -353,22 +376,34 @@ struct ReconContext {
         if (backend == RECON_BACKEND_AUTOMATIC) {
             auto choice=chooseBackend(backend,p.deviceId);
             backendFallbackReason=std::move(choice.reason);
-            if(choice.selected==RECON_BACKEND_CPU){selectedBackend=choice.selected;return;}
+            if(choice.selected==RECON_BACKEND_CPU){
+                if(sharedOutputBuffer)
+                    throw BackendUnavailable("shared reconstruction output requires CUDA");
+                selectedBackend=choice.selected;return;
+            }
         }
-        initializeCuda();
+        initializeCuda(sharedOutputBuffer,hostAddress,sharedBytes,hostMapped);
+        if(sharedOutputBuffer){
+            this->sharedDeviceOutput=true;
+            this->sharedHostOutput=hostMapped;
+            this->sharedOutput=sharedOutputBuffer;
+            this->deviceOutputRequired=true;
+        }
         selectedBackend = RECON_BACKEND_CUDA;
     }
     ~ReconContext(){if(session)cuda.destroy(session);}
 
 private:
-    void initializeCuda() {
+    void initializeCuda(void* sharedOutputBuffer,void* hostAddress,size_t sharedBytes,bool hostMapped) {
         cuda.load();
         cudaKernelReal.resize(fft.n);cudaKernelImag.resize(fft.n);
         for(uint32_t i=0;i<fft.n;++i){cudaKernelReal[i]=kernel[i].real();cudaKernelImag[i]=kernel[i].imag();}
         char message[512]={};
         const int result=cuda.create(param.deviceId,param.ImageWidth,param.ImageHeight,geom.width,geom.height,fft.n,
-            param.Rxn,param.Ryn,param.Rzn,geom.lutCol.data(),geom.lutRow.data(),geom.weight.data(),cudaKernelReal.data(),cudaKernelImag.data(),
+            param.Rxn,param.Ryn,param.Rzn,param.ImageQuantity,geom.lutCol.data(),geom.lutRow.data(),geom.weight.data(),
+            geom.parkerEnabled?geom.parkerWeights.data():nullptr,cudaKernelReal.data(),cudaKernelImag.data(),
             geom.u0,geom.v0,geom.px,geom.py,geom.idealDistance,geom.axisDistance,param.lightImage,
+            sharedOutputBuffer,hostAddress,sharedBytes,param.DataType,hostMapped?1:0,
             &session,message,sizeof(message));
         if(result!=0) {
             if (session) { cuda.destroy(session); session = nullptr; }
@@ -391,7 +426,7 @@ template<class T> T interpolate(const float* image,uint32_t w,uint32_t h,T col,T
     const T bot=image[size_t(r1)*w+c]*(T{1}-fc)+image[size_t(r1)*w+c1]*fc;
     return top*(T{1}-fr)+bot*fr;
 }
-void filterFrame(ReconContext& c,const uint16_t* raw,std::vector<float>& line,std::vector<float>& filtered){
+void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::vector<float>& line,std::vector<float>& filtered){
     auto& p=c.param;auto& g=c.geom;
     recon::parallel(p.ImageHeight,[&](uint32_t lo,uint32_t hi){
         for(size_t i=size_t(lo)*p.ImageWidth;i<size_t(hi)*p.ImageWidth;++i){
@@ -406,7 +441,9 @@ void filterFrame(ReconContext& c,const uint16_t* raw,std::vector<float>& line,st
             for(uint32_t col=0;col<g.width;++col){size_t i=size_t(r)*g.width+col;
                 // The filter remap retains its original precision/rounding.
                 const float sample=static_cast<float>(interpolate<double>(line.data(),p.ImageWidth,p.ImageHeight,g.lutCol[i],g.lutRow[i]));
-                row[col]=float(double(sample)*g.weight[i]);
+                float weighted=float(double(sample)*g.weight[i]);
+                if(g.parkerEnabled)weighted=float(double(weighted)*g.parkerWeights[size_t(frameIndex)*g.width+col]);
+                row[col]=weighted;
             }
             c.fft.run(row.data(),false);for(uint32_t i=0;i<c.fft.n;++i)row[i]*=c.kernel[i];
             c.fft.run(row.data(),true);
@@ -465,7 +502,7 @@ ReconResult checkDeviceOutputPlan(ReconContext& c,uint32_t slab){
     if(!c.deviceOutputRequired)return RECON_SUCCESS;
     if(c.selectedBackend != RECON_BACKEND_CUDA || !c.session)
         return fail(c,RECON_BACKEND_UNAVAILABLE,"device-only output requires a CUDA session; host fallback is disabled");
-    if(c.param.DataType == RECON_DATA_FLOAT32 && slab<c.param.Rzn)
+    if(c.param.DataType == RECON_DATA_FLOAT32 && slab<c.param.Rzn && !c.sharedDeviceOutput)
         return fail(c,RECON_BACKEND_UNAVAILABLE,"device-only output requires the full volume to fit in CUDA memory; host slab assembly is disabled");
     if(c.param.DataType != RECON_DATA_FLOAT32 && c.param.DataType != RECON_DATA_UINT16)
         return fail(c,RECON_INVALID_ARGUMENT,"unsupported device output type");
@@ -511,7 +548,7 @@ ReconResult push(ReconContext& c,const uint16_t* input,unsigned int count){
         const uint16_t* raw=input+size_t(i)*g.rawPixels;
         const auto& coefficients=g.coefficients[c.pushed];
         if(c.selectedBackend != RECON_BACKEND_CUDA){
-            filterFrame(c,raw,c.line,c.filtered);
+            filterFrame(c,raw,c.pushed,c.line,c.filtered);
 #ifdef FDKRECON_HAS_VULKAN
             if(c.vulkan){
                 if(!c.vulkan->accumulate(c.filtered,coefficients,c.cancelled))return checkState(c);
@@ -519,10 +556,10 @@ ReconResult push(ReconContext& c,const uint16_t* input,unsigned int count){
 #endif
             backproject(c,c.filtered.data(),coefficients.data(),c.accum.data());
         }else if(c.accum.empty()){
-            if(c.cuda.frame(c.session,raw,coefficients.data(),message,sizeof(message)))return fail(c,RECON_CUDA_ERROR,message,true);
+            if(c.cuda.frame(c.session,raw,coefficients.data(),c.pushed,message,sizeof(message)))return fail(c,RECON_CUDA_ERROR,message,true);
         }else{
             // 单帧只滤波一次；逐块更新主机 Float32 累加器，不缓存或回放投影。
-            if(c.cuda.filter(c.session,raw,message,sizeof(message)))return fail(c,RECON_CUDA_ERROR,message,true);
+            if(c.cuda.filter(c.session,raw,c.pushed,message,sizeof(message)))return fail(c,RECON_CUDA_ERROR,message,true);
             if(!slab)return fail(c,RECON_CUDA_ERROR,"invalid CUDA slab plan",true);
             for(uint32_t z0=0;z0<p.Rzn;){
                 if(c.cancelled.load())return fail(c,RECON_CANCELLED,"cancelled; call Recon_Reset",true);
@@ -673,7 +710,7 @@ ReconResult runCuda(ReconContext& c,const uint16_t* input,uint32_t slab){
     // Float32 resident mode has one full-volume accumulator. UInt16 resident
     // mode estimates one global automatic window on the first replay pass,
     // then quantizes each replayed slab into the final device allocation.
-    const bool hostSlabs=slab<p.Rzn&&!uint16Resident;
+    const bool hostSlabs=slab<p.Rzn&&!uint16Resident&&!c.sharedDeviceOutput;
     if(hostSlabs){
         std::vector<float>().swap(c.accum);
         c.completedCuda.resize(g.voxels);
@@ -699,7 +736,7 @@ ReconResult runCuda(ReconContext& c,const uint16_t* input,uint32_t slab){
             const uint32_t count=std::min(capacity,p.ImageQuantity-first);
             for(uint32_t k=first;k<first+count;++k){
                 state=checkState(c);if(state!=RECON_SUCCESS)return state;
-                if(c.cuda.enqueueFrame(c.session,input+size_t(k)*g.rawPixels,g.coefficients[k].data(),message,sizeof(message)))
+                if(c.cuda.enqueueFrame(c.session,input+size_t(k)*g.rawPixels,g.coefficients[k].data(),k,message,sizeof(message)))
                     return fail(c,RECON_CUDA_ERROR,message,true);
             }
             state=checkState(c);if(state!=RECON_SUCCESS)return state;
@@ -733,6 +770,9 @@ ReconResult runCuda(ReconContext& c,const uint16_t* input,uint32_t slab){
                          c.uint16WindowHigh,message,sizeof(message)))
                 return fail(c,RECON_CUDA_ERROR,message,true);
         }
+        if(c.sharedDeviceOutput&&p.DataType==RECON_DATA_FLOAT32&&
+           c.cuda.storeFloat32Slab(c.session,g.scale,size_t(z0)*size_t(p.Rxn)*p.Ryn,message,sizeof(message)))
+            return fail(c,RECON_CUDA_ERROR,message,true);
         z0+=depth;
       }
       if(uint16Resident&&pass==0){
@@ -751,7 +791,7 @@ ReconResult runCuda(ReconContext& c,const uint16_t* input,uint32_t slab){
 ReconResult run(ReconContext& c,const uint16_t* input){
     if(!input)return fail(c,RECON_INVALID_ARGUMENT,"projections is null");
     reset(c,false);
-    if(c.deviceOutputRequired&&(c.param.DataType==RECON_DATA_UINT16||c.deviceOutputNeedsReinitialize)){
+    if(c.deviceOutputRequired&&(c.param.DataType==RECON_DATA_UINT16||c.deviceOutputNeedsReinitialize||c.sharedDeviceOutput)){
         char message[512]={};
         if(c.cuda.reinitialize(c.session,message,sizeof(message)))
             return fail(c,RECON_CUDA_ERROR,message,true);
@@ -773,12 +813,24 @@ ReconResult getDeviceOutput(ReconContext& context,const void** output){
         return fail(context,RECON_INVALID_ARGUMENT,"device output is available only for the CUDA backend");
     if(context.param.DataType!=RECON_DATA_FLOAT32&&context.param.DataType!=RECON_DATA_UINT16)
         return fail(context,RECON_INVALID_ARGUMENT,"device output supports Float32 or UInt16");
+    auto state=checkState(context);
+    if(state!=RECON_SUCCESS)return state;
+    if(context.sharedDeviceOutput){
+        if(!context.initialized||context.pushed!=context.param.ImageQuantity)
+            return fail(context,RECON_INVALID_ARGUMENT,"complete reconstruction is not available");
+        if(context.param.DataType==RECON_DATA_UINT16){
+            char message[512]={};
+            const void* ignored=nullptr;
+            if(context.cuda.getUInt16OutputPointer(context.session,&ignored,message,sizeof(message)))
+                return fail(context,RECON_CUDA_ERROR,message);
+        }
+        *output=context.sharedOutput;
+        return RECON_SUCCESS;
+    }
     if(context.deviceOutputRequired&&!context.deviceOutputNeedsReinitialize){
         const auto plan=checkDeviceOutputPlan(context,plannedSlabDepth(context));
         if(plan!=RECON_SUCCESS)return plan;
     }
-    auto state=checkState(context);
-    if(state!=RECON_SUCCESS)return state;
     if(!context.initialized||context.pushed!=context.param.ImageQuantity)
         return fail(context,RECON_INVALID_ARGUMENT,"complete reconstruction is not available");
     if(context.deviceOutputNeedsReinitialize&&!context.convertedDeviceUInt16)
@@ -789,7 +841,7 @@ ReconResult getDeviceOutput(ReconContext& context,const void** output){
     const void* deviceOutput=nullptr;
     const int result=context.convertedDeviceUInt16
         ? context.cuda.getConvertedUInt16OutputPointer(context.session,&deviceOutput,message,sizeof(message))
-        : context.param.DataType==RECON_DATA_UINT16
+            : context.param.DataType==RECON_DATA_UINT16
             ? context.cuda.getUInt16OutputPointer(context.session,&deviceOutput,message,sizeof(message))
             : context.cuda.getOutputPointer(context.session,context.geom.scale,&deviceOutput,message,sizeof(message));
     if(result)return fail(context,RECON_CUDA_ERROR,message);
@@ -821,10 +873,54 @@ ReconResult RECON_CALL Recon_Create(const ReconParam* p,bool cuda,ReconHandle* o
     return Recon_CreateWithBackend(p,cuda?RECON_BACKEND_CUDA:RECON_BACKEND_CPU,out);
 }
 ReconResult RECON_CALL Recon_CreateWithBackend(const ReconParam* p,ReconBackend backend,ReconHandle* out){
+    return Recon_CreateWithOptions(p,backend,nullptr,out);
+}
+ReconResult RECON_CALL Recon_CreateWithOptions(const ReconParam* p,ReconBackend backend,
+                                               const ReconOptions* options,ReconHandle* out){
     createError.clear();if(out)*out=nullptr;
     if(!p||!out){createError="param/outHandle is null";return RECON_INVALID_ARGUMENT;}
     if (!isValidBackend(backend)) { createError="invalid reconstruction backend"; return RECON_INVALID_ARGUMENT; }
-    try{*out=new ReconContext(*p,backend);return RECON_SUCCESS;}
+    try{
+        if(options&&(options->enableParkerWeighting<0||options->enableParkerWeighting>1))
+            throw std::invalid_argument("Parker weighting must be 0 or 1");
+        const int filterType=options?options->filterType:RECON_FILTER_RAMP;
+        if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK)
+            throw std::invalid_argument("invalid FDK filter type");
+        *out=new ReconContext(*p,backend,options);
+        return RECON_SUCCESS;
+    }
+    catch(const std::invalid_argument& e){createError=e.what();return RECON_INVALID_ARGUMENT;}
+#ifdef FDKRECON_HAS_VULKAN
+    catch(const recon::VulkanFailure& e){createError=boundedUtf8(e.what(),1023);return e.result;}
+#endif
+    catch(const std::bad_alloc&){createError="allocation failed during Create";return RECON_OUT_OF_MEMORY;}
+    catch(const BackendUnavailable& e){createError=e.what();return RECON_BACKEND_UNAVAILABLE;}
+    catch(const CudaBackendFailure& e){createError=e.what();return backend==RECON_BACKEND_AUTOMATIC?RECON_CUDA_ERROR:RECON_BACKEND_UNAVAILABLE;}
+    catch(const std::exception& e){createError=e.what();return backend==RECON_BACKEND_CUDA?RECON_CUDA_ERROR:RECON_INTERNAL_ERROR;}
+    catch(...){createError="unknown Create failure";return RECON_INTERNAL_ERROR;}
+}
+ReconResult RECON_CALL Recon_CreateSharedWithOptions(const ReconParam* p,ReconBackend backend,
+    const ReconOptions* options,void* output,void* hostAddress,size_t byteLength,bool hostMapped,
+    ReconHandle* out){
+    if(out)*out=nullptr;
+    createError.clear();
+    if(!p||!out||!output||!byteLength||hostMapped!=static_cast<bool>(hostAddress)){
+        createError="invalid shared reconstruction output arguments";
+        return RECON_INVALID_ARGUMENT;
+    }
+    if(!isValidBackend(backend)){
+        createError="invalid reconstruction backend";
+        return RECON_INVALID_ARGUMENT;
+    }
+    try{
+        if(options&&(options->enableParkerWeighting<0||options->enableParkerWeighting>1))
+            throw std::invalid_argument("Parker weighting must be 0 or 1");
+        const int filterType=options?options->filterType:RECON_FILTER_RAMP;
+        if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK)
+            throw std::invalid_argument("invalid FDK filter type");
+        *out=new ReconContext(*p,backend,options,output,hostAddress,byteLength,hostMapped);
+        return RECON_SUCCESS;
+    }
     catch(const std::invalid_argument& e){createError=e.what();return RECON_INVALID_ARGUMENT;}
 #ifdef FDKRECON_HAS_VULKAN
     catch(const recon::VulkanFailure& e){createError=boundedUtf8(e.what(),1023);return e.result;}
@@ -879,6 +975,56 @@ ReconResult RECON_CALL Recon_RequireDeviceOutput(ReconHandle c){
         return checkDeviceOutputPlan(context,plannedSlabDepth(context));
     });
 }
+ReconResult RECON_CALL Recon_RequireSharedDeviceOutput(ReconHandle c,void* output,size_t byteLength){
+    return operate(c,[&](ReconContext& context){
+        if(context.executionStarted)
+            return fail(context,RECON_INVALID_ARGUMENT,"bind shared output before the first Recon_Run or Recon_PushProjections");
+        if(context.sharedDeviceOutput)
+            return fail(context,RECON_INVALID_ARGUMENT,"shared output has already been bound to this handle");
+        if(!output||context.selectedBackend!=RECON_BACKEND_CUDA||!context.session)
+            return fail(context,RECON_BACKEND_UNAVAILABLE,"shared output requires a CUDA backend and a valid device buffer");
+        const size_t scalarBytes=context.param.DataType==RECON_DATA_UINT16?sizeof(uint16_t):
+            context.param.DataType==RECON_DATA_FLOAT32?sizeof(float):0;
+        if(!scalarBytes||context.geom.voxels>SIZE_MAX/scalarBytes||
+           byteLength!=context.geom.voxels*scalarBytes||
+           reinterpret_cast<std::uintptr_t>(output)%scalarBytes)
+            return fail(context,RECON_INVALID_ARGUMENT,"shared output byte length or alignment does not match the reconstruction volume");
+        char message[512]={};
+        if(context.cuda.bindOutput(context.session,output,byteLength,context.param.DataType,message,sizeof(message)))
+            return fail(context,RECON_CUDA_ERROR,message);
+        context.sharedDeviceOutput=true;
+        context.sharedOutput=output;
+        context.deviceOutputRequired=true;
+        return checkDeviceOutputPlan(context,plannedSlabDepth(context));
+    });
+}
+ReconResult RECON_CALL Recon_RequireSharedHostOutput(ReconHandle c,void* hostAddress,
+    void* deviceAlias,size_t byteLength){
+    return operate(c,[&](ReconContext& context){
+        if(context.executionStarted)
+            return fail(context,RECON_INVALID_ARGUMENT,"bind shared host output before the first Recon_Run or Recon_PushProjections");
+        if(context.sharedDeviceOutput||context.sharedHostOutput)
+            return fail(context,RECON_INVALID_ARGUMENT,"shared output has already been bound to this handle");
+        if(!hostAddress||!deviceAlias||context.selectedBackend!=RECON_BACKEND_CUDA||!context.session)
+            return fail(context,RECON_BACKEND_UNAVAILABLE,"shared host output requires a CUDA backend and a valid device mapping");
+        const size_t scalarBytes=context.param.DataType==RECON_DATA_UINT16?sizeof(uint16_t):
+            context.param.DataType==RECON_DATA_FLOAT32?sizeof(float):0;
+        if(!scalarBytes||context.geom.voxels>SIZE_MAX/scalarBytes||
+           byteLength!=context.geom.voxels*scalarBytes||
+           reinterpret_cast<std::uintptr_t>(deviceAlias)%scalarBytes||
+           reinterpret_cast<std::uintptr_t>(hostAddress)%scalarBytes)
+            return fail(context,RECON_INVALID_ARGUMENT,"shared host output byte length or alignment does not match the reconstruction volume");
+        char message[512]={};
+        if(context.cuda.bindHostOutput(context.session,hostAddress,deviceAlias,byteLength,
+                                       context.param.DataType,message,sizeof(message)))
+            return fail(context,RECON_CUDA_ERROR,message);
+        context.sharedHostOutput=true;
+        context.sharedDeviceOutput=true;
+        context.sharedOutput=deviceAlias;
+        context.deviceOutputRequired=true;
+        return checkDeviceOutputPlan(context,plannedSlabDepth(context));
+    });
+}
 ReconResult RECON_CALL Recon_Run(ReconHandle c,const uint16_t* input){
     return operate(c,[&](ReconContext& context){context.executionStarted=true;return run(context,input);});
 }
@@ -914,6 +1060,8 @@ ReconResult RECON_CALL Recon_GetDeviceOutputInfo(ReconHandle c,const void** outp
 }
 ReconResult RECON_CALL Recon_ConvertDeviceOutputToUInt16(ReconHandle c){
     return operate(c,[](ReconContext& context){
+        if(context.sharedDeviceOutput)
+            return fail(context,RECON_INVALID_ARGUMENT,"shared output type is fixed when Recon_RequireSharedDeviceOutput is called");
         if(!context.deviceOutputRequired||context.selectedBackend!=RECON_BACKEND_CUDA||!context.session)
             return fail(context,RECON_BACKEND_UNAVAILABLE,"UInt16 device conversion requires CUDA device-only output");
         if(context.param.DataType!=RECON_DATA_FLOAT32)

@@ -1,5 +1,19 @@
 # VGProMax 项目计划
 
+### 2026-12-14：重建与 MPR/3D 单份体数据共享
+
+- CUDA FDK 直接将全分辨率 Float32/UInt16 输出写入 Vulkan 创建的共享缓冲；共享缓冲先于 FDK session 工作区分配，按设备显存预算和分配结果优先使用设备本地内存，失败时尝试 CUDA 可映射、Vulkan 可导入的系统内存。设备 Float32 以共享缓冲作为累加卷并原位定标，仅在单次 CUDA launch 的 Z 体素上限要求时分 slab；系统内存 Float32 回退使用有界 CUDA slab 后写回同一缓冲；UInt16 按可用显存规划小于全体深度的 Float32 slab 转换至共享结果。MPR 直接借用相同 CUDA/Host 地址，3D 视图通过 Vulkan buffer device address 采样相同缓冲，并以跨 API semaphore 交接读写所有权。
+- 迭代重建也接入共享输出：Float32 模式直接把 canonical buffer 作为 CUDA 求解卷，UInt16 模式用迭代所需 Float32 CUDA 工作卷做全局 P99.9 窗转换后写入 canonical UInt16 缓冲。迭代算法的归一化、修正等工作数组仍占额外显存。系统内存回退依赖设备支持外部 Host 导入与 CUDA 映射；不支持或分配失败时明确报错，不退回整卷显示副本。
+- 共享输出分配在资源析构期增加 Vulkan 异常清理。文档补充体素载荷大小与系统内存访问性能限制。
+- 验证：`VGProMax.slnx` Debug CUDA+Vulkan 整包构建成功；CUDA 开启、Vulkan 关闭的 Debug 整包构建成功；`scripts/Test-ModuleBoundaries.ps1` 与 `git diff --check` 通过。RTX 5060 上另以短时临时烟测执行了 8³ FDK Float32/UInt16 重建，覆盖 `cudaMalloc` 和 CUDA 映射主机缓冲，再分别创建 CUDA/CPU `VolumeSlice` 会话并成功提取 XY 切片；输出类型、地址、字节数与有限非零样本均检查通过。该烟测不是生产 Qt/Vulkan 3D 流程，真实 Vulkan 导入、受控显存不足触发系统内存后备及大体性能仍待验收。
+
+### 2026-12-13：VolumeSlice CPU/CUDA/Vulkan FP32 几何
+
+- `VolumeSlice` 的 CPU、CUDA 和 Vulkan Compute 提片统一改用 FP32 坐标几何；厚层 Mean 使用补偿 FP32 累加。通用 `MprCore` 的双精度实现保持不变。Vulkan shader 不再含 Float64 SPIR-V capability，也不再枚举或启用 `shaderFloat64`。
+- 验证：CUDA + Vulkan `Release|x64` DLL 构建成功，SPIR-V 通过 `spirv-val` 且无 Float64 类型。RTX 5060 上以 `5000×128×64 UInt16` 合成体、`512×512` 输出比较旧 FP64 DLL 与新 FP32 DLL；典型中心单层 CPU/CUDA/Vulkan 端到端中位数分别约 `8.2/1.0/1.6 ms`，约快 `1.08/1.17/1.09×`；中心 64 层 Mean 约 `472.7/2.5/2.5 ms`，约快 `1.25/4.43/4.87×`。测试仅为合成样本，不代表生产数据或设备矩阵。
+- 典型中心测试中，FP32 对 FP64 的 Float32 输出最大绝对差为单层 `0.0117`、64 层 Mean `0.0039`、64 层 Maximum `0.0117`；UInt16 最大差均为 `1` 级。测试的 CPU 与 CUDA 输出逐像素一致，Vulkan 与它们存在小幅 Float32 舍入差异。
+- **边界风险：**额外近边界 slab 测试观察到一个采样点被 FP32 舍入到体数据范围内／外，Mean 输出最大差约 `679` 个灰度单位；体外值按 `0` 参与归约，因此边界附近不能沿用中心测试的 `0.0117` 误差预期。生产端对照尚未验证，发布前应重点验收贴边切片和厚层视图。
+
 ### 2026-12-11：Qt Vulkan 呈现候选运行库验证
 
 - Qt 6.12.1 `QVulkanWindow` 候选补丁运行库已打入独立 QA 包并完成包内模块矩阵。Intel UHD 770 同队列、RTX 4060 Laptop 同队列及分离队列，各覆盖 1× 与 4× MSAA。六组均完成 80 帧、交换链缩放和两次抓帧，`VUID-vkQueueSubmit-pSignalSemaphores-00067`、WAR、WAW 及验证错误均为 0。相同配置的 Qt 官方运行库对照出现 21–43 条验证错误，并复现 `00067`。
@@ -168,7 +182,7 @@ if ($LASTEXITCODE -ne 0) {
 4. **（默认包安全可复现范围通过，真实故障待验）扩大真实 3D 体绘制覆盖。** 默认 Release 主窗已实测 Host Float32 从方向深度小体到 `320×240×192` 大体的 3D 出图、替换、缩窗、取消清空与恢复。已核对 Vulkan 图像及 staging 的实际分配和释放，验证超限 extent 在 3D 分配前拒绝，并补齐 `129×97×65 Float32` CUDA 重建驻留体的 RTX 3D 出图与退役。真实 OOM 和设备丢失未触发，进程和显卡的驻留峰值及渲染性能未测。详细证据见下节。
 5. **（DLL 及合成主窗验收通过）Vulkan Compute FDK。** 通过 `ReconEnableVulkan=true` 构建显式后端。Intel UHD 770 和 RTX 4060 Laptop 均通过相同参数的 CPU 数值对照、真实 dispatch、并发和取消检查，另有五组故障注入及 RTX 的 CUDA 同参对照。默认 CUDA 配置的完整解决方案在启用和关闭 Vulkan 时均构建成功。两个 Qt 运行时均在主窗强制 Vulkan、完成 `129×97×65 Float32` 合成重建并安装结果。patched Qt 的 Khronos 同步验证无错误，原版 Qt 仍报告呈现同步错误。`Automatic` 的候选为 CUDA 和 CPU。
 6. **执行目标机器完整验收。** 以届时的代码重新执行矩阵，记录机器、GPU/驱动、构建配置和样本，实测导入、预览、MPR、重建、3D 与错误反馈，不以组件专项或烟测代替。
-7. **（独立 DLL 与应用会话验证通过）Vulkan 主机体切片。** 独立 DLL 支持六种导入标量与两种输出。应用已接入后端选择及 CPU 回退，Vulkan 需要支持 `shaderFloat64` 的设备。真实显存压力和生产桌面验证待完成。
+7. **（独立 DLL 与应用会话验证通过）GPU 主机体切片。** 独立 DLL 支持六种导入标量与两种输出，应用已接入后端选择及 CPU 回退。CPU、CUDA 与 Vulkan 切片采样现统一使用 Float32 几何和补偿 Mean 累加；Vulkan 不再依赖 `shaderFloat64`。FP32 修改的样例差异及边界风险记录于 2026-12-13 条目；其他数据、真实显存压力和生产桌面验证仍待完成。
 
 ### 2026-12-10 Vulkan Compute FDK 验收
 

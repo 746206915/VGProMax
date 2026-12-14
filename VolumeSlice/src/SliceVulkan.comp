@@ -11,17 +11,17 @@ layout(set = 0, binding = 1, std430) writeonly buffer Slice {
 } slice;
 
 layout(set = 0, binding = 2, std430) readonly buffer Geometry {
-    dvec4 voxelSpacing;
-    dvec4 axisX;
-    dvec4 axisY;
-    dvec4 axisZ;
-    dvec4 offset;
-    dvec4 axisU;
-    dvec4 axisV;
-    dvec4 normal;
+    vec4 voxelSpacing;
+    vec4 axisX;
+    vec4 axisY;
+    vec4 axisZ;
+    vec4 offset;
+    vec4 axisU;
+    vec4 axisV;
+    vec4 normal;
     uvec4 volumeDimensionsAndSamples;
     uvec4 sliceDimensionsAndTypes;
-    double spacing;
+    float spacing;
 } geometry;
 
 layout(push_constant) uniform Band {
@@ -59,8 +59,8 @@ float at(uvec3 voxel) {
                          : float(bitfieldExtract(word, shift, 16));
 }
 
-double axisIndex(dvec3 position, dvec3 axis, double spacing, double center) {
-    precise double coordinate = ((position.x * axis.x + position.y * axis.y) +
+float axisIndex(vec3 position, vec3 axis, float spacing, float center) {
+    precise float coordinate = ((position.x * axis.x + position.y * axis.y) +
         position.z * axis.z) / spacing + center;
     return coordinate;
 }
@@ -70,17 +70,17 @@ float blend(float left, float right, float fraction) {
     return value;
 }
 
-float sampleVolume(dvec3 point) {
+float sampleVolume(vec3 point) {
     uvec3 last = geometry.volumeDimensionsAndSamples.xyz - uvec3(1u);
-    dvec3 center = dvec3(last) * 0.5lf;
-    dvec3 index = dvec3(
+    vec3 center = vec3(last) * 0.5;
+    vec3 index = vec3(
         axisIndex(point, geometry.axisX.xyz, geometry.voxelSpacing.x, center.x),
         axisIndex(point, geometry.axisY.xyz, geometry.voxelSpacing.y, center.y),
         axisIndex(point, geometry.axisZ.xyz, geometry.voxelSpacing.z, center.z));
-    if (any(lessThan(index, dvec3(0.0lf))) || any(greaterThan(index, dvec3(last)))) return 0.0;
+    if (any(lessThan(index, vec3(0.0))) || any(greaterThan(index, vec3(last)))) return 0.0;
     uvec3 lower = uvec3(index);
     uvec3 upper = min(lower + uvec3(1u), last);
-    vec3 weight = vec3(index - dvec3(lower));
+    vec3 weight = index - vec3(lower);
     float c00 = blend(at(uvec3(lower.x, lower.y, lower.z)), at(uvec3(upper.x, lower.y, lower.z)), weight.x);
     float c10 = blend(at(uvec3(lower.x, upper.y, lower.z)), at(uvec3(upper.x, upper.y, lower.z)), weight.x);
     float c01 = blend(at(uvec3(lower.x, lower.y, upper.z)), at(uvec3(upper.x, lower.y, upper.z)), weight.x);
@@ -99,30 +99,39 @@ float pixel(uint index) {
         col -= remainingColumns;
         ++row;
     }
-    precise double du = (double(col) - double(size.x - 1u) * 0.5lf) * geometry.spacing;
-    precise double dv = (double(row) - double(size.y - 1u) * 0.5lf) * geometry.spacing;
+    precise float du = (float(col) - float(size.x - 1u) * 0.5) * geometry.spacing;
+    precise float dv = (float(row) - float(size.y - 1u) * 0.5) * geometry.spacing;
     uint samples = geometry.volumeDimensionsAndSamples.w;
     if (samples == 1u) {
-        precise dvec3 point = geometry.offset.xyz + du * geometry.axisU.xyz + dv * geometry.axisV.xyz;
+        precise vec3 point = geometry.offset.xyz + du * geometry.axisU.xyz + dv * geometry.axisV.xyz;
         return sampleVolume(point);
     }
 
-    double halfSteps = double(samples - 1u) * 0.5lf;
+    float halfSteps = float(samples - 1u) * 0.5;
     float infinity = uintBitsToFloat(0x7f800000u);
     float result = band.projection == MAXIMUM ? -infinity : infinity;
-    precise double sum = 0.0lf;
+    precise float sum = 0.0;
+    precise float compensation = 0.0;
     for (uint layer = 0u; layer < samples; ++layer) {
-        precise double dn = (double(layer) - halfSteps) * geometry.spacing;
-        precise dvec3 point = (geometry.offset.xyz + dn * geometry.normal.xyz) +
+        precise float dn = (float(layer) - halfSteps) * geometry.spacing;
+        precise vec3 point = (geometry.offset.xyz + dn * geometry.normal.xyz) +
             du * geometry.axisU.xyz + dv * geometry.axisV.xyz;
         float value = sampleVolume(point);
         if (band.projection == MEAN) {
-            sum += double(value);
+            if (!isinf(value) && !isnan(value) && !isinf(sum) && !isnan(sum)) {
+                precise float adjusted = value - compensation;
+                precise float next = sum + adjusted;
+                compensation = (next - sum) - adjusted;
+                sum = next;
+            } else {
+                sum += value;
+                compensation = 0.0;
+            }
         } else if (band.projection == MAXIMUM ? result < value : value < result) {
             result = value;
         }
     }
-    return band.projection == MEAN ? float(sum / double(samples)) : result;
+    return band.projection == MEAN ? sum / float(samples) : result;
 }
 
 uint toUInt16(float value) {

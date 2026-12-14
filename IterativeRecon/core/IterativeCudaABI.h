@@ -42,12 +42,22 @@ enum IterCudaResult {
     ITER_CUDA_BUFFER_TOO_SMALL = 5
 };
 
+enum IterCudaOutputType {
+    ITER_CUDA_OUTPUT_FLOAT32 = 0,
+    ITER_CUDA_OUTPUT_UINT16 = 1
+};
+
 int IterCuda_Run(int deviceId, const IterCudaGeometry* geometry, const IterCudaFrame* frames,
                  const uint16_t* projections, const uint16_t* lightImage,
                  int algorithm, unsigned int iterations, unsigned int subsetCount,
                  float relaxation,
                  const std::atomic<bool>* cancelled, std::atomic<float>* progress,
-                 float* output, char* message, size_t messageCapacity);
+                 float* output, void* sharedOutput, int outputType,
+                 float* outputWindow,
+                 char* message, size_t messageCapacity);
+
+int IterCuda_ValidateSharedOutput(int deviceId, void* sharedOutput, size_t byteLength,
+                                 int outputType, char* message, size_t messageCapacity);
 
 int IterCuda_Probe(int deviceId, char* deviceName, size_t nameCapacity,
                    char* message, size_t messageCapacity);
