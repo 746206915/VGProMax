@@ -137,7 +137,22 @@ bool ReconTask::Start(const ReconParam& param, const std::vector<uint16_t>& proj
 }
 
 bool ReconTask::Start(const ReconParam& param, const std::vector<uint16_t>& projections, ReconBackend backend) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(status_.state==State::Running)return false;
+        filterType_ = RECON_FILTER_RAMP;
+        enableParkerWeighting_=false;
+    }
     return StartImpl(param, {{}, projections}, true, backend, {});
+}
+
+bool ReconTask::SetFilterType(ReconFilterType filterType,bool enableParkerWeighting){
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(status_.state==State::Running)return false;
+    if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK)return false;
+    filterType_=filterType;
+    enableParkerWeighting_=enableParkerWeighting;
+    return true;
 }
 
 bool ReconTask::StartWithHostOutput(const ReconParam& param, ProjectionInput projections,
@@ -147,19 +162,49 @@ bool ReconTask::StartWithHostOutput(const ReconParam& param, ProjectionInput pro
 
 bool ReconTask::StartForDisplay(const ReconParam& param, ProjectionInput projections,
                                 ReconBackend backend, OutputAllocator allocateHostOutput,
-                                SelectionCallback onSelected, bool convertFloat32DeviceOutputToUInt16) {
-    return StartImpl(param, std::move(projections), false, backend, std::move(allocateHostOutput),
-                     true, std::move(onSelected), convertFloat32DeviceOutputToUInt16);
+                                SelectionCallback onSelected, bool convertFloat32DeviceOutputToUInt16,
+                                vg::app::SharedVolumeOutput sharedOutput, bool deferSharedOutput) {
+    auto displayParam = param;
+    if ((sharedOutput || deferSharedOutput) && convertFloat32DeviceOutputToUInt16 &&
+        displayParam.DataType == RECON_DATA_FLOAT32) {
+        displayParam.DataType = RECON_DATA_UINT16;
+        convertFloat32DeviceOutputToUInt16 = false;
+    }
+    return StartImpl(displayParam, std::move(projections), false, backend, std::move(allocateHostOutput),
+                     true, std::move(onSelected), convertFloat32DeviceOutputToUInt16, nullptr,
+                     std::move(sharedOutput), deferSharedOutput);
+}
+
+bool ReconTask::SetSharedOutput(vg::app::SharedVolumeOutput output) {
+    if (!output) return false;
+    std::lock_guard lock(mutex_);
+    if (status_.state != State::Running || !sharedOutputRequired_ || sharedOutput_ ||
+        output.byteLength != sharedOutputBytes_ || output.deviceOrdinal != param_.deviceId ||
+        !output.context || !output.vulkanDeviceAddress || !output.vulkanReadySemaphore ||
+        (output.systemMemory && !output.hostPointer) || !output.waitWritable || !output.signalReady)
+        return false;
+    sharedOutput_ = std::move(output);
+    return true;
 }
 
 bool ReconTask::StartIterative(const ReconParam& param, ProjectionInput projections,
                                ReconBackend backend, const IterReconOptions& options,
-                               OutputAllocator allocateHostOutput, SelectionCallback onSelected) {
+                               OutputAllocator allocateHostOutput, SelectionCallback onSelected,
+                               vg::app::SharedVolumeOutput sharedOutput, bool deferSharedOutput) {
     if ((backend != RECON_BACKEND_AUTOMATIC && backend != RECON_BACKEND_CUDA) ||
-        (param.DataType != RECON_DATA_FLOAT32 && param.DataType != RECON_DATA_UINT16) || !allocateHostOutput)
+        (param.DataType != RECON_DATA_FLOAT32 && param.DataType != RECON_DATA_UINT16) ||
+        (!allocateHostOutput && !sharedOutput && !deferSharedOutput) ||
+        (deferSharedOutput && sharedOutput))
         return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(status_.state==State::Running)return false;
+        filterType_ = RECON_FILTER_RAMP;
+        enableParkerWeighting_=false;
+    }
     const bool started = StartImpl(param, std::move(projections), false, backend,
-                                   std::move(allocateHostOutput), false, std::move(onSelected), false, &options);
+                                   std::move(allocateHostOutput), static_cast<bool>(sharedOutput) || deferSharedOutput,
+                                   std::move(onSelected), false, &options, std::move(sharedOutput), deferSharedOutput);
     return started;
 }
 
@@ -167,7 +212,8 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
                           bool copyProjections, ReconBackend backend,
                           OutputAllocator allocateOutput, bool keepCudaResident, SelectionCallback onSelected,
                           bool convertFloat32DeviceOutputToUInt16,
-                          const IterReconOptions* iterativeOptions) {
+                          const IterReconOptions* iterativeOptions,
+                          vg::app::SharedVolumeOutput sharedOutput, bool deferSharedOutput) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -179,6 +225,11 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
     size_t inputCount = 0;
     size_t outputCount = 0;
     size_t outputBytes = 0;
+    const bool sharedOutputRequested = sharedOutput.devicePointer || sharedOutput.owner || deferSharedOutput ||
+        sharedOutput.hostPointer || sharedOutput.byteLength || sharedOutput.vulkanDeviceAddress || sharedOutput.vulkanReadySemaphore ||
+        sharedOutput.deviceOrdinal >= 0 || sharedOutput.context || sharedOutput.cudaReleaseSemaphoreHandle ||
+        sharedOutput.cudaReadySemaphoreHandle || sharedOutput.systemMemory || sharedOutput.waitWritable ||
+        sharedOutput.signalReady;
     if (!GetElementCounts(param, &inputCount, &outputCount) ||
         !inputCount || inputCount > std::numeric_limits<size_t>::max() / sizeof(uint16_t) ||
         inputCount != projections.pixels.size() || !projections.pixels.data() ||
@@ -186,6 +237,13 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         (!copyProjections && (!projections.owner || projections.owner.use_count() == 0)) || outputCount == 0 ||
         (param.DataType != RECON_DATA_FLOAT32 && param.DataType != RECON_DATA_UINT16) ||
         !CheckedProduct(outputCount, vg::imaging::ScalarTypeSize(ToScalarType(param.DataType)), &outputBytes) ||
+        (deferSharedOutput && (!keepCudaResident || sharedOutput)) ||
+        (sharedOutputRequested && (!keepCudaResident ||
+                                   (sharedOutput && (sharedOutput.byteLength != outputBytes || !sharedOutput.context ||
+                                    sharedOutput.deviceOrdinal != param.deviceId ||
+                                    !sharedOutput.vulkanDeviceAddress || !sharedOutput.vulkanReadySemaphore ||
+                                    (sharedOutput.systemMemory && !sharedOutput.hostPointer) ||
+                                    !sharedOutput.waitWritable || !sharedOutput.signalReady)))) ||
         !IsValidBackend(backend)) {
         std::lock_guard<std::mutex> lock(mutex_);
         SetStartFailure(&status_, &result_, RECON_INVALID_ARGUMENT,
@@ -236,6 +294,9 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         lightImage_ = std::move(lightImageCopy);
         allocateOutput_ = std::move(allocateOutput);
         onSelected_ = std::move(onSelected);
+        sharedOutput_ = std::move(sharedOutput);
+        sharedOutputRequired_ = deferSharedOutput || static_cast<bool>(sharedOutput_);
+        sharedOutputBytes_ = sharedOutputRequired_ ? outputBytes : 0;
         keepCudaResident_ = keepCudaResident;
         convertFloat32DeviceOutputToUInt16_ = convertFloat32DeviceOutputToUInt16;
         iterative_ = iterativeOptions != nullptr;
@@ -243,6 +304,10 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         param_ = param;
         param_.lightImage = lightImage_.empty() ? nullptr : lightImage_.data();
         requestedBackend_ = backend;
+        activeFilterType_ = iterativeOptions ? RECON_FILTER_RAMP : filterType_;
+        activeParkerWeighting_ = iterativeOptions ? false : enableParkerWeighting_;
+        filterType_ = RECON_FILTER_RAMP;
+        enableParkerWeighting_ = false;
         cancelRequested_ = false;
         selectionAcknowledged_ = false;
         handle_ = nullptr;
@@ -336,6 +401,9 @@ void ReconTask::ReleaseInputs() {
     std::vector<uint16_t>().swap(lightImage_);
     allocateOutput_ = {};
     onSelected_ = {};
+    sharedOutput_.reset();
+    sharedOutputRequired_ = false;
+    sharedOutputBytes_ = 0;
 }
 
 ReconResult ReconTask::CopyResult(ReconHandle handle, size_t voxelCount, Result& result) {
@@ -373,9 +441,15 @@ void ReconTask::RunWorker(size_t voxelCount) {
     int completedDataType = param_.DataType;
     Result completedResult;
     std::shared_ptr<ResidentRecon> resident;
+    const bool createShared = sharedOutput_ && requestedBackend_ != RECON_BACKEND_CPU;
     try {
         if (!IsCancellationRequested()) {
-            code = Recon_CreateWithBackend(&param_, requestedBackend_, &created);
+            const ReconOptions options{activeParkerWeighting_?1:0,activeFilterType_};
+            code = createShared
+                ? Recon_CreateSharedWithOptions(&param_, requestedBackend_, &options,
+                    sharedOutput_.devicePointer, sharedOutput_.hostPointer,
+                    static_cast<size_t>(sharedOutput_.byteLength), sharedOutput_.systemMemory, &created)
+                : Recon_CreateWithOptions(&param_, requestedBackend_, &options, &created);
             if (code != RECON_SUCCESS) completedResult.message = CopyApiError(nullptr);
         }
         if (code == RECON_SUCCESS) {
@@ -422,11 +496,27 @@ void ReconTask::RunWorker(size_t voxelCount) {
             }
 
             const bool wantsResident = keepCudaResident_ && completedResult.selectedBackend == RECON_BACKEND_CUDA;
+            const bool hasSharedOutput = wantsResident && static_cast<bool>(sharedOutput_);
+            if (code == RECON_SUCCESS && wantsResident && sharedOutputRequired_ && !hasSharedOutput) {
+                code = RECON_BACKEND_UNAVAILABLE;
+                completedResult.message = "A shared full-resolution output is required for reconstruction display.";
+            } else if (code == RECON_SUCCESS && sharedOutput_ && !hasSharedOutput &&
+                       completedResult.selectedBackend != RECON_BACKEND_CUDA) {
+                sharedOutput_.reset();
+                sharedOutputRequired_ = false;
+            }
             bool convertResidentOutput = wantsResident && convertFloat32DeviceOutputToUInt16_ &&
-                                         param_.DataType == RECON_DATA_FLOAT32;
+                                         param_.DataType == RECON_DATA_FLOAT32 && !hasSharedOutput;
             bool usingNativeUInt16Fallback = false;
             if (code == RECON_SUCCESS && wantsResident) {
-                code = Recon_RequireDeviceOutput(created);
+                code = hasSharedOutput
+                    ? (createShared ? RECON_SUCCESS : sharedOutput_.systemMemory
+                        ? Recon_RequireSharedHostOutput(created, sharedOutput_.hostPointer,
+                                                        sharedOutput_.devicePointer,
+                                                        static_cast<size_t>(sharedOutput_.byteLength))
+                        : Recon_RequireSharedDeviceOutput(created, sharedOutput_.devicePointer,
+                                                          static_cast<size_t>(sharedOutput_.byteLength)))
+                    : Recon_RequireDeviceOutput(created);
                 if (code == RECON_BACKEND_UNAVAILABLE && convertResidentOutput) {
                     const std::string fp32ResidentError = CopyApiError(created);
                     {
@@ -442,7 +532,8 @@ void ReconTask::RunWorker(size_t voxelCount) {
                         created = nullptr;
                         auto nativeParam = param_;
                         nativeParam.DataType = RECON_DATA_UINT16;
-                        code = Recon_CreateWithBackend(&nativeParam, RECON_BACKEND_CUDA, &created);
+                        const ReconOptions fallbackOptions{activeParkerWeighting_?1:0,activeFilterType_};
+                        code = Recon_CreateWithOptions(&nativeParam, RECON_BACKEND_CUDA, &fallbackOptions, &created);
                         if (code != RECON_SUCCESS) {
                             completedResult.message = "Full-volume Float32 residency was unavailable (" +
                                 fp32ResidentError + "). Native UInt16 fallback creation failed: " +
@@ -457,7 +548,13 @@ void ReconTask::RunWorker(size_t voxelCount) {
                             }
                         }
                         if (code == RECON_SUCCESS) {
-                            code = Recon_RequireDeviceOutput(created);
+                            code = sharedOutput_.systemMemory
+                                ? Recon_RequireSharedHostOutput(created, sharedOutput_.hostPointer,
+                                    sharedOutput_.devicePointer, static_cast<size_t>(sharedOutput_.byteLength))
+                                : sharedOutput_
+                                    ? Recon_RequireSharedDeviceOutput(created, sharedOutput_.devicePointer,
+                                        static_cast<size_t>(sharedOutput_.byteLength))
+                                    : Recon_RequireDeviceOutput(created);
                             if (code != RECON_SUCCESS) {
                                 completedResult.message = "Full-volume Float32 residency was unavailable (" +
                                     fp32ResidentError + "). Native UInt16 fallback could not reserve its output: " +
@@ -466,6 +563,18 @@ void ReconTask::RunWorker(size_t voxelCount) {
                         }
                         convertResidentOutput = false;
                     }
+                }
+            }
+            if (code == RECON_SUCCESS && hasSharedOutput) {
+                bool writable = false;
+                try {
+                    writable = sharedOutput_.waitWritable && sharedOutput_.waitWritable();
+                } catch (...) {
+                    writable = false;
+                }
+                if (!writable) {
+                    code = RECON_CUDA_ERROR;
+                    completedResult.message = "Unable to wait for shared reconstruction output ownership.";
                 }
             }
             if (code == RECON_SUCCESS) code = IsCancellationRequested() ? RECON_CANCELLED : Recon_Run(created, projections_.pixels.data());
@@ -503,9 +612,34 @@ void ReconTask::RunWorker(size_t voxelCount) {
                     view.scalarType = ToScalarType(static_cast<int>(outputType));
                     view.deviceAddress = reinterpret_cast<std::uintptr_t>(output);
                     view.byteLength = outputByteLength;
-                    if (!view.deviceAddress || !ReadCudaIdentity(view, completedResult.cudaDeviceOrdinal)) {
+                    if (hasSharedOutput) {
+                        view.vulkanDeviceAddress = sharedOutput_.vulkanDeviceAddress;
+                        view.vulkanReadySemaphore = sharedOutput_.vulkanReadySemaphore;
+                        view.hostAddress = reinterpret_cast<std::uintptr_t>(sharedOutput_.hostPointer);
+                        view.systemMemory = sharedOutput_.systemMemory;
+                        view.deviceOrdinal = sharedOutput_.deviceOrdinal;
+                        view.context = sharedOutput_.context;
+                        view.sharedStorage = sharedOutput_.owner;
+                    }
+                    if (!view.deviceAddress ||
+                        (hasSharedOutput && (!view.vulkanDeviceAddress || !view.vulkanReadySemaphore)) ||
+                        (hasSharedOutput
+                            ? (view.deviceAddress != reinterpret_cast<std::uintptr_t>(sharedOutput_.devicePointer) ||
+                               view.deviceOrdinal != completedResult.cudaDeviceOrdinal || !view.context)
+                            : !ReadCudaIdentity(view, completedResult.cudaDeviceOrdinal))) {
                         code = RECON_CUDA_ERROR;
                         completedResult.message = "Cannot verify the CUDA result allocation, device, and context.";
+                    } else if (hasSharedOutput) {
+                        bool ready = false;
+                        try {
+                            ready = sharedOutput_.signalReady && sharedOutput_.signalReady();
+                        } catch (...) {
+                            ready = false;
+                        }
+                        if (!ready) {
+                            code = RECON_CUDA_ERROR;
+                            completedResult.message = "Unable to signal shared reconstruction output readiness.";
+                        }
                     }
                 }
             } else if (code == RECON_SUCCESS) {
@@ -532,8 +666,13 @@ void ReconTask::RunWorker(size_t voxelCount) {
         }
         progress = Recon_GetProgress(created);
         if (code == RECON_SUCCESS && resident) {
-            resident->handle = std::exchange(created, nullptr);
-            resident->lightImage.swap(lightImage_);
+            if (resident->view.sharedStorage) {
+                Recon_Destroy(created);
+                created = nullptr;
+            } else {
+                resident->handle = std::exchange(created, nullptr);
+                resident->lightImage.swap(lightImage_);
+            }
             completedResult.cudaVolume = vg::app::CudaVolume(
                 std::shared_ptr<const vg::app::CudaVolumeView>(resident, &resident->view));
         } else {
@@ -583,7 +722,8 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
     Result completed;
     try {
         ReconParam param = param_;
-        param.DataType = RECON_DATA_FLOAT32;
+        const bool sharedOutputRequired = sharedOutputRequired_;
+        if (!sharedOutputRequired) param.DataType = RECON_DATA_FLOAT32;
         if (!IsCancellationRequested())
             code = IterRecon_Create(&param, &iterativeOptions_, &created);
         if (code == ITER_RECON_SUCCESS) {
@@ -612,7 +752,7 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
                 selectionGate_.wait(lock, [this] { return selectionAcknowledged_ || cancelRequested_; });
                 if (cancelRequested_) code = ITER_RECON_CANCELLED;
             }
-            if (code == ITER_RECON_SUCCESS)
+            if (code == ITER_RECON_SUCCESS && !sharedOutputRequired)
                 code = IterRecon_Run(created, projections_.pixels.data());
             if (code == ITER_RECON_SUCCESS && !IsCancellationRequested()) {
                 const auto outputScalarType = ToScalarType(param_.DataType);
@@ -620,21 +760,87 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
                 if (!bytesPerVoxel || voxelCount > std::numeric_limits<size_t>::max() / bytesPerVoxel)
                     throw std::invalid_argument("iterative output size overflows addressable storage");
                 const size_t byteCount = voxelCount * bytesPerVoxel;
-                auto output = allocateOutput_ ? allocateOutput_(byteCount) : WritableOutput{};
-                if (!output.owner || !output.data || output.byteCount != byteCount ||
-                    reinterpret_cast<std::uintptr_t>(output.data) %
-                        (param_.DataType == RECON_DATA_UINT16 ? alignof(uint16_t) : alignof(float)) != 0) {
-                    code = ITER_RECON_INVALID_ARGUMENT;
-                    completed.message = "invalid host iterative reconstruction output storage";
+                if (sharedOutputRequired) {
+                    if (!sharedOutput_ || sharedOutput_.byteLength != byteCount) {
+                        code = ITER_RECON_BACKEND_UNAVAILABLE;
+                        completed.message = "A shared full-resolution output is required for iterative reconstruction.";
+                    } else {
+                        code = IterRecon_RequireSharedOutput(created, sharedOutput_.devicePointer,
+                            static_cast<size_t>(sharedOutput_.byteLength));
+                        if (code == ITER_RECON_SUCCESS) {
+                            bool writable = false;
+                            try {
+                                writable = sharedOutput_.waitWritable && sharedOutput_.waitWritable();
+                            } catch (...) {
+                                writable = false;
+                            }
+                            if (!writable) {
+                                code = ITER_RECON_CUDA_ERROR;
+                                completed.message = "Unable to wait for shared iterative output ownership.";
+                            } else if (IsCancellationRequested()) {
+                                code = ITER_RECON_CANCELLED;
+                            } else {
+                                code = IterRecon_Run(created, projections_.pixels.data());
+                            }
+                        }
+                        if (code == ITER_RECON_SUCCESS && !IsCancellationRequested()) {
+                            auto resident = std::make_shared<ResidentRecon>();
+                            auto& view = resident->view;
+                            view.geometry = DescribeOutputGeometry(param_);
+                            view.scalarType = outputScalarType;
+                            view.deviceAddress = reinterpret_cast<std::uintptr_t>(sharedOutput_.devicePointer);
+                            view.hostAddress = reinterpret_cast<std::uintptr_t>(sharedOutput_.hostPointer);
+                            view.vulkanDeviceAddress = sharedOutput_.vulkanDeviceAddress;
+                            view.vulkanReadySemaphore = sharedOutput_.vulkanReadySemaphore;
+                            view.byteLength = sharedOutput_.byteLength;
+                            view.deviceOrdinal = sharedOutput_.deviceOrdinal;
+                            view.systemMemory = sharedOutput_.systemMemory;
+                            view.context = sharedOutput_.context;
+                            view.sharedStorage = sharedOutput_.owner;
+                            if (!view.deviceAddress || !view.vulkanDeviceAddress || !view.vulkanReadySemaphore ||
+                                view.deviceOrdinal != param_.deviceId || !view.context) {
+                                code = ITER_RECON_CUDA_ERROR;
+                                completed.message = "Cannot verify the shared iterative output allocation.";
+                            } else {
+                                bool ready = false;
+                                try {
+                                    ready = sharedOutput_.signalReady && sharedOutput_.signalReady();
+                                } catch (...) {
+                                    ready = false;
+                                }
+                                if (!ready) {
+                                    code = ITER_RECON_CUDA_ERROR;
+                                    completed.message = "Unable to signal shared iterative output readiness.";
+                                } else {
+                                    completed.cudaVolume = vg::app::CudaVolume(
+                                        std::shared_ptr<const vg::app::CudaVolumeView>(resident, &view));
+                                    if (param_.DataType == RECON_DATA_UINT16) {
+                                        const char* window = IterRecon_GetLastError(created);
+                                        completed.message = window ? window : "UInt16 automatic window applied by iterative reconstruction.";
+                                    }
+                                }
+                            }
+                        } else if (IsCancellationRequested()) {
+                            code = ITER_RECON_CANCELLED;
+                        }
+                    }
                 } else {
-                    code = param_.DataType == RECON_DATA_UINT16
-                        ? IterRecon_CopyOutputUInt16(created, static_cast<uint16_t*>(output.data), voxelCount)
-                        : IterRecon_CopyOutput(created, static_cast<float*>(output.data), voxelCount);
-                    if (code == ITER_RECON_SUCCESS) {
-                        completed.hostOutput = std::move(output.owner);
-                        completed.hostOutputBytes = byteCount;
-                        if (param_.DataType == RECON_DATA_UINT16)
-                            completed.message = "UInt16 automatic window applied by iterative reconstruction.";
+                    auto output = allocateOutput_ ? allocateOutput_(byteCount) : WritableOutput{};
+                    if (!output.owner || !output.data || output.byteCount != byteCount ||
+                        reinterpret_cast<std::uintptr_t>(output.data) %
+                            (param_.DataType == RECON_DATA_UINT16 ? alignof(uint16_t) : alignof(float)) != 0) {
+                        code = ITER_RECON_INVALID_ARGUMENT;
+                        completed.message = "invalid host iterative reconstruction output storage";
+                    } else {
+                        code = param_.DataType == RECON_DATA_UINT16
+                            ? IterRecon_CopyOutputUInt16(created, static_cast<uint16_t*>(output.data), voxelCount)
+                            : IterRecon_CopyOutput(created, static_cast<float*>(output.data), voxelCount);
+                        if (code == ITER_RECON_SUCCESS) {
+                            completed.hostOutput = std::move(output.owner);
+                            completed.hostOutputBytes = byteCount;
+                            if (param_.DataType == RECON_DATA_UINT16)
+                                completed.message = "UInt16 automatic window applied by iterative reconstruction.";
+                        }
                     }
                 }
             } else if (IsCancellationRequested()) {
@@ -678,6 +884,7 @@ void ReconTask::RunIterativeWorker(size_t voxelCount) {
         if (code != ITER_RECON_SUCCESS) {
             completed.hostOutput.reset();
             completed.hostOutputBytes = 0;
+            completed.cudaVolume.reset();
         }
         status_.progress = code == ITER_RECON_SUCCESS ? 1.0f : completed.progress;
         completed.progress = status_.progress;

@@ -268,47 +268,156 @@ SliceStatus ReadRequest(const SliceRequest& request, PreparedSliceRequest& prepa
     return vg::mpr::ValidatePlane(slice.plane) ? SLICE_STATUS_OK : SLICE_STATUS_INVALID_ARGUMENT;
 }
 
-bool ExtractValues(const vg::mpr::VolumeView& volume, const PreparedSliceRequest& request,
-                   std::size_t pixels, std::vector<float>& values) {
-    vg::mpr::SliceResult result;
-    if (request.sampleCount == 1) {
-        if (!vg::mpr::ExtractSlice(volume, request.sample, &result)) return false;
-        values = std::move(result.values);
-        return true;
-    }
+struct Vec3f {
+    float x, y, z;
+};
 
-    std::vector<double> sums;
-    if (request.projection == SLICE_SLAB_MEAN) {
-        sums.resize(pixels);
-    } else {
-        const float infinity = std::numeric_limits<float>::infinity();
-        values.assign(pixels, request.projection == SLICE_SLAB_MINIMUM ? infinity : -infinity);
+Vec3f ToFloat(const vg::mpr::Vec3d& value) noexcept {
+    return {static_cast<float>(value.x), static_cast<float>(value.y), static_cast<float>(value.z)};
+}
+
+float Dot(const Vec3f& left, const Vec3f& right) noexcept {
+    return left.x * right.x + left.y * right.y + left.z * right.z;
+}
+
+float ReadVoxel(const vg::mpr::VolumeView& volume, std::size_t index) noexcept {
+    const auto* source = static_cast<const unsigned char*>(volume.data) +
+        index * vg::imaging::ScalarTypeSize(volume.scalarType);
+    switch (volume.scalarType) {
+    case vg::imaging::ScalarType::UInt8: {
+        std::uint8_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
     }
-    auto sample = request.sample;
-    const auto center = sample.plane.center;
-    const auto normal = sample.plane.normal;
-    const double halfSteps = (static_cast<double>(request.sampleCount) - 1.0) * 0.5;
-    for (std::uint32_t index = 0; index < request.sampleCount; ++index) {
-        const double offset = (static_cast<double>(index) - halfSteps) * sample.spacingU;
-        sample.plane.center = {center.x + offset * normal.x,
-                               center.y + offset * normal.y,
-                               center.z + offset * normal.z};
-        if (!vg::mpr::ExtractSlice(volume, sample, &result)) return false;
-        const auto& layer = result.values;
-        if (request.projection == SLICE_SLAB_MEAN) {
-            for (std::size_t pixel = 0; pixel < pixels; ++pixel) sums[pixel] += layer[pixel];
-        } else if (request.projection == SLICE_SLAB_MINIMUM) {
-            for (std::size_t pixel = 0; pixel < pixels; ++pixel)
-                values[pixel] = std::min(values[pixel], layer[pixel]);
-        } else {
-            for (std::size_t pixel = 0; pixel < pixels; ++pixel)
-                values[pixel] = std::max(values[pixel], layer[pixel]);
+    case vg::imaging::ScalarType::Int8: {
+        std::int8_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
+    }
+    case vg::imaging::ScalarType::UInt16: {
+        std::uint16_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
+    }
+    case vg::imaging::ScalarType::Int16: {
+        std::int16_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
+    }
+    case vg::imaging::ScalarType::UInt32: {
+        std::uint32_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
+    }
+    case vg::imaging::ScalarType::Int32: {
+        std::int32_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return static_cast<float>(value);
+    }
+    case vg::imaging::ScalarType::Float32: {
+        float value;
+        std::memcpy(&value, source, sizeof(value));
+        return value;
+    }
+    case vg::imaging::ScalarType::Float16: {
+        std::uint16_t value;
+        std::memcpy(&value, source, sizeof(value));
+        return vg::imaging::Float16ToFloat(value);
+    }
+    }
+    return 0.0f;
+}
+
+float SampleFloat32(const vg::mpr::VolumeView& volume, Vec3f point, Vec3f axisX, Vec3f axisY,
+                    Vec3f axisZ, Vec3f spacing, float centerX, float centerY, float centerZ) noexcept {
+    const float x = Dot(point, axisX) / spacing.x + centerX;
+    const float y = Dot(point, axisY) / spacing.y + centerY;
+    const float z = Dot(point, axisZ) / spacing.z + centerZ;
+    const float lastX = static_cast<float>(volume.sizeX - 1);
+    const float lastY = static_cast<float>(volume.sizeY - 1);
+    const float lastZ = static_cast<float>(volume.sizeZ - 1);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        x < 0.0f || y < 0.0f || z < 0.0f || x > lastX || y > lastY || z > lastZ)
+        return 0.0f;
+
+    const auto x0 = static_cast<std::size_t>(x);
+    const auto y0 = static_cast<std::size_t>(y);
+    const auto z0 = static_cast<std::size_t>(z);
+    const auto x1 = std::min(x0 + 1, volume.sizeX - 1);
+    const auto y1 = std::min(y0 + 1, volume.sizeY - 1);
+    const auto z1 = std::min(z0 + 1, volume.sizeZ - 1);
+    const float tx = x - static_cast<float>(x0);
+    const float ty = y - static_cast<float>(y0);
+    const float tz = z - static_cast<float>(z0);
+    const auto sample = [&](std::size_t voxelX, std::size_t voxelY, std::size_t voxelZ) {
+        return ReadVoxel(volume, (voxelZ * volume.sizeY + voxelY) * volume.sizeX + voxelX);
+    };
+    const float c00 = sample(x0, y0, z0) * (1.0f - tx) + sample(x1, y0, z0) * tx;
+    const float c10 = sample(x0, y1, z0) * (1.0f - tx) + sample(x1, y1, z0) * tx;
+    const float c01 = sample(x0, y0, z1) * (1.0f - tx) + sample(x1, y0, z1) * tx;
+    const float c11 = sample(x0, y1, z1) * (1.0f - tx) + sample(x1, y1, z1) * tx;
+    return (c00 * (1.0f - ty) + c10 * ty) * (1.0f - tz) +
+        (c01 * (1.0f - ty) + c11 * ty) * tz;
+}
+
+bool ExtractValuesFloat32(const vg::mpr::VolumeView& volume, const PreparedSliceRequest& request,
+                          std::size_t pixels, std::vector<float>& values) {
+    const auto& sample = request.sample;
+    const float spacingU = static_cast<float>(sample.spacingU);
+    const float spacingV = static_cast<float>(sample.spacingV);
+    const auto offset = ToFloat(sample.plane.center);
+    const auto axisU = ToFloat(sample.plane.u);
+    const auto axisV = ToFloat(sample.plane.v);
+    const auto normal = ToFloat(sample.plane.normal);
+    const auto volumeAxisX = ToFloat(volume.axisX);
+    const auto volumeAxisY = ToFloat(volume.axisY);
+    const auto volumeAxisZ = ToFloat(volume.axisZ);
+    const Vec3f volumeSpacing{static_cast<float>(volume.spacingX), static_cast<float>(volume.spacingY),
+        static_cast<float>(volume.spacingZ)};
+    const float centerX = static_cast<float>(volume.sizeX - 1) * 0.5f;
+    const float centerY = static_cast<float>(volume.sizeY - 1) * 0.5f;
+    const float centerZ = static_cast<float>(volume.sizeZ - 1) * 0.5f;
+    const float halfWidth = (static_cast<float>(sample.width) - 1.0f) * 0.5f;
+    const float halfHeight = (static_cast<float>(sample.height) - 1.0f) * 0.5f;
+    const float halfSteps = (static_cast<float>(request.sampleCount) - 1.0f) * 0.5f;
+    const bool mean = request.sampleCount > 1 && request.projection == SLICE_SLAB_MEAN;
+    const bool minimum = request.sampleCount > 1 && request.projection == SLICE_SLAB_MINIMUM;
+    const float infinity = std::numeric_limits<float>::infinity();
+    values.resize(pixels);
+    for (std::size_t row = 0; row < sample.height; ++row) {
+        const float dv = (static_cast<float>(row) - halfHeight) * spacingV;
+        for (std::size_t col = 0; col < sample.width; ++col) {
+            const float du = (static_cast<float>(col) - halfWidth) * spacingU;
+            float result = minimum ? infinity : mean ? 0.0f : -infinity;
+            float compensation = 0.0f;
+            for (std::uint32_t layer = 0; layer < request.sampleCount; ++layer) {
+                const float dn = (static_cast<float>(layer) - halfSteps) * spacingU;
+                const Vec3f point{(offset.x + dn * normal.x) + du * axisU.x + dv * axisV.x,
+                    (offset.y + dn * normal.y) + du * axisU.y + dv * axisV.y,
+                    (offset.z + dn * normal.z) + du * axisU.z + dv * axisV.z};
+                const float value = SampleFloat32(volume, point, volumeAxisX, volumeAxisY, volumeAxisZ,
+                    volumeSpacing, centerX, centerY, centerZ);
+                if (request.sampleCount == 1) {
+                    result = value;
+                } else if (mean) {
+                    if (std::isfinite(value) && std::isfinite(result)) {
+                        const float adjusted = value - compensation;
+                        const float next = result + adjusted;
+                        compensation = (next - result) - adjusted;
+                        result = next;
+                    } else {
+                        result += value;
+                        compensation = 0.0f;
+                    }
+                } else if (minimum) {
+                    result = std::min(result, value);
+                } else {
+                    result = std::max(result, value);
+                }
+            }
+            if (mean) result /= static_cast<float>(request.sampleCount);
+            values[row * sample.width + col] = result;
         }
-    }
-    if (request.projection == SLICE_SLAB_MEAN) {
-        values.resize(pixels);
-        for (std::size_t pixel = 0; pixel < pixels; ++pixel)
-            values[pixel] = static_cast<float>(sums[pixel] / request.sampleCount);
     }
     return true;
 }
@@ -346,9 +455,6 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
         !Multiply(slice.width, vg::imaging::ScalarTypeSize(outputType), rowBytes) ||
         output.rowPitchBytes > kSizeMax)
         return SLICE_STATUS_SIZE_OVERFLOW;
-    if (prepared.sampleCount > 1 && prepared.projection == SLICE_SLAB_MEAN &&
-        pixels > std::vector<double>().max_size())
-        return SLICE_STATUS_SIZE_OVERFLOW;
     const auto pitch = output.rowPitchBytes ? static_cast<std::size_t>(output.rowPitchBytes) : rowBytes;
     if (pitch < rowBytes) return SLICE_STATUS_INVALID_ARGUMENT;
     std::size_t lastRowOffset = 0;
@@ -370,14 +476,17 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
     auto* destinationBytes = static_cast<unsigned char*>(output.data);
 #if defined(VOLUMESLICE_HAS_CUDA)
     if (handle.cudaContext) {
-        const auto asCuda = [](const vg::mpr::Vec3d& a) { return vg::slice_cuda::Vec3{a.x,a.y,a.z}; };
+        const auto asCuda = [](const vg::mpr::Vec3d& a) {
+            return vg::slice_cuda::Vec3{static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z)};
+        };
         const auto& v = handle.volume;
         const vg::slice_cuda::Job job{
             handle.cudaUpload ? handle.cudaUpload.get() : v.data,
-            v.sizeX, v.sizeY, v.sizeZ, {v.spacingX, v.spacingY, v.spacingZ},
+            v.sizeX, v.sizeY, v.sizeZ,
+            {static_cast<float>(v.spacingX), static_cast<float>(v.spacingY), static_cast<float>(v.spacingZ)},
             asCuda(v.axisX), asCuda(v.axisY), asCuda(v.axisZ), asCuda(slice.plane.center),
             asCuda(slice.plane.u), asCuda(slice.plane.v), asCuda(slice.plane.normal),
-            slice.spacingU, slice.width, slice.height, pixels, static_cast<SliceScalarType>(v.scalarType),
+            static_cast<float>(slice.spacingU), slice.width, slice.height, pixels, static_cast<SliceScalarType>(v.scalarType),
             output.scalarType, prepared.sampleCount, prepared.projection};
         const std::size_t bytes = rowBytes * slice.height; // checked by pitch/span above
         std::vector<unsigned char> staging(bytes);
@@ -400,7 +509,7 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
     std::vector<float> values;
     auto centeredVolume = handle.volume;
     centeredVolume.center = {};
-    if (!ExtractValues(centeredVolume, prepared, pixels, values))
+    if (!ExtractValuesFloat32(centeredVolume, prepared, pixels, values))
         return SLICE_STATUS_EXTRACT_FAILED;
 
     for (std::size_t row = 0; row < slice.height; ++row) {

@@ -80,16 +80,19 @@
     </CudaCompile>
     <Link>
       <!-- 覆盖 CUDA 默认的动态 cudart.lib，保证运行时只需一个重建 DLL。 -->
-      <AdditionalDependencies>cufft.lib;cudart_static.lib;kernel32.lib;user32.lib;advapi32.lib</AdditionalDependencies>
+      <AdditionalDependencies>cufft.lib;cudart_static.lib;cuda.lib;kernel32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="include\ReconApi.h" />
     <ClInclude Include="core\ReconMath.h" />
+    <ClInclude Include="core\filter\Filter.h" />
     <ClInclude Include="core\ReconGeometry.h" />
     <ClInclude Include="core\ReconCudaABI.h" />
     <ClCompile Include="core\ReconApi.cpp" />
     <ClCompile Include="core\ReconGeometry.cpp" />
+    <ClCompile Include="core\filter\RampFilter.cpp" />
+    <ClCompile Include="core\filter\HannRamLakFilter.cpp" />
   </ItemGroup>
   <ItemGroup Condition="'$(ReconEnableVulkan)' == 'true'">
     <ClInclude Include="vulkan\ReconVulkanBackprojector.h" />

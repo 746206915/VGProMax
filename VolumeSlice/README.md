@@ -52,7 +52,8 @@ x64\Release\host_slice.exe
 
 - CUDA 和 Vulkan 主机上传接受 `UInt8`、`Int8`、`UInt16`、`Int16`、IEEE 754 `Float16` 和 `Float32`。GPU 主机上传拒绝 `UInt32` 和 `Int32`。DLL 在创建句柄时上传一次整卷并持有 GPU 资源。每次切片按行带计算，单行超过工作缓冲容量时继续分段，只读回最终二维像素。输出 `UInt16` 每像素占两字节，四舍五入并饱和到 `[0, 65535]`，NaN 转为 `0`。
 - 借用已有 CUDA 设备卷时，填 `SliceCudaSource {devicePointer, byteLength, deviceOrdinal}` 并显式选 `SLICE_BACKEND_CUDA`。指针须来自可查询分配范围的原生线性设备内存（如 `cudaMalloc`），对齐、设备号及可读区间必须与输入卷匹配。调用方须先完成写入，并保活分配和 CUDA context 至 `Slice_Destroy`。切片以有界二维缓冲分批读回。
-- Vulkan Compute 要求硬件有 compute 队列和 `shaderFloat64`，连续缓冲区还须容纳体数据。DLL 创建自己的 instance、device 和计算队列。显示端收到主机二维像素后，可以将其上传为显示纹理。
+- Vulkan Compute 要求硬件有 compute 队列，连续缓冲区还须容纳体数据；shader 使用 Float32 几何计算，不要求 `shaderFloat64`。DLL 创建自己的 instance、device 和计算队列。显示端收到主机二维像素后，可以将其上传为显示纹理。
+- Mean 输出为 Float32。CPU、CUDA 和 Vulkan 都使用 Float32 几何及补偿累加。几何舍入可能使靠近体数据边界的样本跨过边界；由于体外样本按 `0` 参与厚层归约，边界附近可能出现大于低位舍入的差异。
 - `VolumeSlice` 的 C ABI 仍保留 `SLICE_SCALAR_INT32` 与 `SLICE_SCALAR_UINT32`，CPU 后端支持直接读取并切片这两种体数据，CUDA 借用设备卷路径也保持原有类型支持。CPU 后端及 CUDA 借用设备卷入口的兼容能力独立于当前文件导入格式约束。
 - VGProMax 的 RAW/TIFF 文件导入只接受 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16` 和 `Float32`，拒绝 `Int32` 与 `UInt32`。切片 DLL 的 GPU 主机卷上传同样拒绝这两种类型。具体限制按输入入口生效，不移除公共类型枚举。
 

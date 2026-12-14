@@ -7,6 +7,8 @@
 #include <QThread>
 
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <stdexcept>
 #include <utility>
 
@@ -43,6 +45,19 @@ void ReconstructionWorkflowController::setProjection(app::AppProjectionInput::Pt
         std::bind_front(&ReconstructionWorkflowController::installHostResult, this), nullptr,
         std::bind_front(&ReconstructionWorkflowController::beforeStart, this));
     controller_->setDeviceResultCallback(std::bind_front(&ReconstructionWorkflowController::installCudaResult, this));
+    controller_->setSharedOutputAllocator([this](const ReconParam& param, bool convertToUInt16) {
+        std::uint64_t byteLength = param.DataType == RECON_DATA_UINT16 || convertToUInt16
+            ? sizeof(std::uint16_t) : sizeof(float);
+        for (const auto dimension : {param.Rxn, param.Ryn, param.Rzn}) {
+            if (!dimension || byteLength > std::numeric_limits<std::uint64_t>::max() / dimension)
+                throw std::overflow_error("reconstruction volume byte count overflow");
+            byteLength *= dimension;
+        }
+        QString error;
+        auto output = volumeDisplay_.createSharedOutput(byteLength, error);
+        if (!output) throw std::runtime_error(error.toUtf8().constData());
+        return output;
+    });
 }
 
 bool ReconstructionWorkflowController::isActive() const noexcept {

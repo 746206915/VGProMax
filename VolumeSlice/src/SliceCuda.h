@@ -7,7 +7,7 @@
 namespace vg::slice_cuda {
 
 struct Vec3 {
-    double x, y, z;
+    float x, y, z;
 };
 
 struct Job {
@@ -15,7 +15,7 @@ struct Job {
     std::size_t sizeX, sizeY, sizeZ;
     Vec3 voxelSpacing, axisX, axisY, axisZ;
     Vec3 offset, u, v, normal;
-    double spacing;
+    float spacing;
     std::size_t width, height, pixels;
     SliceScalarType inputType, outputType;
     uint32_t samples;

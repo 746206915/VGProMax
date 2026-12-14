@@ -7,7 +7,9 @@
 #include <QObject>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <QString>
 
 class QLabel;
 class QWidget;
@@ -26,6 +28,7 @@ public:
     std::optional<app::VolumeGeometry> currentGeometry() const;
     bool hasHostVolume() const noexcept;
     bool hasVolumeLease() const noexcept;
+    QString sourceDirectory() const;
 
     bool installHost(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference = nullptr,
@@ -34,6 +37,7 @@ public:
     bool installCuda(app::CudaVolume candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference,
                      MprWorkspaceController::BodyRotation gridRotation);
+    app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength, QString& error);
     bool retire(MprWorkspaceController& mpr, QString& error);
 
     void stopForShutdown() noexcept;
@@ -55,6 +59,7 @@ private:
     QLabel& volumeInfo_;
     GrayscaleWindowController& grayWindow_;
     RawVolumeData hostVolume_;
+    QString sourcePath_;
     app::CudaVolume cudaVolume_;
     app::AppSliceSession sliceSession_;
     std::uint64_t cudaVolumeRevision_ = 0;

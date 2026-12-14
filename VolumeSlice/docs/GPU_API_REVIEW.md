@@ -7,7 +7,7 @@
 独立 `VolumeSlice.dll` 提供四个 C 导出。 [SliceApi.h](../include/SliceApi.h)
 
 - `Slice_Create` 按调用方指定的后端创建句柄。CPU 借用 `info.source.host`。CUDA 上传 `info.source.host` 或借用 `info.source.cuda`。Vulkan 上传 `info.source.host` 并持有自己的 instance、device 和 compute 队列。创建前完成源的生产写入，调用方保活输入资源直至 `Slice_Destroy`。
-- 主机上传支持 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16` 和 `Float32`。Vulkan 要求硬件支持 compute 队列和 `shaderFloat64`，并能在一个 storage buffer 中保存整卷。不可用和内存不足分别返回 `SLICE_STATUS_BACKEND_UNAVAILABLE`、`SLICE_STATUS_OUT_OF_MEMORY`。
+- 主机上传支持 `UInt8`、`Int8`、`UInt16`、`Int16`、`Float16` 和 `Float32`。Vulkan 要求硬件支持 compute 队列，并能在一个 storage buffer 中保存整卷；shader 使用 Float32，不要求 `shaderFloat64`。不可用和内存不足分别返回 `SLICE_STATUS_BACKEND_UNAVAILABLE`、`SLICE_STATUS_OUT_OF_MEMORY`。
 - `Slice_ExtractToHost` 同步输出二维 `Float32` 或 `UInt16`。调用方提供目标地址、字节容量和字节行距。GPU 按行带计算、读回二维结果，全部成功后再更新目标。`Slice_StatusString` 给出状态文本。同一 handle 由调用方串行使用，结束时调用 `Slice_Destroy`。
 
 ## CPU 与 GPU 共用的切片请求

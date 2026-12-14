@@ -52,16 +52,12 @@ private:
         std::array<bool, 3> displayFrameInitialized{};
         bool samplingCentersMappedToGrid = false;
         std::array<double, 3> bodyFrameSupportExtents{};
-        int activePlane = 0;
-        double rotationStepDegrees = 0.0;
-        int blendMode = 0;
-        int slabPixels = 1;
-        int previousSlabPixels = 5;
+        std::array<int, 3> blendModes{};
+        std::array<int, 3> slabPixels{1, 1, 1};
+        std::array<int, 3> previousSlabPixels{5, 5, 5};
         std::array<double, 2> windowEndpoints{0.0, 1.0};
         std::array<bool, 3> centerDrafts{};
-        std::array<bool, 3> angleDrafts{};
         std::array<QString, 3> centerDraftText{};
-        std::array<QString, 3> angleDraftText{};
         bool showReconstructionRoi = true;
         bool roiGeometryFailureLogged = false;
     };
@@ -95,12 +91,14 @@ public:
 
     using CurrentGeometry = std::function<std::optional<app::VolumeGeometry>()>;
     using CanEdit = std::function<bool()>;
+    using DefaultSaveDirectory = std::function<QString()>;
 
     MprWorkspaceController(QWidget& window, QStatusBar& footer, QTabWidget& tabs,
                            MprWorkspaceViewWidgets views, MprWorkspaceInputWidgets inputs,
                            const app::AppSliceSession& sliceSession, ReconPanel& reconPanel,
                            Volume3DCanvas* volume3DCanvas, GrayscaleWindowController& grayWindow,
-                           CurrentGeometry currentGeometry, CanEdit canEdit);
+                           CurrentGeometry currentGeometry, CanEdit canEdit,
+                           DefaultSaveDirectory defaultSaveDirectory = {});
     ~MprWorkspaceController() override;
 
     static BodyRotation outputGridRotation(const ReconParam& parameters);
@@ -126,8 +124,9 @@ private:
         Orientation pressed;
         Orientation pending;
         Raster activeRaster;
-        QPointF pressUv;
-        QPointF totalViewportDelta;
+        QPointF projectedCenter;
+        double projectedRadiusPixels = 0.0;
+        mpr::interaction::Vec2 pressedTrackball;
         bool dirty = false;
     };
     struct CenterDrag {
@@ -140,7 +139,7 @@ private:
         bool dirty = false;
     };
 
-    SliceRequest sliceRequest(const ViewState& view) const;
+    std::array<SliceRequest, 3> sliceRequests(const ViewState& view) const;
     void saveActiveModeState();
     void syncModeControls();
     void restoreModeState(mpr::interaction::Mode mode, bool resetFit);
@@ -174,20 +173,22 @@ private:
     void updateRotationHelp(int mode);
     void changeRotationMode(int mode);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
+    void syncCenterSliders();
+    void setCenterFromSlider(std::size_t axis, int position);
+    void syncSlabControls();
     void syncBodyAngles(const Orientation& orientation, bool discardDrafts = false);
     void syncBodyRoiGrid();
     void changeBodyRoiCount(std::size_t axis, int count);
     void markCenterEdited(std::size_t index);
     void changeCenter(std::size_t index, double value);
-    void changeLayer(int layer);
     bool checkNumber(QAbstractSpinBox* field);
-    void applyBodyCenter();
-    void rotateByStep();
     void applyBodyAngles();
     void resetViews();
-    void changeBlend(int mode);
+    void changeBlend(std::size_t viewIndex, int mode);
+    void changeSlabPixels(std::size_t viewIndex, int pixels);
     void refreshSlab();
     void saveSliceSettings();
+    void saveSliceTiff(std::size_t viewIndex, bool currentWindow);
 
     void beginPoseGesture();
     void recordPoseChange();
@@ -207,6 +208,7 @@ private:
     GrayscaleWindowController& grayWindow_;
     CurrentGeometry currentGeometry_;
     CanEdit canEdit_;
+    DefaultSaveDirectory defaultSaveDirectory_;
 
     ViewState view_;
     ViewState crosshairView_;

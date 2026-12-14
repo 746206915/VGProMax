@@ -35,15 +35,15 @@ if ($output -ieq $repo -or $output.StartsWith("$repo\", [StringComparison]::Ordi
 $null = New-Item -ItemType Directory -Path $output
 $source = Join-Path $output 'qtbase'
 $build = Join-Path $output 'build'
-& git clone --depth 1 --branch "v$($patch.Version)" -- $QtBaseRepository $source
+& git -c core.autocrlf=false clone --depth 1 --branch "v$($patch.Version)" -- $QtBaseRepository $source
 if ($LASTEXITCODE -ne 0) { throw 'QtBase source checkout failed.' }
 $head = & git -C $source rev-parse --verify HEAD
 if ($LASTEXITCODE -ne 0 -or $head -cne $patch.Commit) { throw "Unexpected QtBase source commit: '$head'." }
 $changes = & git -C $source status --porcelain --untracked-files=all
 if ($LASTEXITCODE -ne 0 -or $changes) { throw "Expected a clean QtBase source tree: '$source'." }
-& git -C $source apply --check --index $patch.Path
+& git -C $source -c core.autocrlf=false apply --check --index --ignore-space-change --ignore-whitespace $patch.Path
 if ($LASTEXITCODE -ne 0) { throw 'The Vulkan presentation patch failed its applicability check.' }
-& git -C $source apply --index $patch.Path
+& git -C $source -c core.autocrlf=false apply --index --ignore-space-change --ignore-whitespace $patch.Path
 if ($LASTEXITCODE -ne 0) { throw 'Could not apply the Vulkan presentation patch.' }
 
 $configureArgs = @(

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <vector>
 
 class QMouseEvent;
 class QWheelEvent;
@@ -24,6 +25,17 @@ class QWheelEvent;
 class MprCanvas final : public QVulkanWindow {
 public:
     using DisplayPlane = vg::mpr_display::DisplayPlane;
+
+    struct ExportSnapshot {
+        std::size_t width = 0;
+        std::size_t height = 0;
+        std::size_t rowBytes = 0;
+        vg::imaging::ScalarType scalarType = vg::imaging::ScalarType::UInt16;
+        double pixelSpacingX = 1.0;
+        double pixelSpacingY = 1.0;
+        DisplayPlane displayPlane = DisplayPlane::XZ;
+        std::vector<std::uint8_t> pixels;
+    };
 
     explicit MprCanvas(QColor accent, QVulkanInstance* instance);
     ~MprCanvas() override;
@@ -35,6 +47,9 @@ public:
     // Only supply spacing for sources with trustworthy column/row calibration.
     // An invalid pair falls back to square pixels; it doesn't affect sampling.
     void setSlice(vg::imaging::SliceBuffer slice, double pixelSpacingX, double pixelSpacingY);
+    // Copy a consistent view of the current source raster for background export.
+    // The byte buffer remains in source-raster order and native scalar endian.
+    bool copyExportSnapshot(ExportSnapshot* snapshot, QString* error = nullptr) const;
     // WL (center) first, WW (positive width) second, in source scalar units;
     // not min/max. Updating these fragment parameters does not upload a slice.
     void setWindowLevel(float level, float width);
@@ -64,6 +79,11 @@ public:
                               // (1,1) bottom-right. Not clamped during drag.
                               // Texture sampling uses (u, 1-v).
         QPointF viewportDelta; // Step displacement / whole viewport size, +y down.
+        QPointF framebufferPosition;         // Current endpoint, +x right, +y down.
+        QPointF previousFramebufferPosition; // Previous endpoint for this event.
+        QSize framebufferSize;
+        vg::mpr_display::ImageRect imageRect;
+        DisplayPlane displayPlane = DisplayPlane::XZ;
         bool canceled = false; // True on End if the mouse capture/view was lost.
     };
     using RightDragHandler = std::function<void(const RightDragEvent&)>;
@@ -97,6 +117,8 @@ public:
     // Colors aren't tied to the slot index. Lines are clipped to the visible image.
     // nullopt hides both; clearing the slice also discards the overlay.
     void setCrosshairOverlay(std::optional<CrosshairOverlay> overlay);
+    void setCrosshairVisible(bool visible);
+    bool crosshairVisible() const;
 
     void setReconstructionRoiOverlay(std::optional<vg::reconstruction_roi::SliceOutline> outline);
 
@@ -157,6 +179,7 @@ private:
     InputViewport inputViewport_;
     QSizeF referenceFrameSizeMm_;
     std::optional<CrosshairOverlay> crosshair_;
+    bool crosshairVisible_ = true;
     std::optional<vg::reconstruction_roi::SliceOutline> reconstructionRoi_;
 
     // Native input and the callback are accessed only on the GUI thread.

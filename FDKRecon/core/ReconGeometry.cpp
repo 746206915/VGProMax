@@ -39,7 +39,7 @@ uint32_t filterFftLength(uint32_t width){
 }
 }
 
-Geometry::Geometry(const ReconParam& p){
+Geometry::Geometry(const ReconParam& p,bool enableParkerWeighting){
     const float values[]={p.StartAngle,p.AngleExtent,p.SDD,p.SOD,p.DetectorOffsetH,p.DetectorOffsetV,
         p.AxisRotateX,p.AxisRotateY,p.AxisOffsetH,p.PxSize,p.PySize,p.RxStep,p.RyStep,p.RzStep,
         p.VoxelxOffset,p.VoxelyOffset,p.VoxelzOffset,p.VoxelxRotate,p.VoxelyRotate,p.VoxelzRotate};
@@ -97,6 +97,40 @@ Geometry::Geometry(const ReconParam& p){
         weight[i]=float(filterDistance/std::sqrt(filterDistance*filterDistance+pu*pu+pv*pv));
     }});
 
+    parkerEnabled=enableParkerWeighting&&p.AngleExtent<360.0f;
+    if(parkerEnabled){
+        const double gammaMax=std::atan(std::max(std::abs(umin),std::abs(umax))/filterDistance);
+        const double extent=double(p.AngleExtent)*pi/180.0;
+        if(extent+1e-10<pi+2.0*gammaMax)
+            throw std::invalid_argument("Parker weighting requires AngleExtent >= 180 degrees + twice the maximum fan angle");
+        parkerWeights.resize(checked(p.ImageQuantity,width));
+        const double alpha=(extent-pi)*0.5;
+        const double betaStep=extent/double(p.ImageQuantity);
+        const double directionSign=p.RotateDirection==1?1.0:-1.0;
+        for(uint32_t frame=0;frame<p.ImageQuantity;++frame){
+            const double beta=double(frame)*betaStep;
+            for(uint32_t col=0;col<width;++col){
+                const double detectorU=umin+double(col)*double(p.PxSize);
+                if(detectorU<umin||detectorU>umax){
+                    parkerWeights[size_t(frame)*width+col]=0.0f;
+                    continue;
+                }
+                const double gamma=directionSign*std::atan2(detectorU,filterDistance);
+                double parker=0.0;
+                if(beta>=0.0&&beta<2.0*(alpha-gamma)){
+                    const double s=std::sin((pi/2.0)*beta/(2.0*(alpha-gamma)));
+                    parker=2.0*s*s;
+                }else if(beta<=pi-2.0*gamma){
+                    parker=2.0;
+                }else if(beta<pi+2.0*alpha){
+                    const double s=std::sin((pi/2.0)*(pi+2.0*alpha-beta)/(2.0*(alpha+gamma)));
+                    parker=2.0*s*s;
+                }
+                parkerWeights[size_t(frame)*width+col]=static_cast<float>(parker);
+            }
+        }
+    }
+
     // Preserve the filter grid and remap above. Narrow the common calibrated
     // detector geometry once, then generate all backprojection values in FP32.
     axisDistance=bpFloat(filterAxisDistance);idealDistance=bpFloat(filterDistance);
@@ -115,7 +149,8 @@ Geometry::Geometry(const ReconParam& p){
                         ez*(static_cast<float>(p.Rzn-1)*0.5f);
     const float delta=(static_cast<float>(p.AngleExtent)*radians)/static_cast<float>(p.ImageQuantity);
     // Detector-coordinate ramp contributes 1/M. Standard full-circle FDK uses M/2.
-    // No Parker weights and no renormalization of short/limited-angle scans.
+    // Parker weighting only changes the projection data before filtering; keep
+    // this global FDK scale unchanged so each redundant ray pair sums to one.
     scale=delta*(idealDistance/axisDistance)*0.5f;
     if(!std::isfinite(scale))throw std::invalid_argument("backprojection scale exceeds Float32 range");
     const float start=static_cast<float>(p.StartAngle)*radians;

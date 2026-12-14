@@ -3,6 +3,7 @@
 
 #include <QAbstractSpinBox>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -291,12 +292,18 @@ private:
         addLoadedSize(QStringLiteral("投影帧数"), "reconParamImageQuantity", panel_.loadedProjectionDimensions_[2]);
         vg::ui::addNumberRow(*detectorForm, QStringLiteral("列像元间距（PxSize）"), real(detector, "reconParamPxSize", 0, 10000, 6, draft_.px), mm);
         vg::ui::addNumberRow(*detectorForm, QStringLiteral("行像元间距（PySize）"), real(detector, "reconParamPySize", 0, 10000, 6, draft_.py), mm);
-        vg::ui::addNumberRow(*detectorForm, QStringLiteral("探测器水平偏移"), real(detector, "reconParamDetectorOffsetH", -100000, 100000, 4, draft_.detectorOffsetH), mm);
-        vg::ui::addNumberRow(*detectorForm, QStringLiteral("探测器垂直偏移"), real(detector, "reconParamDetectorOffsetV", -100000, 100000, 4, draft_.detectorOffsetV), mm);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("源到探测器（SDD）"), real(scan, "reconParamSDD", 0, 1000000, 4, draft_.sdd), mm);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("源到转轴参考中心（SOD）"), real(scan, "reconParamSOD", 0, 1000000, 4, draft_.sod), mm);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("起始角"), real(scan, "reconParamStartAngle", -100000, 100000, 4, draft_.startAngle), deg);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("角度范围"), real(scan, "reconParamAngleExtent", 0, 100000, 4, draft_.angleExtent), deg);
+        vg::ui::addNumberRow(*detectorForm, QStringLiteral("探测器水平偏移"), real(detector, "reconParamDetectorOffsetH", -100000, 100000, 6, draft_.detectorOffsetH), mm);
+        vg::ui::addNumberRow(*detectorForm, QStringLiteral("探测器垂直偏移"), real(detector, "reconParamDetectorOffsetV", -100000, 100000, 6, draft_.detectorOffsetV), mm);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("源到探测器（SDD）"), real(scan, "reconParamSDD", 0, 1000000, 6, draft_.sdd), mm);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("源到转轴参考中心（SOD）"), real(scan, "reconParamSOD", 0, 1000000, 6, draft_.sod), mm);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("起始角"), real(scan, "reconParamStartAngle", -100000, 100000, 6, draft_.startAngle), deg);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("角度范围"), real(scan, "reconParamAngleExtent", 0, 100000, 6, draft_.angleExtent), deg);
+        parker_ = new QCheckBox(QStringLiteral("启用 Parker 短扫冗余加权（仅 FDK）"), scan);
+        parker_->setObjectName(QStringLiteral("reconParamEnableParkerWeighting"));
+        parker_->setChecked(draft_.parkerWeighting);
+        parker_->setToolTip(QStringLiteral("仅对角度范围足以覆盖完整数据的短扫描生效；默认关闭。"));
+        reads_.push_back([this] { draft_.parkerWeighting = parker_->isChecked(); });
+        scanForm->addRow(parker_);
         auto* direction = new vg::ui::ParameterComboBox(scan);
         direction->setObjectName(QStringLiteral("reconParamRotateDirection"));
         direction->addItem(QStringLiteral("顺时针"), 0);
@@ -304,9 +311,9 @@ private:
         direction->setCurrentIndex(direction->findData(draft_.direction));
         reads_.push_back([this, direction] { draft_.direction = direction->currentData().toInt(); });
         scanForm->addRow(QStringLiteral("旋转方向"), direction);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴 X 倾角"), real(scan, "reconParamAxisRotateX", -180, 180, 4, draft_.axisRotateX), deg);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴 Y 倾角"), real(scan, "reconParamAxisRotateY", -180, 180, 4, draft_.axisRotateY), deg);
-        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴水平偏移"), real(scan, "reconParamAxisOffsetH", -100000, 100000, 4, draft_.axisOffsetH), mm);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴 X 倾角"), real(scan, "reconParamAxisRotateX", -180, 180, 6, draft_.axisRotateX), deg);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴 Y 倾角"), real(scan, "reconParamAxisRotateY", -180, 180, 6, draft_.axisRotateY), deg);
+        vg::ui::addNumberRow(*scanForm, QStringLiteral("转轴水平偏移"), real(scan, "reconParamAxisOffsetH", -100000, 100000, 6, draft_.axisOffsetH), mm);
         columns->setRowStretch(1, 1);
     }
 
@@ -366,6 +373,19 @@ private:
         reads_.push_back([this, endian] { draft_.brightField.sourceBigEndian = endian->currentData().toBool(); });
         rawForm->addRow(QStringLiteral("字节序"), endian);
         body->addWidget(raw);
+
+        QFrame* filter = nullptr;
+        auto* filterForm = formCard(filter, page, QStringLiteral("FDK 滤波器"));
+        filterType_ = new vg::ui::ParameterComboBox(filter);
+        filterType_->setObjectName(QStringLiteral("reconParamFilterType"));
+        filterType_->addItem(QStringLiteral("Ramp（RTK / Kak-Slaney）"), RECON_FILTER_RAMP);
+        filterType_->addItem(QStringLiteral("Hann Ram-Lak"), RECON_FILTER_HANN_RAM_LAK);
+        filterType_->setCurrentIndex(filterType_->findData(static_cast<int>(draft_.filterType)));
+        reads_.push_back([this] {
+            draft_.filterType = static_cast<ReconFilterType>(filterType_->currentData().toInt());
+        });
+        filterForm->addRow(QStringLiteral("滤波方式"), filterType_);
+        body->addWidget(filter);
         body->addStretch();
         const auto updatePathState = [this, raw, clear] {
             BrightFieldInput input;
@@ -466,6 +486,8 @@ private:
         const auto updateAlgorithmFields = [this, algorithm, iterations, relaxation, subsets] {
             const int selected = algorithm->currentData().toInt();
             const bool iterative = selected != 0;
+            parker_->setEnabled(!iterative);
+            filterType_->setEnabled(!iterative);
             iterations->setEnabled(iterative);
             relaxation->setEnabled(iterative && selected != ITER_RECON_ALGORITHM_CGLS);
             subsets->setEnabled(selected == ITER_RECON_ALGORITHM_OS_SART);
@@ -501,6 +523,8 @@ private:
     ReconPanel& panel_;
     ParameterValues draft_;
     QTabWidget* tabs_ = nullptr;
+    QCheckBox* parker_ = nullptr;
+    QComboBox* filterType_ = nullptr;
     QLineEdit* brightPath_ = nullptr;
     QLabel* error_ = nullptr;
     bool validated_ = false;
@@ -685,6 +709,8 @@ ReconPanel::ReconstructionSettings ReconPanel::ParameterValues::snapshot() const
     result.relaxation = static_cast<float>(relaxation);
     result.subsetCount = subsetCount;
     result.brightField = brightField;
+    result.parkerWeighting = algorithm == 0 && parkerWeighting;
+    result.filterType = filterType;
     return result;
 }
 

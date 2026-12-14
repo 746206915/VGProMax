@@ -65,16 +65,17 @@ __device__ float Read<__half>(const Job& job, std::size_t x, std::size_t y, std:
     return __half2float(value);
 }
 
-__device__ double Dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+__device__ float Dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
 
 template<class T>
 __device__ float Sample(const Job& j, Vec3 point) {
-    const double mx = static_cast<double>(j.sizeX - 1), my = static_cast<double>(j.sizeY - 1),
-                 mz = static_cast<double>(j.sizeZ - 1);
-    const double x = Dot(point, j.axisX) / j.voxelSpacing.x + mx * 0.5;
-    const double y = Dot(point, j.axisY) / j.voxelSpacing.y + my * 0.5;
-    const double z = Dot(point, j.axisZ) / j.voxelSpacing.z + mz * 0.5;
-    if (x < 0.0 || y < 0.0 || z < 0.0 || x > mx || y > my || z > mz) return 0.f;
+    const float mx = static_cast<float>(j.sizeX - 1), my = static_cast<float>(j.sizeY - 1),
+                mz = static_cast<float>(j.sizeZ - 1);
+    const float x = Dot(point, j.axisX) / j.voxelSpacing.x + mx * 0.5f;
+    const float y = Dot(point, j.axisY) / j.voxelSpacing.y + my * 0.5f;
+    const float z = Dot(point, j.axisZ) / j.voxelSpacing.z + mz * 0.5f;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z) || x < 0.0f || y < 0.0f || z < 0.0f ||
+        x > mx || y > my || z > mz) return 0.f;
     const auto x0 = static_cast<std::size_t>(x), y0 = static_cast<std::size_t>(y), z0 = static_cast<std::size_t>(z);
     const auto x1 = x0 < j.sizeX - 1 ? x0 + 1 : x0;
     const auto y1 = y0 < j.sizeY - 1 ? y0 + 1 : y0;
@@ -93,26 +94,37 @@ __global__ void SliceKernel(Job j, void* output, std::size_t firstPixel, std::si
     for (std::size_t local = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          local < count; local += stride) {
         const auto i = firstPixel + local;
-        const double du = (static_cast<double>(i % j.width) - (static_cast<double>(j.width)-1)*0.5) * j.spacing;
-        const double dv = (static_cast<double>(i / j.width) - (static_cast<double>(j.height)-1)*0.5) * j.spacing;
+        const float du = (static_cast<float>(i % j.width) - (static_cast<float>(j.width)-1)*0.5f) * j.spacing;
+        const float dv = (static_cast<float>(i / j.width) - (static_cast<float>(j.height)-1)*0.5f) * j.spacing;
         float result;
         if (j.samples == 1) {
             result = Sample<T>(j, {j.offset.x + du*j.u.x + dv*j.v.x,
                                    j.offset.y + du*j.u.y + dv*j.v.y,
                                    j.offset.z + du*j.u.z + dv*j.v.z});
         } else {
-            double sum = 0.0;
+            float sum = 0.0f;
+            float compensation = 0.0f;
             result = j.projection == SLICE_SLAB_MINIMUM ? CUDART_INF_F : -CUDART_INF_F;
-            const double mid = (static_cast<double>(j.samples)-1)*0.5;
+            const float mid = (static_cast<float>(j.samples)-1)*0.5f;
             for (std::uint32_t k = 0; k < j.samples; ++k) {
-                const double n = (static_cast<double>(k) - mid) * j.spacing;
+                const float n = (static_cast<float>(k) - mid) * j.spacing;
                 const float sample = Sample<T>(j, {(j.offset.x + n*j.normal.x) + du*j.u.x + dv*j.v.x,
                                                      (j.offset.y + n*j.normal.y) + du*j.u.y + dv*j.v.y,
                                                      (j.offset.z + n*j.normal.z) + du*j.u.z + dv*j.v.z});
-                if (j.projection == SLICE_SLAB_MEAN) sum += sample;
+                if (j.projection == SLICE_SLAB_MEAN) {
+                    if (isfinite(sample) && isfinite(sum)) {
+                        const float adjusted = sample - compensation;
+                        const float next = sum + adjusted;
+                        compensation = (next - sum) - adjusted;
+                        sum = next;
+                    } else {
+                        sum += sample;
+                        compensation = 0.0f;
+                    }
+                }
                 else if (j.projection == SLICE_SLAB_MINIMUM ? sample < result : result < sample) result = sample;
             }
-            if (j.projection == SLICE_SLAB_MEAN) result = static_cast<float>(sum / j.samples);
+            if (j.projection == SLICE_SLAB_MEAN) result = sum / static_cast<float>(j.samples);
         }
         if (j.outputType == SLICE_SCALAR_FLOAT32) static_cast<float*>(output)[local] = result;
         else static_cast<std::uint16_t*>(output)[local] = !(result > 0.f) ? 0 :

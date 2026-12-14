@@ -156,7 +156,8 @@ static double projectedVolumeHalfSpan(const vg::app::VolumeGeometry& geometry, v
 
 MprSlicePlanResult prepareMprSlices(
     const vg::app::VolumeGeometry& geometry, const vg::app::AppSliceSession& session,
-    const std::array<MprSampleFrame, 3>& frames, ::SliceRequest request, unsigned dirtyViews,
+    const std::array<MprSampleFrame, 3>& frames, const std::array<::SliceRequest, 3>& planeRequests,
+    unsigned dirtyViews,
     const std::array<MprRaster, 3>& currentRasters, bool keepRaster, bool preserveSpacing,
     const std::array<double, 3>& minimumHalfSpansMm) {
     MprSlicePlanResult result;
@@ -169,19 +170,21 @@ MprSlicePlanResult prepareMprSlices(
         return std::max({std::abs(direction.x), std::abs(direction.y), std::abs(direction.z)}) > 1 - 1e-13;
     };
     const auto volumeOblique = !std::all_of(axes.begin(), axes.end(), axisAligned);
-    std::array<::SliceRequest, 3> requests;
+    auto requests = planeRequests;
     std::array<std::array<double, 2>, 3> spans;
     std::array<bool, 3> oblique{};
     std::uint64_t unchangedPixels = 0;
+    std::uint64_t unchangedSamples = 0;
     double longestSpan = 0.0;
     for (std::size_t index = 0; index < planes.size(); ++index) {
         if (!(dirtyViews & (1u << index))) {
-            unchangedPixels += static_cast<std::uint64_t>(currentRasters[index].width) * currentRasters[index].height;
+            const auto pixels = static_cast<std::uint64_t>(currentRasters[index].width) * currentRasters[index].height;
+            unchangedPixels += pixels;
+            unchangedSamples += pixels * std::max(1u, requests[index].slabPixels);
             continue;
         }
         auto& plane = requests[index];
         const auto& frame = frames[index];
-        plane = request;
         plane.plane = planes[index];
         plane.rotationXDeg = static_cast<float>(frame.rotation[0]);
         plane.rotationYDeg = static_cast<float>(frame.rotation[1]);
@@ -234,7 +237,6 @@ MprSlicePlanResult prepareMprSlices(
     constexpr std::uint32_t maxSide = 4096;
     constexpr std::uint64_t maxPixels = 4 * 1024 * 1024;
     constexpr std::uint64_t maxSamples = 24 * 1024 * 1024;
-    const auto pixelBudget = std::min(maxPixels, maxSamples / std::max(1u, request.slabPixels));
     const float finestSpacing = *std::min_element(voxelSpacing.begin(), voxelSpacing.end());
     bool preserveExistingExtent = preserveSpacing && currentRasters[0].spacing > 0;
     bool preserveCurrentSpacing = preserveExistingExtent;
@@ -253,6 +255,7 @@ MprSlicePlanResult prepareMprSlices(
             return pixels;
         };
         std::uint64_t pixels = unchangedPixels;
+        std::uint64_t samples = unchangedSamples;
         for (std::size_t index = 0; index < requests.size(); ++index) {
             if (!(dirtyViews & (1u << index))) continue;
             auto& plane = requests[index];
@@ -265,12 +268,13 @@ MprSlicePlanResult prepareMprSlices(
             plane.spacing = preserveExistingExtent && currentRasters[index].spacing > 0
                 ? currentRasters[index].spacing : spacing;
             if (plane.width > maxSide || plane.height > maxSide) {
-                pixels = pixelBudget + 1;
+                pixels = maxPixels + 1;
                 break;
             }
             pixels += static_cast<std::uint64_t>(plane.width) * plane.height;
+            samples += static_cast<std::uint64_t>(plane.width) * plane.height * std::max(1u, plane.slabPixels);
         }
-        if (pixels <= pixelBudget) {
+        if (pixels <= maxPixels && samples <= maxSamples) {
             for (std::size_t index = 0; index < requests.size(); ++index) {
                 if (!(dirtyViews & (1u << index))) continue;
                 const auto& plane = requests[index];

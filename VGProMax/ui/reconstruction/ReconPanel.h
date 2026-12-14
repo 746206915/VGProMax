@@ -16,6 +16,7 @@ class QDialog;
 class QLabel;
 class QProgressBar;
 class QPushButton;
+class QComboBox;
 
 class ReconPanel final : public QWidget {
     Q_OBJECT
@@ -48,6 +49,8 @@ public:
         float relaxation = 1.0f;
         unsigned int subsetCount = 4;
         BrightFieldInput brightField;
+        bool parkerWeighting = false;
+        ReconFilterType filterType = RECON_FILTER_RAMP;
     };
 
     struct OutputPose {
@@ -122,6 +125,8 @@ private:
         std::array<unsigned int, 5> projection{};
         double sdd = 0, sod = 0, px = 0, py = 0;
         double startAngle = 0, angleExtent = 360;
+        bool parkerWeighting = false;
+        ReconFilterType filterType = RECON_FILTER_RAMP;
         double detectorOffsetV = 0, detectorOffsetH = 0, axisRotateX = 0, axisRotateY = 0, axisOffsetH = 0;
         std::array<unsigned int, 3> counts{512, 512, 384};
         std::array<double, 3> spacing{0.2, 0.2, 0.2};

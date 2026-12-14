@@ -136,7 +136,10 @@ typedef struct SliceRequest {
  * Float16 inputs use IEEE 754 binary16 storage and are converted to Float32
  * before interpolation. Each sample uses trilinear interpolation in Float32.
  * Beyond voxel-center bounds the sample is 0, including in the slab
- * projection. Mean sums in double. Volume spacing is independent of slice spacing. */
+ * projection. Mean is returned as Float32; backends use Float32 geometry and
+ * compensated Float32 accumulation. Geometry rounding can move samples across
+ * volume boundaries, causing larger differences near the edge. Volume spacing
+ * is independent of slice spacing. */
 
 typedef struct SliceHostOutput {
     SliceScalarType scalarType;

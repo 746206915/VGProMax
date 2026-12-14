@@ -5,6 +5,7 @@
 #include "../widgets/WheelNeutralEditors.h"
 
 #include <QHBoxLayout>
+#include <QFileInfo>
 #include <QLabel>
 #include <QSlider>
 #include <QSignalBlocker>
@@ -218,6 +219,11 @@ MprCanvas& ProjectionPreviewPage::canvas() const noexcept {
 
 QSpinBox& ProjectionPreviewPage::frameEditor() const noexcept {
     return *frame_;
+}
+
+QString ProjectionPreviewPage::sourceDirectory() const {
+    if (!projection_ || projection_->sourcePath().isEmpty()) return {};
+    return QFileInfo(projection_->sourcePath()).absolutePath();
 }
 
 void ProjectionPreviewPage::changeFrame(int frameNumber) {

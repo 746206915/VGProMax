@@ -175,6 +175,32 @@ __global__ void copyValues(const float* source, float* destination, size_t count
     if (index < count) destination[index] = source[index];
 }
 
+__global__ void copyOutput(const float* source, float* destination, size_t count) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) destination[index] = source[index];
+}
+
+__global__ void sampleOutput(const float* source, float* samples, size_t count,
+                             size_t stride, size_t sampleCount) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < sampleCount) samples[index] = source[index * stride];
+}
+
+__global__ void convertOutputUInt16(const float* source, uint16_t* destination,
+                                    size_t count, float low, float high) {
+    const size_t index = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const float value = source[index];
+    if (!isfinite(value)) {
+        destination[index] = 0;
+        return;
+    }
+    double normalized = high > low ? (double(value) - low) / (double(high) - low) : 0.0;
+    if (!(normalized > 0.0)) normalized = 0.0;
+    if (normalized > 1.0) normalized = 1.0;
+    destination[index] = static_cast<uint16_t>(normalized * 65535.0 + 0.5);
+}
+
 __global__ void accumulateColumnSums(const DeviceGeometry geometry, const DeviceFrame* frames,
                                      unsigned int firstFrame, const unsigned int* batchFrameIndices,
                                      size_t batchRayCount, float* columnSums) {
@@ -293,10 +319,11 @@ __global__ void updateVolume(float* volume, const float* correction,
 
 struct DeviceMemory {
     void* pointer = nullptr;
+    bool owns = true;
     DeviceMemory() = default;
     DeviceMemory(const DeviceMemory&) = delete;
     DeviceMemory& operator=(const DeviceMemory&) = delete;
-    ~DeviceMemory() { if (pointer) cudaFree(pointer); }
+    ~DeviceMemory() { if (pointer && owns) cudaFree(pointer); }
 
     template<class T>
     T* as() const { return static_cast<T*>(pointer); }
@@ -336,16 +363,56 @@ DeviceGeometry toDeviceGeometry(const IterCudaGeometry& geometry) {
 
 } // namespace
 
+int IterCuda_ValidateSharedOutput(int deviceId, void* sharedOutput, size_t byteLength,
+                                 int outputType, char* message, size_t messageCapacity) {
+    if (message && messageCapacity) message[0] = '\0';
+    if (!sharedOutput || !byteLength ||
+        (outputType != ITER_CUDA_OUTPUT_FLOAT32 && outputType != ITER_CUDA_OUTPUT_UINT16)) {
+        writeMessage(message, messageCapacity, "invalid shared iterative output arguments");
+        return ITER_CUDA_FAILURE;
+    }
+    const cudaError_t selected = cudaSetDevice(deviceId);
+    if (selected != cudaSuccess) {
+        reportCuda(message, messageCapacity, selected, "select CUDA device for shared output");
+        return selected == cudaErrorNoDevice || selected == cudaErrorInvalidDevice
+            ? ITER_CUDA_BACKEND_UNAVAILABLE : ITER_CUDA_FAILURE;
+    }
+    const auto firstAddress = reinterpret_cast<uintptr_t>(sharedOutput);
+    if (firstAddress > UINTPTR_MAX - (byteLength - 1)) {
+        writeMessage(message, messageCapacity, "shared output range overflows addressable memory");
+        return ITER_CUDA_FAILURE;
+    }
+    const auto lastAddress = firstAddress + byteLength - 1;
+    cudaPointerAttributes firstAttributes{};
+    cudaPointerAttributes lastAttributes{};
+    cudaError_t firstQuery = cudaPointerGetAttributes(&firstAttributes, sharedOutput);
+    cudaError_t lastQuery = cudaPointerGetAttributes(&lastAttributes, reinterpret_cast<void*>(lastAddress));
+    const bool isDeviceRange = firstQuery == cudaSuccess && lastQuery == cudaSuccess &&
+        firstAttributes.type == cudaMemoryTypeDevice && lastAttributes.type == cudaMemoryTypeDevice &&
+        firstAttributes.device == deviceId && lastAttributes.device == deviceId;
+    const bool isHostRange = firstQuery == cudaSuccess && lastQuery == cudaSuccess &&
+        firstAttributes.type == cudaMemoryTypeHost && lastAttributes.type == cudaMemoryTypeHost;
+    if (isDeviceRange || isHostRange) return ITER_CUDA_SUCCESS;
+    if (firstQuery != cudaSuccess || lastQuery != cudaSuccess) cudaGetLastError();
+    writeMessage(message, messageCapacity,
+        "shared output must be CUDA device memory on the requested device or an identity-mapped host allocation");
+    return ITER_CUDA_FAILURE;
+}
+
 int IterCuda_Run(int deviceId, const IterCudaGeometry* geometry, const IterCudaFrame* frames,
                  const uint16_t* projections, const uint16_t* lightImage,
                  int algorithm, unsigned int iterations, unsigned int subsetCount,
                  float relaxation,
                  const std::atomic<bool>* cancelled, std::atomic<float>* progress,
-                 float* output, char* message, size_t messageCapacity) {
+                 float* output, void* sharedOutput, int outputType,
+                 float* outputWindow, char* message, size_t messageCapacity) {
     if (message && messageCapacity) message[0] = '\0';
     if (!geometry || !frames || !projections || !iterations ||
         (algorithm == ITER_CUDA_ALGORITHM_OS_SART && !subsetCount) ||
-        !cancelled || !progress || !output) {
+        !cancelled || !progress || (!output && !sharedOutput) ||
+        (sharedOutput && outputType != ITER_CUDA_OUTPUT_FLOAT32 &&
+         outputType != ITER_CUDA_OUTPUT_UINT16) ||
+        (sharedOutput && outputType == ITER_CUDA_OUTPUT_UINT16 && !outputWindow)) {
         writeMessage(message, messageCapacity, "invalid CUDA reconstruction arguments");
         return 1;
     }
@@ -378,7 +445,9 @@ int IterCuda_Run(int deviceId, const IterCudaGeometry* geometry, const IterCudaF
         return ITER_CUDA_OUT_OF_MEMORY;
     }
     const size_t batchPixels = geometry->detectorPixels * batchFrames;
-    const size_t volumeArrayCount = usesCgls ? 5 : 3;
+    const bool sharedFloat32Output = sharedOutput && outputType == ITER_CUDA_OUTPUT_FLOAT32;
+    const size_t volumeArrayCount = usesCgls ? (sharedFloat32Output ? 4 : 5)
+        : (sharedFloat32Output ? 2 : 3);
     if (geometry->voxelCount > std::numeric_limits<size_t>::max() / (sizeof(float) * volumeArrayCount) ||
         geometry->detectorPixels > std::numeric_limits<size_t>::max() / sizeof(uint16_t) ||
         batchPixels > std::numeric_limits<size_t>::max() /
@@ -447,8 +516,14 @@ int IterCuda_Run(int deviceId, const IterCudaGeometry* geometry, const IterCudaF
         allocationResult = allocateCuda(residual, measuredBytes, "residuals");
     if (allocationResult == ITER_CUDA_SUCCESS)
         allocationResult = allocateCuda(correction, geometry->voxelCount * sizeof(float), "corrections");
-    if (allocationResult == ITER_CUDA_SUCCESS)
-        allocationResult = allocateCuda(volume, geometry->voxelCount * sizeof(float), "volume");
+    if (allocationResult == ITER_CUDA_SUCCESS) {
+        if (sharedFloat32Output) {
+            volume.pointer = sharedOutput;
+            volume.owns = false;
+        } else {
+            allocationResult = allocateCuda(volume, geometry->voxelCount * sizeof(float), "volume");
+        }
+    }
     if (allocationResult == ITER_CUDA_SUCCESS && usesCgls)
         allocationResult = allocateCuda(direction, volumeBytes, "CGLS search direction");
     if (allocationResult == ITER_CUDA_SUCCESS && usesCgls)
@@ -795,8 +870,57 @@ int IterCuda_Run(int deviceId, const IterCudaGeometry* geometry, const IterCudaF
         writeMessage(message, messageCapacity, "reconstruction was cancelled");
         return ITER_CUDA_CANCELLED;
     }
-    if (failCuda(cudaMemcpy(output, volume.as<float>(), volumeBytes, cudaMemcpyDeviceToHost),
-                 "copy reconstruction to host")) return 1;
+    if (sharedOutput && outputType == ITER_CUDA_OUTPUT_UINT16) {
+        constexpr size_t sampleLimit = size_t{1} << 20;
+        const size_t stride = 1 + (geometry->voxelCount - 1) / sampleLimit;
+        const size_t sampleCount = 1 + (geometry->voxelCount - 1) / stride;
+        DeviceMemory sampleBuffer;
+        int result = allocateCuda(sampleBuffer, sampleCount * sizeof(float), "UInt16 window samples");
+        if (result != ITER_CUDA_SUCCESS) return result;
+        std::vector<float> samples(sampleCount);
+        const unsigned int sampleGrid = static_cast<unsigned int>((sampleCount + kBlockSize - 1) / kBlockSize);
+        sampleOutput<<<sampleGrid, kBlockSize>>>(volume.as<float>(), sampleBuffer.as<float>(),
+            geometry->voxelCount, stride, sampleCount);
+        if (checkCuda("sample iterative volume for UInt16 window") ||
+            failCuda(cudaMemcpy(samples.data(), sampleBuffer.as<float>(),
+                sampleCount * sizeof(float), cudaMemcpyDeviceToHost),
+                "read iterative UInt16 window samples")) return ITER_CUDA_FAILURE;
+        samples.erase(std::remove_if(samples.begin(), samples.end(),
+            [](float value) { return !std::isfinite(value); }), samples.end());
+        float low = 0.0f;
+        float high = 1.0f;
+        if (!samples.empty()) {
+            const auto [minimum, maximum] = std::minmax_element(samples.begin(), samples.end());
+            const float sampleMinimum = *minimum;
+            const float sampleMaximum = *maximum;
+            const size_t percentileIndex = size_t(0.999 * double(samples.size() - 1) + 0.5);
+            std::nth_element(samples.begin(), samples.begin() + percentileIndex, samples.end());
+            const float upper = std::min(samples[percentileIndex], sampleMaximum);
+            if (!(upper > 0.0f)) low = sampleMinimum;
+            high = upper;
+            if (!(high > low)) high = low + 1.0f;
+        }
+        if (outputWindow) {
+            outputWindow[0] = low;
+            outputWindow[1] = high;
+        }
+        const unsigned int outputGrid = static_cast<unsigned int>((geometry->voxelCount + kBlockSize - 1) / kBlockSize);
+        convertOutputUInt16<<<outputGrid, kBlockSize>>>(volume.as<float>(),
+            static_cast<uint16_t*>(sharedOutput), geometry->voxelCount, low, high);
+        if (checkCuda("convert iterative volume to shared UInt16 output") ||
+            synchronize("write iterative shared UInt16 output")) return ITER_CUDA_FAILURE;
+    } else if (sharedFloat32Output) {
+        if (synchronize("finish iterative shared Float32 output")) return ITER_CUDA_FAILURE;
+    } else if (sharedOutput) {
+        const unsigned int outputGrid = static_cast<unsigned int>((geometry->voxelCount + kBlockSize - 1) / kBlockSize);
+        copyOutput<<<outputGrid, kBlockSize>>>(volume.as<float>(),
+            static_cast<float*>(sharedOutput), geometry->voxelCount);
+        if (checkCuda("copy iterative volume to shared Float32 output") ||
+            synchronize("write iterative shared Float32 output")) return ITER_CUDA_FAILURE;
+    } else if (failCuda(cudaMemcpy(output, volume.as<float>(), volumeBytes, cudaMemcpyDeviceToHost),
+                        "copy reconstruction to host")) {
+        return 1;
+    }
     return 0;
 }
 

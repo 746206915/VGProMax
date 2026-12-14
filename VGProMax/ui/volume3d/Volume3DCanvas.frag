@@ -1,12 +1,20 @@
 #version 450
 
-layout(set = 0, binding = 0) uniform sampler3D voxels;
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VolumeData {
+    uint values[];
+};
 layout(push_constant) uniform Camera {
     vec4 axisX;
     vec4 axisY;
     vec4 axisZ;
     vec4 projection;
     vec4 window; // low, span, enabled for raw CUDA Float32 values
+    vec4 center;
+    uvec4 volumeInfo; // dimensions and 1 for packed UInt16, otherwise Float32
+    uvec2 volumeAddress;
 } camera;
 
 layout(location = 0) in vec2 screen;
@@ -25,6 +33,44 @@ bool intersectSlab(float origin, float direction, float halfExtent,
     return exit > entry;
 }
 
+float voxelValue(uvec3 position)
+{
+    uint index = (position.z * camera.volumeInfo.y + position.y) * camera.volumeInfo.x + position.x;
+    VolumeData volumeData = VolumeData(camera.volumeAddress);
+    if (camera.volumeInfo.w != 0u) {
+        uint packed = volumeData.values[index >> 1u];
+        uint value = (index & 1u) == 0u ? packed & 0xffffu : packed >> 16u;
+        return float(value) / 65535.0;
+    }
+    return uintBitsToFloat(volumeData.values[index]);
+}
+
+float sampleVolume(vec3 uvw)
+{
+    ivec3 dimensions = ivec3(camera.volumeInfo.xyz);
+    vec3 position = uvw * vec3(dimensions) - 0.5;
+    ivec3 first = ivec3(floor(position));
+    ivec3 second = first + ivec3(1);
+    vec3 fraction = fract(position);
+    ivec3 maximum = dimensions - ivec3(1);
+    uvec3 x0 = uvec3(clamp(first.x, 0, maximum.x), clamp(first.y, 0, maximum.y),
+                     clamp(first.z, 0, maximum.z));
+    uvec3 x1 = uvec3(clamp(second.x, 0, maximum.x), clamp(second.y, 0, maximum.y),
+                     clamp(second.z, 0, maximum.z));
+
+    float c000 = voxelValue(uvec3(x0.x, x0.y, x0.z));
+    float c100 = voxelValue(uvec3(x1.x, x0.y, x0.z));
+    float c010 = voxelValue(uvec3(x0.x, x1.y, x0.z));
+    float c110 = voxelValue(uvec3(x1.x, x1.y, x0.z));
+    float c001 = voxelValue(uvec3(x0.x, x0.y, x1.z));
+    float c101 = voxelValue(uvec3(x1.x, x0.y, x1.z));
+    float c011 = voxelValue(uvec3(x0.x, x1.y, x1.z));
+    float c111 = voxelValue(uvec3(x1.x, x1.y, x1.z));
+    float lower = mix(mix(c000, c100, fraction.x), mix(c010, c110, fraction.x), fraction.y);
+    float upper = mix(mix(c001, c101, fraction.x), mix(c011, c111, fraction.x), fraction.y);
+    return mix(lower, upper, fraction.z);
+}
+
 void main()
 {
     vec3 worldOrigin = vec3(screen * camera.projection.xy, camera.projection.z);
@@ -41,7 +87,7 @@ void main()
         discard;
 
     vec3 inverseExtent = 0.5 / halfExtent;
-    vec3 voxelRate = direction * inverseExtent * vec3(textureSize(voxels, 0));
+    vec3 voxelRate = direction * inverseExtent * vec3(camera.volumeInfo.xyz);
     int steps = int(clamp(ceil((exit - entry) * length(voxelRate)), 1.0, 512.0));
     float stepLength = (exit - entry) / float(steps);
     float density = (10.0 * stepLength) / camera.projection.w;
@@ -50,7 +96,7 @@ void main()
     for (int step = 0; step < steps; ++step) {
         float distance = entry + (float(step) + 0.5) * stepLength;
         vec3 uvw = (origin + distance * direction) * inverseExtent + 0.5;
-        float value = textureLod(voxels, uvw, 0.0).r;
+        float value = sampleVolume(uvw);
         if (camera.window.z != 0.0) {
             value = (isnan(value) || isinf(value)) ? 0.0
                 : clamp((value - camera.window.x) / camera.window.y, 0.0, 1.0);

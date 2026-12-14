@@ -18,6 +18,26 @@ struct DeviceId {
 
 bool deviceId(int ordinal, DeviceId& id) noexcept;
 
+class BufferMapping {
+public:
+    virtual ~BufferMapping() = default;
+    virtual void* devicePointer() const noexcept = 0;
+    virtual void* hostPointer() const noexcept = 0;
+    virtual void* context() const noexcept = 0;
+    virtual bool drain() noexcept = 0;
+    virtual bool waitWritable() noexcept = 0;
+    virtual bool signalReady() noexcept = 0;
+};
+
+std::shared_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
+                                            void* writableSemaphoreHandle, void* readySemaphoreHandle);
+std::shared_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
+                                                  void* writableSemaphoreHandle, void* readySemaphoreHandle);
+
+bool createSharedBuffer(int ordinal, std::uint64_t byteLength, bool permitSystemMemory,
+                        app::SharedVolumeOutput& output) noexcept;
+void destroySharedBuffer(app::SharedVolumeOutput& output) noexcept;
+
 // The caller owns the three NT handles. The imported image is never backed by
 // Host staging. Retain this transfer (and its CUDA owner) until drain succeeds.
 class Transfer {

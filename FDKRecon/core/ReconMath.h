@@ -68,14 +68,6 @@ public:
         if(inverse)for(uint32_t i=0;i<n;++i)a[i]/=n;
     }
 };
-// RTK/Kak-Slaney discrete ramp, with quadrature spacing included.
-// Independent implementation; no old-project filter table or scaling is used.
-inline std::vector<std::complex<double>> ramp(const FFT& fft,double spacing){
-    std::vector<std::complex<double>> h(fft.n);
-    h[0]=1/(4*spacing);
-    for(uint32_t k=1;k<fft.n/2;k+=2)h[k]=h[fft.n-k]=-1/(pi*pi*k*k*spacing);
-    fft.run(h.data(),false);return h;
-}
 inline uint16_t toU16(double v,float lo,float hi){
     if(!std::isfinite(v))return 0;
     double span=double(hi)-lo,t=span>0?(v-lo)/span:0;

@@ -5,11 +5,16 @@
 #include "../projection/ProjectionPreviewPage.h"
 #include "../volume3d/Volume3DCanvas.h"
 #include "../widgets/FluentControlsStyle.h"
+#include "../widgets/WheelNeutralEditors.h"
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLoggingCategory>
+#include <QSize>
+#include <QSpinBox>
+#include <QSizePolicy>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QToolButton>
@@ -36,23 +41,94 @@ void addViewHeader(QVBoxLayout* root, const QString& title, const QString& subti
     headerLayout->setContentsMargins(12, 7, 12, 7);
     auto* name = fluentRole(new QLabel(title), "section");
     name->setObjectName(QStringLiteral("viewTitle"));
-    auto* info = fluentRole(new QLabel(subtitle), "caption");
-    info->setObjectName(QStringLiteral("viewInfo"));
     headerLayout->addWidget(name);
     headerLayout->addStretch();
-    headerLayout->addWidget(info);
+    if (!subtitle.isEmpty()) {
+        auto* info = fluentRole(new QLabel(subtitle), "caption");
+        info->setObjectName(QStringLiteral("viewInfo"));
+        headerLayout->addWidget(info);
+    }
     root->addWidget(header);
 }
 
-QWidget* makeMprView(const QString& title, const QString& subtitle, QColor accent,
-                     QVulkanInstance* instance, MprCanvas*& canvas) {
+QWidget* makeMprView(const QString& title, QColor accent,
+                     QVulkanInstance* instance, MprCanvas*& canvas,
+                     MprWorkspaceViewWidgets& widgets, std::size_t index,
+                     const QString& planeName) {
     auto* frame = fluentRole(new QFrame, "card");
     frame->setObjectName(QStringLiteral("viewFrame"));
-    frame->setMinimumSize(230, 170);
+    frame->setMinimumSize(330, 170);
     auto* root = new QVBoxLayout(frame);
     root->setContentsMargins(1, 1, 1, 1);
     root->setSpacing(0);
-    addViewHeader(root, title, subtitle);
+    auto* tools = fluentRole(new QWidget(frame), "command");
+    tools->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    tools->setMinimumWidth(0);
+    auto* toolRow = new QHBoxLayout(tools);
+    toolRow->setContentsMargins(3, 2, 3, 2);
+    toolRow->setSpacing(1);
+    auto* planeTitle = fluentRole(new QLabel(title, tools), "section");
+    planeTitle->setObjectName(QStringLiteral("viewTitle%1").arg(planeName));
+    planeTitle->setAccessibleName(title);
+    planeTitle->setMinimumWidth(56);
+    planeTitle->setMaximumWidth(60);
+    planeTitle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    toolRow->addWidget(planeTitle);
+    widgets.slabModes[index] = new vg::ui::ParameterComboBox(tools);
+    widgets.slabModes[index]->setObjectName(QStringLiteral("mprSlabMode%1").arg(planeName));
+    widgets.slabModes[index]->setAccessibleName(QStringLiteral("%1 切面叠加方式").arg(planeName));
+    widgets.slabModes[index]->addItems({QStringLiteral("单层"), QStringLiteral("平均"),
+                                        QStringLiteral("最大值"), QStringLiteral("最小值")});
+    widgets.slabModes[index]->setMinimumWidth(70);
+    widgets.slabModes[index]->setMaximumWidth(78);
+    widgets.slabModes[index]->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto* overlayLabel = fluentRole(new QLabel(QStringLiteral("叠加"), tools), "caption");
+    overlayLabel->setBuddy(widgets.slabModes[index]);
+    toolRow->addWidget(overlayLabel);
+    toolRow->addWidget(widgets.slabModes[index]);
+    widgets.slabPixels[index] = new vg::ui::ParameterSpinBox(tools);
+    widgets.slabPixels[index]->setObjectName(QStringLiteral("mprSlabPixels%1").arg(planeName));
+    widgets.slabPixels[index]->setAccessibleName(QStringLiteral("%1 切面叠加层数").arg(planeName));
+    widgets.slabPixels[index]->setRange(1, 1);
+    widgets.slabPixels[index]->setEnabled(false);
+    widgets.slabPixels[index]->setKeyboardTracking(false);
+    widgets.slabPixels[index]->setMinimumWidth(34);
+    widgets.slabPixels[index]->setMaximumWidth(40);
+    widgets.slabPixels[index]->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto* layerLabel = fluentRole(new QLabel(QStringLiteral("层数"), tools), "caption");
+    layerLabel->setBuddy(widgets.slabPixels[index]);
+    toolRow->addWidget(layerLabel);
+    toolRow->addWidget(widgets.slabPixels[index]);
+
+    widgets.saveFullRange[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.saveFullRange[index]->setObjectName(QStringLiteral("mprSaveFullRange%1").arg(planeName));
+    fluent_detail::setFontAwesomeIcon(*widgets.saveFullRange[index], QStringLiteral("file-image"));
+    widgets.saveFullRange[index]->setAccessibleName(QStringLiteral("%1 全灰度范围 TIFF 保存").arg(planeName));
+    widgets.saveFullRange[index]->setToolTip(QStringLiteral("保存完整灰度范围 TIFF"));
+    toolRow->addWidget(widgets.saveFullRange[index]);
+
+    widgets.saveWindowed[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.saveWindowed[index]->setObjectName(QStringLiteral("mprSaveWindowed%1").arg(planeName));
+    fluent_detail::setFontAwesomeIcon(*widgets.saveWindowed[index], QStringLiteral("image"));
+    widgets.saveWindowed[index]->setAccessibleName(QStringLiteral("%1 当前窗宽窗位 TIFF 保存").arg(planeName));
+    widgets.saveWindowed[index]->setToolTip(QStringLiteral("保存当前窗宽窗位 TIFF"));
+    toolRow->addWidget(widgets.saveWindowed[index]);
+
+    widgets.crosshairToggles[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.crosshairToggles[index]->setObjectName(QStringLiteral("mprCrosshairToggle%1").arg(planeName));
+    widgets.crosshairToggles[index]->setCheckable(true);
+    widgets.crosshairToggles[index]->setChecked(true);
+    fluent_detail::setFontAwesomeIcon(*widgets.crosshairToggles[index], QStringLiteral("crosshairs"));
+    widgets.crosshairToggles[index]->setAccessibleName(QStringLiteral("%1 切面十字线").arg(planeName));
+    widgets.crosshairToggles[index]->setToolTip(QStringLiteral("显示或隐藏当前切面的十字线"));
+    toolRow->addWidget(widgets.crosshairToggles[index]);
+    for (auto* button : {widgets.saveFullRange[index], widgets.saveWindowed[index], widgets.crosshairToggles[index]}) {
+        button->setFixedSize(24, 24);
+        button->setIconSize(QSize(16, 16));
+    }
+    toolRow->addStretch(1);
+    root->addWidget(tools);
+
     canvas = new MprCanvas(accent, instance);
     canvas->setWheelZoomEnabled(true);
     // Let Vulkan fit the image once in the full surface. A QWidget-side fit
@@ -76,7 +152,8 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
     // Only pin the 3D window, before its container can expose it. The MPR
     // windows continue to use their own existing Vulkan adapter selection.
     const bool pinned = window->configureCudaDevice(cudaOrdinal);
-    qCDebug(volume3DAdapter) << "3D CUDA adapter configuration" << cudaOrdinal << pinned;
+    const bool configured = pinned || window->configureHostRenderingDevice();
+    qCDebug(volume3DAdapter) << "3D rendering device configuration" << cudaOrdinal << pinned << configured;
     auto* surface = QWidget::createWindowContainer(window, frame);
     surface->setMinimumSize(230, 140);
     root->addWidget(surface, 1);
@@ -105,12 +182,12 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int
     grid->setSpacing(4);
     result.mpr.top = new QSplitter(Qt::Horizontal);
     result.mpr.bottom = new QSplitter(Qt::Horizontal);
-    result.mpr.top->addWidget(makeMprView(QStringLiteral("XY 切片"), QStringLiteral("MPR"), mprPlaneColor(Plane::XY),
-                                      instance, result.mpr.canvases[0]));
-    result.mpr.top->addWidget(makeMprView(QStringLiteral("XZ 切片"), QStringLiteral("MPR"), mprPlaneColor(Plane::XZ),
-                                      instance, result.mpr.canvases[1]));
-    result.mpr.bottom->addWidget(makeMprView(QStringLiteral("YZ 切片"), QStringLiteral("MPR"), mprPlaneColor(Plane::YZ),
-                                         instance, result.mpr.canvases[2]));
+    result.mpr.top->addWidget(makeMprView(QStringLiteral("XY 切面"), mprPlaneColor(Plane::XY),
+                                      instance, result.mpr.canvases[0], result.mpr, 0, QStringLiteral("XY")));
+    result.mpr.top->addWidget(makeMprView(QStringLiteral("XZ 切面"), mprPlaneColor(Plane::XZ),
+                                      instance, result.mpr.canvases[1], result.mpr, 1, QStringLiteral("XZ")));
+    result.mpr.bottom->addWidget(makeMprView(QStringLiteral("YZ 切面"), mprPlaneColor(Plane::YZ),
+                                         instance, result.mpr.canvases[2], result.mpr, 2, QStringLiteral("YZ")));
     result.mpr.canvases[0]->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     result.mpr.canvases[1]->setDisplayPlane(MprCanvas::DisplayPlane::XZ);
     result.mpr.canvases[2]->setDisplayPlane(MprCanvas::DisplayPlane::YZ);

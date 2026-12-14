@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 // Application geometry only. No dependency on Qt, the renderer, or VolumeSlice's ABI.
@@ -36,19 +37,6 @@ inline constexpr std::array<Basis, 3> BaseBases{{
     {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}},  // XZ
     {{0, 1, 0}, {0, 0, 1}, {1, 0, 0}}    // YZ
 }};
-
-// Convert a top-down viewport drag to the two source-plane rotation
-// components used by Geometry::drag. YZ displays source V to the right and
-// source U downward, so its components must be transposed with their signs.
-[[nodiscard]] inline constexpr Vec2 VolumeRotationComponentsFromScreenDelta(
-    Plane plane, Vec2 topDownDelta) noexcept {
-    switch (plane) {
-    case Plane::XY:
-    case Plane::XZ: return {-topDownDelta.x, topDownDelta.y};
-    case Plane::YZ: return {-topDownDelta.y, -topDownDelta.x};
-    }
-    return {};
-}
 
 struct Line {
     Plane other;
@@ -145,6 +133,72 @@ struct Rotation {
     }
 };
 } // namespace detail
+
+// Use the source volume's stable oriented-grid bounds for the virtual-sphere
+// radius. Keeping this mapping fixed across gestures lets a reverse drag undo
+// a prior drag exactly, even when the body is non-cubic.
+[[nodiscard]] inline std::optional<double> VolumeTrackballRadiusMm(
+        const VolumeGrid& grid, detail::Rotation) noexcept {
+    std::array<double, 3> halfExtent{};
+    for (std::size_t axis = 0; axis < halfExtent.size(); ++axis) {
+        if (grid.sizeXYZ[axis] == 0 || !std::isfinite(grid.spacingMm[axis]) ||
+            !(grid.spacingMm[axis] > 0.0) || !detail::finite(grid.axes[axis])) return std::nullopt;
+        halfExtent[axis] = 0.5 * (static_cast<double>(grid.sizeXYZ[axis]) - 1.0) * grid.spacingMm[axis];
+    }
+
+    Vec3 minimum{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                 std::numeric_limits<double>::infinity()};
+    Vec3 maximum{-minimum.x, -minimum.y, -minimum.z};
+    for (unsigned corner = 0; corner < 8; ++corner) {
+        Vec3 point{};
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            const double sign = (corner & (1u << axis)) ? 1.0 : -1.0;
+            point = point + grid.axes[axis] * (sign * halfExtent[axis]);
+        }
+        if (!detail::finite(point)) return std::nullopt;
+        minimum = {std::min(minimum.x, point.x), std::min(minimum.y, point.y), std::min(minimum.z, point.z)};
+        maximum = {std::max(maximum.x, point.x), std::max(maximum.y, point.y), std::max(maximum.z, point.z)};
+    }
+    const Vec3 diagonal = maximum - minimum;
+    const double radius = 0.5 * std::sqrt(Dot(diagonal, diagonal));
+    return std::isfinite(radius) && radius > 0.0 ? std::optional<double>{radius} : std::nullopt;
+}
+
+// vtkInteractorStyleTrackballActor projects the actor center and a point one
+// half actor-bound diagonal along view-right. Their display-space distance is
+// the virtual sphere radius. The host supplies screen-plane physical
+// coordinates (right, up) so display zoom cancels out when the pointer and
+// radius use the same projection.
+[[nodiscard]] inline std::optional<Vec2> VolumeTrackballPoint(
+        Vec2 pointerScreenMm, Vec2 actorCenterScreenMm, double projectedRadiusMm) noexcept {
+    if (!std::isfinite(pointerScreenMm.x) || !std::isfinite(pointerScreenMm.y) ||
+        !std::isfinite(actorCenterScreenMm.x) || !std::isfinite(actorCenterScreenMm.y) ||
+        !std::isfinite(projectedRadiusMm) || !(projectedRadiusMm > 0.0)) return std::nullopt;
+    const Vec2 point{(pointerScreenMm.x - actorCenterScreenMm.x) / projectedRadiusMm,
+                     (pointerScreenMm.y - actorCenterScreenMm.y) / projectedRadiusMm};
+    if (!std::isfinite(point.x) || !std::isfinite(point.y)) return std::nullopt;
+    return point;
+}
+
+// Match vtkInteractorStyleTrackballActor::Rotate for one mouse event. The
+// screen point is relative to the projected actor center and normalized by
+// the projected half-diagonal. VTK ignores an increment if either endpoint
+// leaves its virtual sphere. Return ordered view-up and view-right angles.
+[[nodiscard]] inline std::optional<Vec2> VolumeTrackballRotationDegrees(
+        Vec2 previous, Vec2 current) noexcept {
+    const double previousRadiusSquared = previous.x * previous.x + previous.y * previous.y;
+    const double currentRadiusSquared = current.x * current.x + current.y * current.y;
+    if (!std::isfinite(previous.x) || !std::isfinite(previous.y) ||
+        !std::isfinite(current.x) || !std::isfinite(current.y) ||
+        previousRadiusSquared > 1.0 || currentRadiusSquared > 1.0)
+        return std::nullopt;
+
+    const double viewUpAngle = (std::asin(current.x) - std::asin(previous.x)) * (180.0 / detail::Pi);
+    // VTK display Y increases upward, so right-axis angle is oldY - newY.
+    const double viewRightAngle = (std::asin(previous.y) - std::asin(current.y)) * (180.0 / detail::Pi);
+    if (!std::isfinite(viewUpAngle) || !std::isfinite(viewRightAngle)) return std::nullopt;
+    return Vec2{viewUpAngle, viewRightAngle};
+}
 
 // Match the old axial slider's world-Z displacement. All three interactive
 // planes pass through this P; their independently anchored image centers need
@@ -276,6 +330,85 @@ public:
         const Vec3 axis = camera.u * (second / angle) - camera.v * (first / angle);
         object_ = Rotation::about(axis, angle) * object_;
         return true;
+    }
+
+    // Apply VTK's ordered pair of world-axis rotations for one trackball
+    // event around the active view-up and view-right axes.
+    bool dragTrackball(Plane active, double viewUpDegrees, double viewRightDegrees) noexcept {
+        const auto i = detail::index(active);
+        if (mode_ != Mode::RotateVolume || i >= reference_.size() ||
+            !std::isfinite(viewUpDegrees) || !std::isfinite(viewRightDegrees)) return false;
+        if (std::remainder(viewUpDegrees, 360.0) == 0.0 &&
+            std::remainder(viewRightDegrees, 360.0) == 0.0) return true;
+        const Basis camera = reference_[i].apply(BaseBases[i]);
+        // These are the screen up/right axes after each canvas applies its
+        // plane-specific display transform. The corresponding view-plane
+        // normal is u×v for XY and -(u×v) for XZ/YZ.
+        Vec3 viewUp{};
+        Vec3 viewRight{};
+        switch (active) {
+        case Plane::XY:
+            viewUp = camera.v * -1.0;
+            viewRight = camera.u;
+            break;
+        case Plane::XZ:
+            viewUp = camera.v;
+            viewRight = camera.u;
+            break;
+        case Plane::YZ:
+            viewUp = camera.u * -1.0;
+            viewRight = camera.v;
+            break;
+        }
+        const auto first = detail::Rotation::about(viewUp, viewUpDegrees);
+        const auto second = detail::Rotation::about(viewRight, viewRightDegrees);
+        // vtkInteractorStyleTrackballActor::Prop3DTransform uses
+        // vtkTransform::PostMultiply. Each added transform is applied in
+        // world space, so the right increment left-multiplies the up
+        // increment, which left-multiplies the accumulated actor pose.
+        object_ = second * first * object_;
+        return true;
+    }
+
+    // Build an endpoint pose from vtkInteractorStyleTrackballActor's sphere
+    // mapping. The difference from the press endpoint restores the exact
+    // press pose when the pointer returns, regardless of event subdivision.
+    [[nodiscard]] std::optional<ObjectRotation> trackballRotationBetween(
+            Plane active, Vec2 from, Vec2 to) const noexcept {
+        const auto i = detail::index(active);
+        if (mode_ != Mode::RotateVolume || i >= reference_.size()) return std::nullopt;
+        const auto insideSphere = [](Vec2 point) {
+            const double radiusSquared = point.x * point.x + point.y * point.y;
+            return std::isfinite(point.x) && std::isfinite(point.y) && radiusSquared <= 1.0;
+        };
+        if (!insideSphere(from) || !insideSphere(to)) return std::nullopt;
+
+        const Basis camera = reference_[i].apply(BaseBases[i]);
+        Vec3 viewUp{};
+        Vec3 viewRight{};
+        switch (active) {
+        case Plane::XY:
+            viewUp = camera.v * -1.0;
+            viewRight = camera.u;
+            break;
+        case Plane::XZ:
+            viewUp = camera.v;
+            viewRight = camera.u;
+            break;
+        case Plane::YZ:
+            viewUp = camera.u * -1.0;
+            viewRight = camera.v;
+            break;
+        }
+
+        const auto orientationAt = [viewUp, viewRight](Vec2 point) {
+            const double upDegrees = std::asin(point.x) * (180.0 / detail::Pi);
+            const double rightDegrees = -std::asin(point.y) * (180.0 / detail::Pi);
+            const auto up = detail::Rotation::about(viewUp, upDegrees);
+            const auto right = detail::Rotation::about(viewRight, rightDegrees);
+            return right * up;
+        };
+        return orientationAt(to) * orientationAt(from).inverse();
     }
 
     // If q is the displayed object's forward rotation around P, the source

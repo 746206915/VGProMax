@@ -63,7 +63,8 @@ struct MprSlicePlanResult {
 
 MprSlicePlanResult prepareMprSlices(
     const vg::app::VolumeGeometry& geometry, const vg::app::AppSliceSession& session,
-    const std::array<MprSampleFrame, 3>& frames, ::SliceRequest request, unsigned dirtyViews,
+    const std::array<MprSampleFrame, 3>& frames, const std::array<::SliceRequest, 3>& requests,
+    unsigned dirtyViews,
     const std::array<MprRaster, 3>& currentRasters, bool keepRaster = false,
     bool preserveSpacing = false, const std::array<double, 3>& minimumHalfSpansMm = {});
 

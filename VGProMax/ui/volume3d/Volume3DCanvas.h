@@ -47,6 +47,7 @@ private:
 
 class Volume3DCanvas final : public QVulkanWindow {
 public:
+    friend class Volume3DCanvasRenderer;
     enum class DeviceVolumeStatus {
         Installed, WrongAdapter, NotReady, Unsupported, InvalidVolume,
         Busy, OutOfMemory, Cancelled, TransferFailed
@@ -76,6 +77,9 @@ public:
     // GUI thread, before first exposure. Pins only this window to the matching
     // CUDA adapter. In an already initialized window the adapter cannot change.
     [[nodiscard]] bool configureCudaDevice(int deviceOrdinal);
+    // Configure a Vulkan BDA-capable device for ordinary Host-volume rendering
+    // when no matching CUDA adapter is available.
+    [[nodiscard]] bool configureHostRenderingDevice();
 
     // GUI thread, after this window's Vulkan device is ready and the previous
     // volume retired. On success the sampled image is ready; the borrowed source
@@ -83,6 +87,11 @@ public:
     // Mismatch/unsupported never copies to Host or another device.
     [[nodiscard]] DeviceVolumeStatus setDeviceVolume(const vg::app::CudaVolume& volume,
         float displayLow, float displayHigh, std::stop_token stop = {});
+
+    // Allocate the canonical reconstruction buffer before starting FDK.
+    // The device-local allocation is preferred; registered system memory is
+    // attempted only when Vulkan/CUDA cannot share a device-local allocation.
+    [[nodiscard]] vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
 
     void setDisplayPose(std::optional<vg::reconstruction_roi::VolumePose> pose, bool showReconstructionRoi = false);
 
@@ -136,4 +145,15 @@ private:
     bool volumeChangeInProgress_ = false; // protected by volumeMutex_
     Volume3DCanvasRenderer* renderer_ = nullptr; // owned by QVulkanWindow, GUI thread only
     std::function<void(const QString&)> vulkanFailureHandler_;
+    int cudaDeviceOrdinal_ = -1;
+    VkPhysicalDeviceBufferDeviceAddressFeatures enabledBufferAddressFeatures_{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    VkPhysicalDeviceBufferDeviceAddressFeatures bufferAddressFeatures_{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalHostProperties_{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    bool memoryBudgetEnabled_ = false;
+    bool externalHostMemoryEnabled_ = false;
+#endif
 };

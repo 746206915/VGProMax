@@ -200,6 +200,8 @@ struct IterReconContext {
     std::vector<float> output;
     std::vector<uint16_t> uint16Output;
     std::string outputWindow;
+    void* sharedOutput = nullptr;
+    size_t sharedOutputBytes = 0;
     bool completed = false;
 
     IterReconContext(const ReconParam& input, const IterReconOptions& settings)
@@ -295,6 +297,39 @@ IterReconResult ITER_RECON_CALL IterRecon_ProbeCuda(int deviceId, char* deviceNa
 #endif
 }
 
+IterReconResult ITER_RECON_CALL IterRecon_RequireSharedOutput(IterReconHandle handle,
+    void* devicePointer, size_t byteLength) {
+    if (!handle || !devicePointer) return ITER_RECON_INVALID_ARGUMENT;
+    std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return ITER_RECON_BUSY;
+    if (handle->completed || handle->sharedOutput)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT,
+                    "shared output must be bound once before the first run");
+    const size_t bytesPerVoxel = handle->param.DataType == RECON_DATA_UINT16
+        ? sizeof(uint16_t) : sizeof(float);
+    const size_t voxelCount = handle->geometry.device.voxelCount;
+    if (byteLength != voxelCount * bytesPerVoxel ||
+        reinterpret_cast<std::uintptr_t>(devicePointer) % bytesPerVoxel != 0)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT,
+                    "shared output size or alignment does not match the volume");
+#if defined(ITERRECON_HAS_CUDA)
+    char message[512]{};
+    const int validation = IterCuda_ValidateSharedOutput(handle->param.deviceId, devicePointer,
+        byteLength, handle->param.DataType, message, sizeof(message));
+    if (validation != ITER_CUDA_SUCCESS)
+        return fail(*handle, validation == ITER_CUDA_OUT_OF_MEMORY ? ITER_RECON_OUT_OF_MEMORY :
+            validation == ITER_CUDA_BACKEND_UNAVAILABLE ? ITER_RECON_BACKEND_UNAVAILABLE : ITER_RECON_CUDA_ERROR,
+            message[0] ? message : "shared output is not accessible on the requested CUDA device");
+#else
+    return fail(*handle, ITER_RECON_BACKEND_UNAVAILABLE,
+                "IterativeRecon was built without CUDA support");
+#endif
+    handle->sharedOutput = devicePointer;
+    handle->sharedOutputBytes = byteLength;
+    handle->error.clear();
+    return ITER_RECON_SUCCESS;
+}
+
 IterReconResult ITER_RECON_CALL IterRecon_Run(IterReconHandle handle, const uint16_t* projections) {
     if (!handle) return ITER_RECON_INVALID_ARGUMENT;
     std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
@@ -309,14 +344,18 @@ IterReconResult ITER_RECON_CALL IterRecon_Run(IterReconHandle handle, const uint
     if (!projections) return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "projections is null");
 
     try {
-        handle->output.resize(handle->geometry.device.voxelCount);
+        if (!handle->sharedOutput)
+            handle->output.resize(handle->geometry.device.voxelCount);
 #if defined(ITERRECON_HAS_CUDA)
         char message[512]{};
+        float outputWindow[2]{};
         const int result = IterCuda_Run(handle->param.deviceId, &handle->geometry.device,
             handle->geometry.frames.data(), projections, handle->param.lightImage,
             static_cast<int>(handle->options.algorithm), handle->options.iterations,
             handle->options.subsetCount, handle->options.relaxation,
-            &handle->cancelled, &handle->progress, handle->output.data(), message, sizeof(message));
+            &handle->cancelled, &handle->progress,
+            handle->sharedOutput ? nullptr : handle->output.data(), handle->sharedOutput,
+            handle->param.DataType, outputWindow, message, sizeof(message));
         if (result == ITER_CUDA_CANCELLED) {
             std::vector<float>().swap(handle->output);
             return fail(*handle, ITER_RECON_CANCELLED, message[0] ? message : "reconstruction was cancelled");
@@ -337,7 +376,11 @@ IterReconResult ITER_RECON_CALL IterRecon_Run(IterReconHandle handle, const uint
                         message[0] ? message : "CUDA iterative reconstruction failed");
         }
         handle->completed = true;
-        handle->error.clear();
+        handle->outputWindow.clear();
+        if (handle->sharedOutput && handle->param.DataType == RECON_DATA_UINT16)
+            handle->outputWindow = "UInt16 automatic window [" + std::to_string(outputWindow[0]) + ", " +
+                                   std::to_string(outputWindow[1]) + "]";
+        handle->error = handle->outputWindow;
         return ITER_RECON_SUCCESS;
 #else
         return fail(*handle, ITER_RECON_BACKEND_UNAVAILABLE,
@@ -361,6 +404,8 @@ IterReconResult ITER_RECON_CALL IterRecon_CopyOutput(IterReconHandle handle, flo
     std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
     if (!lock.owns_lock()) return ITER_RECON_BUSY;
     if (!handle->completed) return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "completed output is unavailable");
+    if (handle->sharedOutput)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "shared output is stored in the bound external allocation");
     if (elementCount != handle->geometry.device.voxelCount)
         return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "output element count does not match volume dimensions");
     std::copy(handle->output.begin(), handle->output.end(), output);
@@ -374,6 +419,8 @@ IterReconResult ITER_RECON_CALL IterRecon_CopyOutputUInt16(IterReconHandle handl
     std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
     if (!lock.owns_lock()) return ITER_RECON_BUSY;
     if (!handle->completed) return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "completed output is unavailable");
+    if (handle->sharedOutput)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "shared output is stored in the bound external allocation");
     const size_t voxelCount = handle->geometry.device.voxelCount;
     if (elementCount != voxelCount)
         return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "output element count does not match volume dimensions");
@@ -445,6 +492,8 @@ IterReconResult ITER_RECON_CALL IterRecon_GetOutput(IterReconHandle handle, cons
     std::unique_lock<std::mutex> lock(handle->runMutex, std::try_to_lock);
     if (!lock.owns_lock()) return ITER_RECON_BUSY;
     if (!handle->completed) return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "completed output is unavailable");
+    if (handle->sharedOutput)
+        return fail(*handle, ITER_RECON_INVALID_ARGUMENT, "shared output is stored in the bound external allocation");
     *output = handle->output.data();
     handle->error.clear();
     return ITER_RECON_SUCCESS;

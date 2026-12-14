@@ -124,6 +124,7 @@ AppSliceSession& AppSliceSession::operator=(AppSliceSession&& other) noexcept {
 void AppSliceSession::clear() noexcept {
     if (handle_) Slice_Destroy(std::exchange(handle_, nullptr));
     cudaVolume_.reset();
+    sharedHostData_ = nullptr;
     QByteArray{}.swap(bytes_);
     hostInfo_ = {};
     backend_ = SLICE_BACKEND_CPU;
@@ -133,6 +134,7 @@ void AppSliceSession::clear() noexcept {
 void AppSliceSession::swap(AppSliceSession& other) noexcept {
     bytes_.swap(other.bytes_);
     std::swap(cudaVolume_, other.cudaVolume_);
+    std::swap(sharedHostData_, other.sharedHostData_);
     std::swap(handle_, other.handle_);
     std::swap(hostInfo_, other.hostInfo_);
     std::swap(backend_, other.backend_);
@@ -266,6 +268,51 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
         return FailSlice(error, QStringLiteral("Unable to create resident CUDA slice session"), status);
     if (!candidate.handle_)
         return Fail(error, QStringLiteral("VolumeSlice returned no CUDA slice session."));
+    swap(candidate);
+    if (error) error->clear();
+    return true;
+}
+
+bool AppSliceSession::installSharedHost(const CudaVolume& volume, QString* error) {
+    const auto* source = volume.view();
+    if (!source || !source->systemMemory || !source->hostAddress || !source->sharedStorage ||
+        source->deviceOrdinal < 0 ||
+        (source->scalarType != vg::imaging::ScalarType::Float32 &&
+         source->scalarType != vg::imaging::ScalarType::UInt16))
+        return Fail(error, QStringLiteral("Invalid shared system-memory reconstruction volume."));
+
+    const auto& geom = source->geometry;
+    const auto scalarBytes = vg::imaging::ScalarTypeSize(source->scalarType);
+    std::uint64_t required = scalarBytes;
+    for (const auto size : geom.sizeXYZ) {
+        if (!size || required > (std::numeric_limits<std::uint64_t>::max)() / size)
+            return Fail(error, QStringLiteral("Invalid or overflowing shared volume dimensions."));
+        required *= size;
+    }
+    if (source->byteLength != required || source->hostAddress > (std::numeric_limits<std::uintptr_t>::max)() ||
+        source->hostAddress % scalarBytes != 0)
+        return Fail(error, QStringLiteral("Invalid shared system-memory volume byte range."));
+
+    SliceCreateInfo info{};
+    if (!MapScalar(source->scalarType, info.scalarType))
+        return Fail(error, QStringLiteral("Unsupported shared volume scalar type."));
+    info.sizeX = geom.sizeXYZ[0];
+    info.sizeY = geom.sizeXYZ[1];
+    info.sizeZ = geom.sizeXYZ[2];
+    if (!NarrowSpacing(geom.spacingMm[0], info.spacing.x) ||
+        !NarrowSpacing(geom.spacingMm[1], info.spacing.y) ||
+        !NarrowSpacing(geom.spacingMm[2], info.spacing.z) ||
+        !NarrowVector(geom.centerMm, info.center) || !NarrowAxis(geom.axisX, info.axisX) ||
+        !NarrowAxis(geom.axisY, info.axisY) || !NarrowAxis(geom.axisZ, info.axisZ))
+        return Fail(error, QStringLiteral("Invalid or out-of-range shared volume geometry."));
+
+    AppSliceSession candidate;
+    candidate.cudaVolume_ = volume;
+    candidate.sharedHostData_ = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source->hostAddress));
+    candidate.hostInfo_ = info;
+    candidate.hostInfo_.source.host = {candidate.sharedHostData_, source->byteLength};
+    candidate.backend_ = SLICE_BACKEND_CPU;
+    if (!candidate.createHostHandle(error)) return false;
     swap(candidate);
     if (error) error->clear();
     return true;
