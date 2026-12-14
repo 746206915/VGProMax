@@ -36,6 +36,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace vg::ui {
@@ -52,7 +53,6 @@ using mpr::planner::mprVector;
 using mpr::planner::prepareMprSlices;
 
 namespace {
-
 std::array<double, 3> xyz(mprInput::Vec3 vector) {
     return {vector.x, vector.y, vector.z};
 }
@@ -103,6 +103,7 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
     connect(views_.showReconstructionRoi, &QCheckBox::toggled, this, &MprWorkspaceController::roiToggled);
     connect(views_.reset, &QToolButton::clicked, this, &MprWorkspaceController::resetViews);
     connect(inputs_.rotationModes, &QButtonGroup::idClicked, this, &MprWorkspaceController::changeRotationMode);
+    connect(inputs_.applySliceAngles, &QPushButton::clicked, this, &MprWorkspaceController::applySliceAngles);
     connect(inputs_.applyBody, &QPushButton::clicked, this, &MprWorkspaceController::applyBodyAngles);
     connect(&reconPanel_, &ReconPanel::parametersChanged, this, &MprWorkspaceController::syncBodyRoiGrid);
     connect(inputs_.saveSlice, &QPushButton::clicked, this, &MprWorkspaceController::saveSliceSettings);
@@ -131,6 +132,12 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
                 [this, index] { markCenterEdited(index); });
         connect(inputs_.centerSliders[index], &QSlider::valueChanged, this,
                 [this, index](int value) { setCenterFromSlider(index, value); });
+    }
+    for (std::size_t index = 0; index < inputs_.sliceRotationAngles.size(); ++index) {
+        auto* angle = inputs_.sliceRotationAngles[index];
+        const auto markEdited = [this, index] { sliceAngleDrafts_[index] = true; };
+        connect(angle, &QDoubleSpinBox::valueChanged, this, markEdited);
+        connect(angle->findChild<QLineEdit*>(), &QLineEdit::textEdited, this, markEdited);
     }
     for (std::size_t index = 0; index < inputs_.bodyAngles.size(); ++index) {
         auto* angle = inputs_.bodyAngles[index];
@@ -211,11 +218,13 @@ void MprWorkspaceController::syncModeControls() {
     }
     inputs_.rotateCrosshair->setEnabled(tabs_.currentWidget() == views_.page);
     inputs_.rotateVolume->setEnabled(tabs_.currentWidget() != views_.page);
+    inputs_.rotationControls->setVisible(mode == mprInput::Mode::RotateCrosshair);
     inputs_.bodyControls->setVisible(mode == mprInput::Mode::RotateVolume);
     {
         const QSignalBlocker roiBlocker(views_.showReconstructionRoi);
         views_.showReconstructionRoi->setChecked(view_.showReconstructionRoi);
     }
+    syncSliceAngles();
     syncBodyAngles(bodyView_.orientation);
     syncOffsetFields(true);
     bodyCenterDrafts_ = centerDrafts;
@@ -239,8 +248,9 @@ void MprWorkspaceController::syncSlabControls() {
             views_.slabPixels[index]->setValue(1);
             views_.slabPixels[index]->setEnabled(false);
         } else {
-            views_.slabPixels[index]->setRange(2, 64);
-            views_.slabPixels[index]->setValue(std::clamp(view_.slabPixels[index], 2, 64));
+            views_.slabPixels[index]->setRange(1, (std::numeric_limits<int>::max)());
+            views_.slabPixels[index]->setValue(std::clamp(view_.slabPixels[index], 1,
+                                                           (std::numeric_limits<int>::max)()));
             views_.slabPixels[index]->setEnabled(canEdit_());
         }
         views_.slabModes[index]->setProperty("syncingSlabControls", false);
@@ -281,6 +291,9 @@ void MprWorkspaceController::setEditingAllowed(bool allowed) {
     for (auto* center : inputs_.centers) center->setEnabled(enabled);
     for (auto* slider : inputs_.centerSliders) slider->setEnabled(enabled);
     inputs_.applyBody->setEnabled(enabled);
+    const bool sliceAnglesEnabled = enabled && view_.orientation.mode() == mprInput::Mode::RotateCrosshair;
+    for (auto* angle : inputs_.sliceRotationAngles) angle->setEnabled(sliceAnglesEnabled);
+    inputs_.applySliceAngles->setEnabled(sliceAnglesEnabled);
     for (auto* count : inputs_.bodyRoiCounts)
         count->setEnabled(enabled && view_.orientation.mode() == mprInput::Mode::RotateVolume &&
                           view_.reconstructedGridRotation.has_value());
@@ -519,6 +532,7 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
         crosshairView_.displayFrameSizesMm = view_.displayFrameSizesMm;
         crosshairView_.displayFrameCenters = view_.displayFrameCenters;
         crosshairView_.displayFrameInitialized = view_.displayFrameInitialized;
+        crosshairView_.sliceRotationAngles = view_.sliceRotationAngles;
         crosshairView_.layer = view_.layer;
     } else {
         bodyView_.orientation = view_.orientation;
@@ -531,6 +545,7 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
         bodyView_.displayFrameSizesMm = view_.displayFrameSizesMm;
         bodyView_.displayFrameCenters = view_.displayFrameCenters;
         bodyView_.displayFrameInitialized = view_.displayFrameInitialized;
+        bodyView_.sliceRotationAngles = view_.sliceRotationAngles;
         bodyView_.layer = view_.layer;
     }
     showSlices(prepared.slices);
@@ -595,7 +610,9 @@ bool MprWorkspaceController::applyOrientation(const Orientation& candidate, std:
     if (!commitMpr(*geometry, live, *view_.pivot, shift, view_.locatorOffset, centers, mask, !crosshair,
                    crosshair ? BodyEdit::None : BodyEdit::Rotate, !crosshair))
         return false;
-    if (!crosshair) {
+    if (crosshair) {
+        syncSliceAngles();
+    } else {
         syncBodyAngles(candidate);
         if (live.mode() == mprInput::Mode::RotateVolume) syncOffsetFields();
     }
@@ -642,7 +659,7 @@ MprWorkspaceController::Vec3 MprWorkspaceController::bodyOffset(const app::Volum
 
 void MprWorkspaceController::updateRotationHelp(int mode) {
     inputs_.rotationHelp->setText(mode == 0
-        ? QStringLiteral("左拖交点定位，右拖旋转十字线；本图不变，另两面重新切片。")
+        ? QStringLiteral("左拖交点定位，右拖旋转十字线。rotationXDeg / rotationYDeg / rotationZDeg 使用切片模块的 X→Y→Z 角度；应用时三面一起重切。")
         : QStringLiteral("右键按住中心交点并拖动可平移体数据；从中心外按下并拖动可旋转体数据。三张切片的橙色 ROI 框保持固定。重建体位姿同步到参数，不会启动重建。"));
 }
 
@@ -650,6 +667,7 @@ void MprWorkspaceController::changeRotationMode(int mode) {
     const auto tool = mode == 0 ? mprInput::Mode::RotateCrosshair : mprInput::Mode::RotateVolume;
     if (tool == view_.orientation.mode()) return;
     endDrag();
+    sliceAngleDrafts_.fill(false);
     saveActiveModeState();
     if (!modeStatesInitialized_) {
         view_.orientation.setMode(tool);
@@ -830,6 +848,34 @@ bool MprWorkspaceController::checkNumber(QAbstractSpinBox* field) {
     return false;
 }
 
+void MprWorkspaceController::syncSliceAngles(bool discardDrafts) {
+    if (discardDrafts) sliceAngleDrafts_.fill(false);
+    for (std::size_t index = 0; index < inputs_.sliceRotationAngles.size(); ++index)
+        if (!sliceAngleDrafts_[index])
+            writeNumber(inputs_.sliceRotationAngles[index], crosshairView_.sliceRotationAngles[index]);
+}
+
+void MprWorkspaceController::applySliceAngles() {
+    for (auto* angle : inputs_.sliceRotationAngles)
+        if (!checkNumber(angle)) return;
+    endDrag();
+    const auto geometry = currentGeometry_();
+    if (!geometry || !view_.pivot || !canEdit_() ||
+        view_.orientation.mode() != mprInput::Mode::RotateCrosshair) return;
+    std::array<double, 3> angles{};
+    for (std::size_t index = 0; index < angles.size(); ++index)
+        angles[index] = inputs_.sliceRotationAngles[index]->enteredValue();
+    auto candidate = view_.orientation;
+    if (!candidate.setReferenceEuler(mprVector(angles))) return;
+    const auto imageCenters = mprImageCenters(*geometry, candidate, *view_.pivot);
+    if (!commitMpr(*geometry, candidate, *view_.pivot, view_.sourceShift, view_.locatorOffset,
+                   imageCenters, allMprViews)) return;
+    view_.sliceRotationAngles = angles;
+    crosshairView_.sliceRotationAngles = angles;
+    syncSliceAngles(true);
+    saveActiveModeState();
+}
+
 void MprWorkspaceController::applyBodyAngles() {
     for (auto* angle : inputs_.bodyAngles)
         if (!checkNumber(angle)) return;
@@ -901,7 +947,12 @@ void MprWorkspaceController::resetViews() {
     view_.layer = layer;
     if (view_.orientation.mode() == mprInput::Mode::RotateCrosshair) crosshairView_ = view_;
     else bodyView_ = view_;
+    if (view_.orientation.mode() == mprInput::Mode::RotateCrosshair) {
+        view_.sliceRotationAngles.fill(0.0);
+        crosshairView_.sliceRotationAngles.fill(0.0);
+    }
     syncOffsetFields(true);
+    syncSliceAngles(true);
     syncBodyAngles(bodyView_.orientation, resetReconstruction || !view_.reconstructedGridRotation);
     syncSlabControls();
     grayWindow_.resetMprWindow();
@@ -916,26 +967,28 @@ void MprWorkspaceController::changeBlend(std::size_t viewIndex, int mode) {
     if (mode == 0 && view_.blendModes[viewIndex] != 0)
         view_.previousSlabPixels[viewIndex] = view_.slabPixels[viewIndex];
     view_.blendModes[viewIndex] = mode;
-    view_.slabPixels[viewIndex] = mode == 0 ? 1 : std::clamp(view_.previousSlabPixels[viewIndex], 2, 64);
+    view_.slabPixels[viewIndex] = mode == 0 ? 1 : std::clamp(view_.previousSlabPixels[viewIndex], 1,
+                                                             (std::numeric_limits<int>::max)());
     if (mode != 0) view_.previousSlabPixels[viewIndex] = view_.slabPixels[viewIndex];
     syncSlabControls();
-    refreshSlab();
+    refreshSlab(viewIndex);
 }
 
 void MprWorkspaceController::changeSlabPixels(std::size_t viewIndex, int pixels) {
     if (viewIndex >= views_.slabPixels.size() || view_.blendModes[viewIndex] == 0) return;
-    view_.slabPixels[viewIndex] = std::clamp(pixels, 2, 64);
+    view_.slabPixels[viewIndex] = std::clamp(pixels, 1, (std::numeric_limits<int>::max)());
     view_.previousSlabPixels[viewIndex] = view_.slabPixels[viewIndex];
     syncSlabControls();
-    refreshSlab();
+    refreshSlab(viewIndex);
 }
 
-void MprWorkspaceController::refreshSlab() {
+void MprWorkspaceController::refreshSlab(std::size_t viewIndex) {
+    if (viewIndex >= view_.blendModes.size()) return;
     endDrag();
     const auto geometry = currentGeometry_();
     if (geometry && view_.pivot && canEdit_())
         commitMpr(*geometry, view_.orientation, *view_.pivot, view_.sourceShift, view_.locatorOffset,
-                  view_.centers, allMprViews);
+                  view_.centers, 1u << viewIndex);
 }
 
 void MprWorkspaceController::saveSliceTiff(std::size_t viewIndex, bool currentWindow) {
@@ -973,7 +1026,9 @@ void MprWorkspaceController::saveSliceTiff(std::size_t viewIndex, bool currentWi
 }
 
 void MprWorkspaceController::saveSliceSettings() {
-    const std::array<QAbstractSpinBox*, 3> fields{inputs_.centers[0], inputs_.centers[1], inputs_.centers[2]};
+    const std::array<QAbstractSpinBox*, 6> fields{
+        inputs_.centers[0], inputs_.centers[1], inputs_.centers[2],
+        inputs_.sliceRotationAngles[0], inputs_.sliceRotationAngles[1], inputs_.sliceRotationAngles[2]};
     QAbstractSpinBox* first = nullptr;
     QString message;
     for (auto* field : fields) {
@@ -988,19 +1043,13 @@ void MprWorkspaceController::saveSliceSettings() {
         first->setFocus(Qt::OtherFocusReason);
         return;
     }
-    auto bodyAngles = xyz(bodyView_.orientation.objectEulerDegrees());
-    for (auto& angle : bodyAngles) {
-        angle = std::fmod(angle, 360.0);
-        if (angle < 0.0) angle += 360.0;
-        if (angle >= 360.0) angle = 0.0;
-    }
     const auto geometry = currentGeometry_();
     const auto centerOffset = view_.orientation.mode() == mprInput::Mode::RotateVolume && geometry
         ? xyz(bodyOffset(*geometry)) : xyz(view_.locatorOffset);
     nlohmann::json settings = {
-        {"formatVersion", 3},
+        {"formatVersion", 4},
         {"centerOffsetXYZMm", centerOffset},
-        {"rotationDegreesXYZ", bodyAngles}
+        {"sliceRotationDegreesXYZ", crosshairView_.sliceRotationAngles}
     };
     constexpr std::array names{"XY", "XZ", "YZ"};
     for (std::size_t index = 0; index < names.size(); ++index) {

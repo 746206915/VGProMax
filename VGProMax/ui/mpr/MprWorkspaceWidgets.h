@@ -46,6 +46,9 @@ struct MprWorkspaceInputWidgets {
     QPushButton* rotateCrosshair = nullptr;
     QPushButton* rotateVolume = nullptr;
     QLabel* rotationHelp = nullptr;
+    QWidget* rotationControls = nullptr;
+    std::array<ParameterDoubleSpinBox*, 3> sliceRotationAngles{};
+    QPushButton* applySliceAngles = nullptr;
     QWidget* bodyControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};

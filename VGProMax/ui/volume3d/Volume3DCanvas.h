@@ -1,12 +1,15 @@
 #pragma once
 
 #include "../../mpr/MprCore.h"
+#include "../../mpr/MprInteractionGeometry.h"
 #include "../../app/CudaVolume.h"
 #include "../reconstruction/ReconstructionRoiGeometry.h"
 
 #include <QByteArray>
 #include <QColor>
 #include <QMutex>
+#include <QPointF>
+#include <QSize>
 #include <QVulkanInstance>
 #include <QVulkanWindow>
 
@@ -18,6 +21,9 @@
 #include <stop_token>
 
 class Volume3DCanvasRenderer;
+class QEvent;
+class QMouseEvent;
+class QWheelEvent;
 
 // Shares immutable volume storage. Borrowed bytes and views require a snapshot that
 // stays alive and is neither reassigned nor moved from while in use.
@@ -131,10 +137,24 @@ private:
         std::optional<vg::reconstruction_roi::VolumePose> pose;
         bool showReconstructionRoi = false;
     };
+    struct InteractionState {
+        vg::mpr::interaction::detail::Rotation rotation{};
+        double zoom = 1.0;
+    };
     QVulkanWindowRenderer* createRenderer() override;
+    bool event(QEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
     bool storeVolume(const vg::mpr::VolumeView& volume, const QByteArray* ownedBytes);
     VolumeState volumeState() const;
     DisplayState displayState(std::optional<std::uint64_t> revision) const;
+    InteractionState interactionState() const;
+    bool updateInteractionDrag(QPointF position);
+    void endInteractionDrag(QPointF position, bool canceled);
+    void resetInteractionLocked() noexcept;
 
     QColor background_;
     mutable QMutex volumeMutex_;
@@ -142,6 +162,8 @@ private:
         std::make_shared<const Volume3DSnapshot::ReadLease>();
     VolumeState volume_;
     DisplayState display_;
+    vg::mpr::interaction::detail::Rotation interactionRotation_{};
+    double interactionZoom_ = 1.0;
     bool volumeChangeInProgress_ = false; // protected by volumeMutex_
     Volume3DCanvasRenderer* renderer_ = nullptr; // owned by QVulkanWindow, GUI thread only
     std::function<void(const QString&)> vulkanFailureHandler_;
@@ -156,4 +178,9 @@ private:
     bool memoryBudgetEnabled_ = false;
     bool externalHostMemoryEnabled_ = false;
 #endif
+
+    Qt::MouseButton interactionDragButton_ = Qt::NoButton;
+    QPointF interactionDragPosition_;
+    QSize interactionDragSize_;
+    bool interactionMouseGrabbed_ = false;
 };

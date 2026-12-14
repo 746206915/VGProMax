@@ -145,16 +145,16 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     result.volumeInfo = fluentRole(new QLabel(QStringLiteral("未加载体数据")), "caption");
     result.volumeInfo->setObjectName(QStringLiteral("workspaceVolumeInfo"));
     statusLayout->addWidget(result.volumeInfo);
-    result.vulkanIndicator = fluentRole(new QLabel, "caption");
-    result.vulkanIndicator->setObjectName(QStringLiteral("vulkanStatusIndicator"));
-    result.vulkanIndicator->setProperty(fluent_detail::statusProperty, QStringLiteral("unavailable"));
-    result.vulkanIndicator->setAccessibleName(QStringLiteral("Vulkan 未加载"));
-    statusLayout->addWidget(result.vulkanIndicator);
+    result.projectionInfo = fluentRole(new QLabel, "caption");
+    result.projectionInfo->setObjectName(QStringLiteral("projectionStatusIndicator"));
+    result.projectionInfo->setProperty(fluent_detail::statusProperty, QStringLiteral("unavailable"));
+    result.projectionInfo->setAccessibleName(QStringLiteral("投影图-未加载到内存"));
+    statusLayout->addWidget(result.projectionInfo);
     footer.setContentsMargins(12, 5, 12, 5);
     footer.setSizeGripEnabled(false);
     footer.addPermanentWidget(result.statusCapsule);
-    setIndicatorState(*result.vulkanIndicator, false, QStringLiteral("Vulkan 已加载"),
-                      QStringLiteral("Vulkan 未加载"));
+    setIndicatorState(*result.projectionInfo, false, QStringLiteral("投影图-已加载到内存"),
+                      QStringLiteral("投影图-未加载到内存"));
     if (!logNotice.isEmpty()) {
         auto* logLocation = new QLabel(logNotice);
         logLocation->setProperty("vgFluentRole", QStringLiteral("caption"));

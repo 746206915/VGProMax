@@ -6,14 +6,18 @@
 #include "../../imaging/ScalarType.h"
 
 #include <QDebug>
+#include <QEvent>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QSize>
 #include <QThread>
 #include <QVersionNumber>
 #include <QVulkanFunctions>
 #include <QWindow>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <array>
@@ -38,6 +42,31 @@
 namespace {
 
 namespace roi = vg::reconstruction_roi;
+namespace interaction = vg::mpr::interaction;
+
+constexpr double volume3DZoomPerNotch = 1.25;
+constexpr double angleUnitsPerNotch = 120.0;
+constexpr double touchpadPixelsPerNotch = 80.0;
+constexpr double minVolume3DZoom = 1.0;
+constexpr double maxVolume3DZoom = 32.0;
+
+double wheelNotches(const QWheelEvent& event) {
+    if (!event.pixelDelta().isNull())
+        return event.pixelDelta().y() / touchpadPixelsPerNotch;
+    return event.angleDelta().y() / angleUnitsPerNotch;
+}
+
+std::optional<interaction::Vec2> trackballPoint(QPointF position, QSize viewport) {
+    if (viewport.isEmpty())
+        return std::nullopt;
+    const double width = viewport.width();
+    const double height = viewport.height();
+    const double radius = 0.5 * std::hypot(width, height);
+    if (!(radius > 0.0) || !std::isfinite(radius))
+        return std::nullopt;
+    return interaction::VolumeTrackballPoint(
+        {position.x() - 0.5 * width, 0.5 * height - position.y()}, {0.0, 0.0}, radius);
+}
 
 void queueCanvasUpdate(QWindow* window) {
     QMetaObject::invokeMethod(window, [window] {
@@ -120,6 +149,18 @@ struct Camera {
 static_assert(sizeof(Camera) == 120 && offsetof(Camera, projection) == 48 && offsetof(Camera, center) == 80 &&
               offsetof(Camera, volumeInfo) == 96 && offsetof(Camera, volumeAddress) == 112);
 constexpr VkShaderStageFlags kCameraStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+void applyInteractionRotation(Camera& camera, const interaction::detail::Rotation& rotation) {
+    const auto apply = [&rotation](std::array<float, 4>& axis) {
+        const auto transformed = rotation.apply(interaction::Vec3{axis[0], axis[1], axis[2]});
+        axis[0] = static_cast<float>(transformed.x);
+        axis[1] = static_cast<float>(transformed.y);
+        axis[2] = static_cast<float>(transformed.z);
+    };
+    apply(camera.axisX);
+    apply(camera.axisY);
+    apply(camera.axisZ);
+}
 
 struct VolumeFrame {
     Camera camera;
@@ -1582,6 +1623,7 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     // This is before this frame records any references to the old volume.
     if (!releaseVolumeAfterIdle())
         return;
+    window_.resetInteractionLocked();
     attemptedRevision_ = state.revision;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (!deviceLost_ && state.device.source) {
@@ -1653,12 +1695,17 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     const float height = static_cast<float>(area.extent.height);
     const float aspect = width / height;
     const auto display = window_.displayState(attemptedRevision_);
+    const auto interactionState = window_.interactionState();
     const auto& original = volumeFrame_.camera;
     Camera fitted = original;
     if (display.pose && !applyDisplayPose(fitted, volumeFrame_, *display.pose))
         return;
-    fitted.projection[0] = std::max(original.projection[0], original.projection[1] * aspect) * 1.1f;
+    applyInteractionRotation(fitted, interactionState.rotation);
+    fitted.projection[0] = std::max(projectedHalfSpan(fitted, 0),
+                                    projectedHalfSpan(fitted, 1) * aspect) * 1.1f;
     fitted.projection[1] = fitted.projection[0] / aspect;
+    fitted.projection[2] = projectedHalfSpan(fitted, 2) + 1e-4f;
+    fitted.projection[3] = 2.0f * fitted.projection[2];
     if (display.showReconstructionRoi && display.pose && display.pose->halfLengthsMm) {
         const std::array halfLengths{
             (*display.pose->halfLengthsMm)[0] / volumeFrame_.unitMm,
@@ -1679,6 +1726,8 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     }
     const bool volumeFitsView = std::abs(fitted.center[0]) <= fitted.projection[0] + projectedHalfSpan(fitted, 0) &&
                                 std::abs(fitted.center[1]) <= fitted.projection[1] + projectedHalfSpan(fitted, 1);
+    fitted.projection[0] = static_cast<float>(fitted.projection[0] / interactionState.zoom);
+    fitted.projection[1] = static_cast<float>(fitted.projection[1] / interactionState.zoom);
 
     VkViewport viewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
     functions_->vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
@@ -1917,6 +1966,155 @@ void Volume3DCanvas::setDisplayPose(std::optional<roi::VolumePose> pose, bool sh
     queueCanvasUpdate(this);
 }
 
+bool Volume3DCanvas::event(QEvent* event) {
+    switch (event->type()) {
+    case QEvent::UngrabMouse:
+    case QEvent::WindowDeactivate:
+    case QEvent::Hide: {
+        const QPointer<Volume3DCanvas> guard(this);
+        const bool handled = QVulkanWindow::event(event);
+        if (guard)
+            endInteractionDrag(interactionDragPosition_, true);
+        return handled;
+    }
+    default:
+        break;
+    }
+    return QVulkanWindow::event(event);
+}
+
+void Volume3DCanvas::wheelEvent(QWheelEvent* event) {
+    const QPointF position = event->position();
+    const QSize logicalSize = size();
+    const double notches = wheelNotches(*event);
+    if (event->modifiers() != Qt::NoModifier || notches == 0.0 ||
+        !(position.x() >= 0.0 && position.x() < logicalSize.width() &&
+          position.y() >= 0.0 && position.y() < logicalSize.height())) {
+        QVulkanWindow::wheelEvent(event);
+        return;
+    }
+
+    bool changed = false;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        if (volume_.snapshot.hasVolume() || volume_.device.source) {
+            const double current = interactionZoom_;
+            const double factor = std::pow(volume3DZoomPerNotch,
+                                           std::clamp(notches, -64.0, 64.0));
+            const double target = std::clamp(current * factor,
+                                             minVolume3DZoom, maxVolume3DZoom);
+            if (target != current) {
+                interactionZoom_ = target;
+                changed = true;
+            }
+        }
+    }
+    if (!changed) {
+        QVulkanWindow::wheelEvent(event);
+        return;
+    }
+    event->accept();
+    if (isExposed())
+        requestUpdate();
+}
+
+void Volume3DCanvas::mousePressEvent(QMouseEvent* event) {
+    if (interactionDragButton_ != Qt::NoButton) {
+        event->accept();
+        return;
+    }
+    if (event->button() != Qt::LeftButton || !hasVolume() || size().isEmpty()) {
+        QVulkanWindow::mousePressEvent(event);
+        return;
+    }
+
+    interactionDragButton_ = event->button();
+    interactionDragPosition_ = event->position();
+    interactionDragSize_ = size();
+    interactionMouseGrabbed_ = isExposed() && setMouseGrabEnabled(true);
+    event->accept();
+}
+
+void Volume3DCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton)
+        mousePressEvent(event);
+    else
+        QVulkanWindow::mouseDoubleClickEvent(event);
+}
+
+void Volume3DCanvas::mouseMoveEvent(QMouseEvent* event) {
+    if (interactionDragButton_ == Qt::NoButton) {
+        QVulkanWindow::mouseMoveEvent(event);
+        return;
+    }
+    event->accept();
+    if (!event->buttons().testFlag(interactionDragButton_)) {
+        endInteractionDrag(interactionDragPosition_, true);
+        return;
+    }
+    if (!updateInteractionDrag(event->position()))
+        endInteractionDrag(interactionDragPosition_, true);
+}
+
+void Volume3DCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (interactionDragButton_ == Qt::NoButton || event->button() != interactionDragButton_) {
+        QVulkanWindow::mouseReleaseEvent(event);
+        return;
+    }
+    event->accept();
+    endInteractionDrag(event->position(), false);
+}
+
+bool Volume3DCanvas::updateInteractionDrag(QPointF position) {
+    if (interactionDragButton_ == Qt::NoButton)
+        return false;
+    const auto previous = trackballPoint(interactionDragPosition_, interactionDragSize_);
+    const auto current = trackballPoint(position, interactionDragSize_);
+    interactionDragPosition_ = position;
+    if (!previous || !current)
+        return true;
+
+    const auto delta = interaction::VolumeTrackballRotationDegrees(*previous, *current);
+    if (!delta)
+        return true;
+
+    bool changed = false;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        if (volume_.snapshot.hasVolume() || volume_.device.source) {
+            const auto viewUp = interaction::detail::Rotation::about({0.0, -1.0, 0.0}, delta->x);
+            const auto viewRight = interaction::detail::Rotation::about({1.0, 0.0, 0.0}, delta->y);
+            interactionRotation_ = viewRight * viewUp * interactionRotation_;
+            changed = true;
+        }
+    }
+    if (changed && isExposed())
+        requestUpdate();
+    return true;
+}
+
+void Volume3DCanvas::endInteractionDrag(QPointF position, bool canceled) {
+    if (interactionDragButton_ == Qt::NoButton)
+        return;
+    if (!canceled)
+        updateInteractionDrag(position);
+    interactionDragButton_ = Qt::NoButton;
+    interactionDragSize_ = {};
+    if (std::exchange(interactionMouseGrabbed_, false))
+        setMouseGrabEnabled(false);
+}
+
+Volume3DCanvas::InteractionState Volume3DCanvas::interactionState() const {
+    QMutexLocker locker(&volumeMutex_);
+    return {interactionRotation_, interactionZoom_};
+}
+
+void Volume3DCanvas::resetInteractionLocked() noexcept {
+    QMutexLocker locker(&volumeMutex_);
+    interactionRotation_ = {};
+    interactionZoom_ = minVolume3DZoom;
+}
+
 bool Volume3DCanvas::configureCudaDevice(int ordinal) {
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (QThread::currentThread() != thread() || renderer_ || isExposed() || !vulkanInstance() ||
@@ -2029,6 +2227,8 @@ Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(const vg::app
         if (status == DeviceVolumeStatus::Installed) {
             volume_.device = std::move(candidate);
             volume_.revision = revision;
+            interactionRotation_ = {};
+            interactionZoom_ = minVolume3DZoom;
         }
         volumeChangeInProgress_ = false;
     }
@@ -2078,6 +2278,8 @@ bool Volume3DCanvas::storeVolume(const vg::mpr::VolumeView& volume, const QByteA
         retired = std::exchange(volume_.device, DeviceState{});
         volume_.snapshot = std::move(replacement);
         display_ = {};
+        interactionRotation_ = {};
+        interactionZoom_ = minVolume3DZoom;
         ++volume_.revision;
     }
     queueCanvasUpdate(this);
@@ -2104,6 +2306,8 @@ bool Volume3DCanvas::retireVolume() {
             volume_.snapshot = {};
             oldSource = std::exchange(volume_.device, DeviceState{});
             display_ = {};
+            interactionRotation_ = {};
+            interactionZoom_ = minVolume3DZoom;
             ++volume_.revision;
         }
     }
@@ -2128,6 +2332,8 @@ void Volume3DCanvas::clearVolume() {
             return;
         volume_.snapshot = {};
         retired = std::exchange(volume_.device, DeviceState{});
+        interactionRotation_ = {};
+        interactionZoom_ = minVolume3DZoom;
         ++volume_.revision;
     }
     queueCanvasUpdate(this);

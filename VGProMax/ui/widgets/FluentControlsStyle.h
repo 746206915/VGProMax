@@ -45,6 +45,7 @@ inline constexpr char roleProperty[] = "vgFluentRole";
 inline constexpr char appearanceProperty[] = "vgAppearanceMode";
 inline constexpr char statusProperty[] = "vgStatus";
 inline constexpr char fontAwesomeIconProperty[] = "vgFontAwesomeIcon";
+inline constexpr char compactFontAwesomeIconProperty[] = "vgCompactFontAwesomeIcon";
 
 struct Neutrals {
     const char* canvas;
@@ -159,6 +160,7 @@ inline char32_t fontAwesomeCodepoint(const QString& name) {
         {QStringLiteral("image"), 0xf03e}, {QStringLiteral("search-plus"), 0xf00e},
         {QStringLiteral("search-minus"), 0xf010}, {QStringLiteral("sun"), 0xf185},
         {QStringLiteral("moon"), 0xf186}, {QStringLiteral("circle"), 0xf111},
+        {QStringLiteral("eye"), 0xf06e}, {QStringLiteral("eye-slash"), 0xf070},
         {QStringLiteral("check"), 0xf00c}, {QStringLiteral("times"), 0xf00d}
     };
     return static_cast<char32_t>(codepoints.value(name, 0));
@@ -190,6 +192,41 @@ inline QIcon fontAwesomeIcon(const Theme& theme, const QString& name) {
         painter.drawText(QRectF(4, 4, 56, 56), Qt::AlignCenter, text);
     }
     return QIcon(pixmap);
+}
+
+inline QIcon compactFontAwesomeIcon(const Theme& theme, const QString& name,
+                                    bool checked = false, bool enabled = true) {
+    const auto glyphName = name == QStringLiteral("crosshairs") && !checked
+        ? QStringLiteral("eye-slash") : name;
+    const char32_t codepoint = fontAwesomeCodepoint(glyphName);
+    if (!codepoint) return {};
+    QPixmap pixmap(64, 64);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    const QString glyphColor = !enabled ? QString(color(theme.neutral.disabledText))
+        : checked ? theme.onAccent : QString(color(theme.neutral.text));
+    const QColor glyph(glyphColor);
+    const auto family = fontAwesomeFontFamily();
+    if (!family.isEmpty()) {
+        QFont font(family);
+        font.setPixelSize(47);
+        font.setStyleStrategy(QFont::PreferAntialias);
+        painter.setFont(font);
+        painter.setPen(glyph);
+        const auto text = QString::fromUcs4(&codepoint, 1);
+        painter.drawText(QRectF(2, 2, 60, 60), Qt::AlignCenter, text);
+    }
+    return QIcon(pixmap);
+}
+
+inline void setCompactFontAwesomeIcon(QAbstractButton& button, const QString& name) {
+    button.setProperty(compactFontAwesomeIconProperty, name);
+    button.setIcon(compactFontAwesomeIcon(currentTheme(*qApp), name, button.isChecked(), button.isEnabled()));
+    QObject::connect(&button, &QAbstractButton::toggled, &button, [&button, name](bool checked) {
+        button.setIcon(compactFontAwesomeIcon(currentTheme(*qApp), name, checked, button.isEnabled()));
+    });
 }
 
 inline void setFontAwesomeIcon(QAbstractButton& button, const QString& name, const Theme& theme) {
@@ -289,6 +326,27 @@ inline QString buttonSheet(const QString& type, const Theme& t,
     return sheet;
 }
 
+inline QString compactToolButtonSheet(const Theme& t) {
+    const auto& n = t.neutral;
+    return QStringLiteral(R"(
+        QToolButton[vgFluentRole="compactNav"] {
+            background: transparent; color: %1; border: 1px solid transparent;
+            border-radius: 6px; padding: 0px;
+        }
+        QToolButton[vgFluentRole="compactNav"]:hover { background: %2; }
+        QToolButton[vgFluentRole="compactNav"]:pressed { background: %3; }
+        QToolButton[vgFluentRole="compactNav"]:checked {
+            background: %4; border-color: %4;
+        }
+        QToolButton[vgFluentRole="compactNav"]:checked:hover { background: %4; }
+        QToolButton[vgFluentRole="compactNav"]:disabled,
+        QToolButton[vgFluentRole="compactNav"]:checked:disabled {
+            background: transparent; border-color: transparent;
+        }
+        QToolButton[vgFluentRole="compactNav"]:focus { border-color: %5; }
+    )").arg(color(n.text), color(n.hover), color(n.pressed), t.accent, t.accent);
+}
+
 inline QString segmentButtonSheet(const Theme& t) {
     const auto& n = t.neutral;
     return QStringLiteral(R"(
@@ -361,7 +419,7 @@ inline QString sheetFor(const QWidget& widget, const Theme& t) {
     const auto& n = t.neutral;
     const auto role = roleOf(widget);
     const bool invalid = widget.property(invalidProperty).toBool();
-    if (widget.objectName() == QStringLiteral("vulkanStatusIndicator")) {
+    if (widget.objectName() == QStringLiteral("projectionStatusIndicator")) {
         const bool ready = widget.property(statusProperty).toString() == QStringLiteral("ready");
         const auto statusColor = t.dark
             ? ready ? QStringLiteral("#69d394") : QStringLiteral("#ff9288")
@@ -406,6 +464,9 @@ inline QString sheetFor(const QWidget& widget, const Theme& t) {
                            primary, hasDefault);
     }
     // Do not style QTabBar's own tool buttons for scrolling overflowing tabs.
+    if (qobject_cast<const QToolButton*>(&widget) && !qobject_cast<const QTabBar*>(widget.parentWidget()) &&
+        role == QLatin1StringView("compactNav"))
+        return compactToolButtonSheet(t);
     if (qobject_cast<const QToolButton*>(&widget) && !qobject_cast<const QTabBar*>(widget.parentWidget()) &&
         isNavigationButton(widget, role))
         return buttonSheet(QStringLiteral("QToolButton"), t, true, false, false);
@@ -495,7 +556,7 @@ private:
             const auto name = static_cast<const QDynamicPropertyChangeEvent*>(event)->propertyName();
             if (name == scopeProperty || name == unitProperty || name == invalidProperty ||
                 name == primaryProperty || name == roleProperty || name == appearanceProperty ||
-                name == statusProperty || name == fontAwesomeIconProperty)
+                name == statusProperty || name == fontAwesomeIconProperty || name == compactFontAwesomeIconProperty)
                 schedule();
             break;
         }
@@ -509,6 +570,7 @@ private:
         case QEvent::ParentChange:
         case QEvent::PaletteChange:
         case QEvent::StyleChange:
+        case QEvent::EnabledChange:
             if (auto* widget = qobject_cast<QWidget*>(watched);
                 widget && (inForm(*widget) || installed_.contains(widget)))
                 schedule();
@@ -544,6 +606,11 @@ private:
             if (widget->property(fontAwesomeIconProperty).isValid())
                 if (auto* button = qobject_cast<QAbstractButton*>(widget))
                     button->setIcon(fontAwesomeIcon(theme, widget->property(fontAwesomeIconProperty).toString()));
+            if (widget->property(compactFontAwesomeIconProperty).isValid())
+                if (auto* button = qobject_cast<QAbstractButton*>(widget))
+                    button->setIcon(compactFontAwesomeIcon(theme,
+                        widget->property(compactFontAwesomeIconProperty).toString(),
+                        button->isChecked(), button->isEnabled()));
             auto entry = installed_.find(widget);
             if (entry != installed_.end() && widget->styleSheet() != entry->value) {
                 // Respect an explicit stylesheet subsequently set by the owner.

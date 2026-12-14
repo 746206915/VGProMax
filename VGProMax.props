@@ -3,8 +3,10 @@
   <PropertyGroup>
     <VGProMaxProjectRoot>$(MSBuildThisFileDirectory)</VGProMaxProjectRoot>
     <VGProMaxOutputFlavor Condition="'$(ReconEnableVulkan)' == 'true'">cuda-vulkan\</VGProMaxOutputFlavor>
-    <OutDir>$(VGProMaxProjectRoot)x64\$(VGProMaxOutputFlavor)$(Configuration)\</OutDir>
-    <IntDir>$(VGProMaxProjectRoot)x64\obj\$(MSBuildProjectName)\$(VGProMaxOutputFlavor)$(Configuration)\</IntDir>
+    <OutDir Condition="'$(VGProMaxExternalBuildRoot)' == ''">$(VGProMaxProjectRoot)x64\$(VGProMaxOutputFlavor)$(Configuration)\</OutDir>
+    <IntDir Condition="'$(VGProMaxExternalBuildRoot)' == ''">$(VGProMaxProjectRoot)x64\obj\$(MSBuildProjectName)\$(VGProMaxOutputFlavor)$(Configuration)\</IntDir>
+    <OutDir Condition="'$(VGProMaxExternalBuildRoot)' != ''">$(VGProMaxExternalBuildRoot)\bin\$(MSBuildProjectName)\$(VGProMaxOutputFlavor)$(Configuration)\</OutDir>
+    <IntDir Condition="'$(VGProMaxExternalBuildRoot)' != ''">$(VGProMaxExternalBuildRoot)\obj\$(MSBuildProjectName)\$(VGProMaxOutputFlavor)$(Configuration)\</IntDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <ItemDefinitionGroup>

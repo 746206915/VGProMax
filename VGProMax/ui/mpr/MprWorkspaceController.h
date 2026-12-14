@@ -55,6 +55,10 @@ private:
         std::array<int, 3> blendModes{};
         std::array<int, 3> slabPixels{1, 1, 1};
         std::array<int, 3> previousSlabPixels{5, 5, 5};
+        // Absolute common reference angles entered for the slice requests.
+        // Crosshair drags can leave per-plane sampling Euler triplets
+        // different, so the editor must not infer these from one plane.
+        std::array<double, 3> sliceRotationAngles{};
         std::array<double, 2> windowEndpoints{0.0, 1.0};
         std::array<bool, 3> centerDrafts{};
         std::array<QString, 3> centerDraftText{};
@@ -172,6 +176,7 @@ private:
     void refreshReconstructionRoi();
     void updateRotationHelp(int mode);
     void changeRotationMode(int mode);
+    void syncSliceAngles(bool discardDrafts = false);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
     void syncCenterSliders();
     void setCenterFromSlider(std::size_t axis, int position);
@@ -182,11 +187,12 @@ private:
     void markCenterEdited(std::size_t index);
     void changeCenter(std::size_t index, double value);
     bool checkNumber(QAbstractSpinBox* field);
+    void applySliceAngles();
     void applyBodyAngles();
     void resetViews();
     void changeBlend(std::size_t viewIndex, int mode);
     void changeSlabPixels(std::size_t viewIndex, int pixels);
-    void refreshSlab();
+    void refreshSlab(std::size_t viewIndex);
     void saveSliceSettings();
     void saveSliceTiff(std::size_t viewIndex, bool currentWindow);
 
@@ -219,6 +225,7 @@ private:
     std::optional<CenterDrag> centerDrag_;
     bool poseGestureActive_ = false;
     bool poseGestureChanged_ = false;
+    std::array<bool, 3> sliceAngleDrafts_{};
     std::array<bool, 3> bodyCenterDrafts_{};
     std::array<bool, 3> bodyAngleDrafts_{};
 };

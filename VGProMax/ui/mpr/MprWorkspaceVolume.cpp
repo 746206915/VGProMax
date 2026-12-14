@@ -194,6 +194,7 @@ MprSlicePlanResult MprWorkspaceController::prepareModeSlices(const app::VolumeGe
 
 void MprWorkspaceController::installVolume(PreparedVolume&& prepared) {
     endDrag();
+    sliceAngleDrafts_.fill(false);
     crosshairView_ = std::move(prepared.crosshair_);
     bodyView_ = std::move(prepared.body_);
     modeStatesInitialized_ = true;
@@ -233,6 +234,7 @@ void MprWorkspaceController::installVolume(PreparedVolume&& prepared) {
 
 void MprWorkspaceController::clearVolume() {
     endDrag();
+    sliceAngleDrafts_.fill(false);
     const auto mode = view_.orientation.mode();
     view_ = {};
     crosshairView_ = {};
@@ -247,6 +249,7 @@ void MprWorkspaceController::clearVolume() {
         else inputs_.rotateCrosshair->setChecked(true);
     }
     syncModeControls();
+    syncSliceAngles(true);
     syncBodyAngles(bodyView_.orientation, true);
     syncOffsetFields(true);
     grayWindow_.installMprHistogram({}, {});
