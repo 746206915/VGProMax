@@ -66,8 +66,6 @@ private:
     ReconPanel::ReconstructionSettings settings_{};
     ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;
     bool convertResidentOutputToUInt16_ = false;
-    bool iterativeRequest_ = false;
-    IterReconOptions iterativeOptions_{};
     QString probeCpuReason_;
     QString pendingStartError_;
     QElapsedTimer reconTimer_;

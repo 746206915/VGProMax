@@ -5,7 +5,6 @@
 #include <array>
 
 class MprCanvas;
-class QButtonGroup;
 class QCheckBox;
 class QColor;
 class QComboBox;
@@ -42,12 +41,13 @@ struct MprWorkspaceViewWidgets {
 
 struct MprWorkspaceInputWidgets {
     QStackedWidget* inspectorPages = nullptr;
-    QButtonGroup* rotationModes = nullptr;
-    QPushButton* rotateCrosshair = nullptr;
-    QPushButton* rotateVolume = nullptr;
     QLabel* rotationHelp = nullptr;
+    QWidget* rotationControls = nullptr;
+    std::array<ParameterDoubleSpinBox*, 3> sliceRotationAngles{};
     QWidget* bodyControls = nullptr;
+    QWidget* outputPoseControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
+    std::array<ParameterDoubleSpinBox*, 3> outputPoseOffsets{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
     QPushButton* applyBody = nullptr;
     QLabel* sliceIndexLabel = nullptr;

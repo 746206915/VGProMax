@@ -39,7 +39,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);$(ProjectDir)..\FDKRecon\include;$(ProjectDir)..\IterativeRecon\include;$(ProjectDir)..\Calib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(VULKAN_SDK)\Include;$(IntDir);$(ProjectDir)..\FDKRecon\include;$(ProjectDir)..\Calib\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;QT_NO_KEYWORDS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
@@ -67,9 +67,6 @@
     <ClCompile Include="ui\widgets\GrayHistogramPlot.cpp" />
     <ClCompile Include="ui\widgets\GrayscaleWindowController.cpp" />
     <ClCompile Include="ui\calibration\CalibPage.cpp" />
-    <ClCompile Include="ui\calibration\BallAnnotationDialog.cpp" />
-    <ClCompile Include="calibration\BallSegmentation.cpp" />
-    <ClCompile Include="calibration\BallCircleFit.cpp" />
     <ClCompile Include="ui\calibration\CalibrationWorkflowController.cpp" />
     <ClCompile Include="ui\main\MainWindow.cpp" />
     <ClCompile Include="ui\main\MainWindowShell.cpp" />
@@ -93,7 +90,6 @@
     <QtRcc Include="ui\resources\fontawesome.qrc" />
     <QtMoc Include="ui\widgets\GrayHistogramPlot.h" />
     <QtMoc Include="ui\calibration\CalibPage.h" />
-    <QtMoc Include="ui\calibration\BallAnnotationDialog.h" />
     <QtMoc Include="ui\import\ImportWorkflowController.h" />
     <QtMoc Include="ui\reconstruction\ReconPanel.h" />
   </ItemGroup>
@@ -119,8 +115,8 @@
     <ClInclude Include="ui\widgets\ManualGraySampling.h" />
     <ClInclude Include="ui\reconstruction\ReconController.h" />
     <ClInclude Include="ui\calibration\CalibrationWorkflowController.h" />
-    <ClInclude Include="calibration\BallSegmentation.h" />
-    <ClInclude Include="calibration\BallCircleFit.h" />
+    <ClInclude Include="ui\calibration\CalibrationTargetConfig.h" />
+    <ClInclude Include="..\BallDetection\include\BallDetectionApi.h" />
     <ClInclude Include="ui\main\MainWindow.h" />
     <ClInclude Include="ui\main\MainWindowModules.h" />
     <ClInclude Include="ui\main\WorkspaceNavigationController.h" />
@@ -160,14 +156,28 @@
       <Outputs>$(IntDir)Volume3DCanvasFragmentSpv.inc</Outputs>
       <LinkObjects>false</LinkObjects>
     </CustomBuild>
+    <CustomBuild Include="ui\volume3d\Volume3DComposite.vert">
+      <Message>Compiling 3D canvas composite vertex shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -mfmt=c -o "$(IntDir)Volume3DCompositeVertexSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DCompositeVertexSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
+    <CustomBuild Include="ui\volume3d\Volume3DComposite.frag">
+      <Message>Compiling 3D canvas composite fragment shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -mfmt=c -o "$(IntDir)Volume3DCompositeFragmentSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DCompositeFragmentSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\FDKRecon\FDKRecon.vcxproj">
-      <Project>{7473d278-8e3f-4384-a716-2a43d882fa46}</Project>
+    <ProjectReference Include="..\BallDetection\BallDetection.vcxproj">
+      <Project>{6CB31575-B62F-49CB-AE9B-1CEEB3B2C498}</Project>
       <LinkLibraryDependencies>true</LinkLibraryDependencies>
     </ProjectReference>
-    <ProjectReference Include="..\IterativeRecon\IterativeRecon.vcxproj">
-      <Project>{4b04e5c5-4df1-4b95-ad5e-ed4cbb5d9d11}</Project>
+    <ProjectReference Include="..\FDKRecon\FDKRecon.vcxproj">
+      <Project>{7473d278-8e3f-4384-a716-2a43d882fa46}</Project>
       <LinkLibraryDependencies>true</LinkLibraryDependencies>
     </ProjectReference>
     <ProjectReference Include="..\Calib\Calib.vcxproj">
@@ -182,6 +192,15 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="$(QtMsBuild)\qt.targets" />
   <Import Project="$(VGProMaxProjectRoot)QtVarsCache.targets" />
+  <Target Name="DeployBallDetectionRuntime" AfterTargets="Build">
+    <MSBuild Projects="$(ProjectDir)..\BallDetection\BallDetection.vcxproj"
+             Targets="GetBallDetectionRuntime"
+             Properties="Configuration=$(Configuration);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="BallDetectionRuntimeFiles" />
+    </MSBuild>
+    <Copy SourceFiles="@(BallDetectionRuntimeFiles)" DestinationFolder="$(TargetDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
   <Target Name="CheckVolume3DShaderCompiler" BeforeTargets="CustomBuild;ClCompile">
     <Error Condition="!Exists('$(VULKAN_SDK)\Bin\glslc.exe')"
            Text="Volume3DCanvas requires VULKAN_SDK to point to an SDK containing Bin\glslc.exe." />

@@ -19,10 +19,12 @@ using mpr::planner::mprPivotSourceUv;
 using mpr::planner::mprBodyCenter;
 
 bool MprWorkspaceController::eventFilter(QObject* watched, QEvent* event) {
-    if (centerDrag_ && watched == views_.canvases[centerDrag_->view]) {
+    const bool centerCanvas = centerDrag_ && watched == views_.canvases[centerDrag_->view];
+    const bool rotationCanvas = rotationDrag_ && watched == views_.canvases[rotationDrag_->view];
+    if (centerCanvas || rotationCanvas) {
         // The active raster and mapping belong to the press. A viewport
         // resize or DPR change invalidates that mapping.
-        if (event->type() == QEvent::Wheel) {
+        if (centerCanvas && event->type() == QEvent::Wheel) {
             event->accept();
             return true;
         }
@@ -60,7 +62,15 @@ void MprWorkspaceController::flushDrag() {
         return;
     }
     if (rotationDrag_) {
-        if (std::exchange(rotationDrag_->dirty, false)) applyOrientation(rotationDrag_->pending, rotationDrag_->view);
+        if (std::exchange(rotationDrag_->dirty, false)) {
+            const bool committed = applyOrientation(rotationDrag_->pending, rotationDrag_->view,
+                rotationDrag_->pendingInPlaneScreenAngleDegrees);
+            rotationDrag_->pendingInPlaneScreenAngleDegrees = 0.0;
+            if (!committed) {
+                endDrag();
+                return;
+            }
+        }
         return;
     }
     if (!centerDrag_ || !std::exchange(centerDrag_->dirty, false)) return;
@@ -70,7 +80,7 @@ void MprWorkspaceController::flushDrag() {
     const auto plane = mprInput::Planes[drag.view];
     const auto frame = drag.orientation.frame(plane).reference;
     const auto& raster = drag.activeRaster;
-    const auto delta = mprInput::DisplayMotionToWorld(frame, {drag.totalDisplayUv.x(), drag.totalDisplayUv.y()},
+    const auto delta = mprInput::ReferenceMotionToWorld(frame, {drag.totalReferenceUv.x(), drag.totalReferenceUv.y()},
         raster.width, raster.height, raster.spacing, raster.spacing);
     if (!delta) return;
     const auto translated = drag.orientation.translateDrag(plane, drag.pressed, *delta);
@@ -81,6 +91,11 @@ void MprWorkspaceController::flushDrag() {
     if (mprInput::Dot(changed, changed) <= 1e-24) return;
     const auto offset = drag.pressedLocatorOffset + (pivot - drag.pressed.pivot);
     const auto mask = body ? allMprViews : mprMovedPlanes(view_.centers, imageCenters);
+    if (!body) {
+        if (commitMpr(*geometry, view_.orientation, pivot, shift, offset, imageCenters, mask))
+            syncOffsetFields();
+        return;
+    }
     const bool preserveSpacing = body && drag.activeRaster.spacing > 0;
     if (commitMpr(*geometry, view_.orientation, pivot, shift, offset, imageCenters, mask, body,
                   body ? BodyEdit::Translate : BodyEdit::None, preserveSpacing)) syncOffsetFields();
@@ -94,41 +109,45 @@ void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanv
         QPointF projectedCenter;
         double projectedRadiusPixels = 0.0;
         mprInput::Vec2 pressedTrackball{};
-        if (view_.orientation.mode() == mprInput::Mode::RotateVolume) {
-            const auto geometry = currentGeometry_();
+        mprInput::Vec2 previousCrosshairRadial{};
+        bool hasPreviousCrosshairRadial = false;
+        const bool bodyRotation = view_.orientation.mode() == mprInput::Mode::RotateVolume;
+        if (bodyRotation) {
             const auto plane = mprInput::Planes[index];
-            if (!geometry) return;
             const auto frame = view_.orientation.frame(plane).reference;
-            const auto bodyCenter = mprBodyCenter(*geometry, view_.orientation, *view_.pivot, view_.sourceShift);
             const auto displayCenter = view_.displayFrameInitialized[index]
                 ? view_.displayFrameCenters[index] : view_.centers[index];
-            const auto centerUv = mprPivotSourceUv(view_.rasters[index], frame, bodyCenter, displayCenter);
+            const auto centerUv = mprPivotSourceUv(view_.rasters[index], frame, *view_.pivot, displayCenter);
             const auto screenUv = vg::mpr_display::screenCenterFromReference(event.displayPlane,
                 {centerUv.x(), 1.0 - centerUv.y()});
-            const auto radiusMm = mprInput::VolumeTrackballRadiusMm(mpr::planner::mprGrid(*geometry),
-                view_.orientation.objectRotation());
-            if (!radiusMm || !(view_.rasters[index].spacing > 0.0f)) return;
             projectedCenter = {event.imageRect.x + screenUv.x * event.imageRect.width,
                                event.imageRect.y + screenUv.y * event.imageRect.height};
-            const auto screenRaster = vg::mpr_display::textureSizeInScreenUv(event.displayPlane,
-                {static_cast<double>(view_.rasters[index].width),
-                 static_cast<double>(view_.rasters[index].height)});
-            const double pixelsPerMmX = event.imageRect.width /
-                (screenRaster.x * view_.rasters[index].spacing);
-            const double pixelsPerMmY = event.imageRect.height /
-                (screenRaster.y * view_.rasters[index].spacing);
-            if (!(pixelsPerMmX > 0.0) || !(pixelsPerMmY > 0.0)) return;
-            projectedRadiusPixels = *radiusMm * std::min(pixelsPerMmX, pixelsPerMmY);
-            if (!(projectedRadiusPixels > 0.0)) return;
-            pressedTrackball = {
-                (event.framebufferPosition.x() - projectedCenter.x()) / projectedRadiusPixels,
-                -(event.framebufferPosition.y() - projectedCenter.y()) / projectedRadiusPixels};
+            previousCrosshairRadial = {
+                event.framebufferPosition.x() - projectedCenter.x(),
+                event.framebufferPosition.y() - projectedCenter.y()};
+            hasPreviousCrosshairRadial =
+                std::hypot(previousCrosshairRadial.x, previousCrosshairRadial.y) >= 0.5;
+        } else {
+            const auto sourcePivotUv = mprPivotSourceUv(
+                view_.rasters[index], view_.orientation.frame(mprInput::Planes[index]).reference,
+                *view_.pivot, view_.centers[index]);
+            const auto screenPivotUv = vg::mpr_display::screenCenterFromReference(event.displayPlane,
+                {sourcePivotUv.x(), 1.0 - sourcePivotUv.y()});
+            projectedCenter = {
+                event.imageRect.x + screenPivotUv.x * event.imageRect.width,
+                event.imageRect.y + screenPivotUv.y * event.imageRect.height};
+            previousCrosshairRadial = {
+                event.framebufferPosition.x() - projectedCenter.x(),
+                event.framebufferPosition.y() - projectedCenter.y()};
+            hasPreviousCrosshairRadial =
+                std::hypot(previousCrosshairRadial.x, previousCrosshairRadial.y) >= 0.5;
         }
-        if (view_.orientation.mode() == mprInput::Mode::RotateVolume)
+        if (bodyRotation)
             beginPoseGesture();
         rotationDrag_.emplace(RotationDrag{index, view_.orientation, view_.orientation,
-                                           view_.rasters[index],
-                                           projectedCenter, projectedRadiusPixels, pressedTrackball});
+                                           view_.rasters[index], projectedCenter, projectedRadiusPixels,
+                                           pressedTrackball, previousCrosshairRadial,
+                                           hasPreviousCrosshairRadial});
         return;
     }
     if (!rotationDrag_ || rotationDrag_->view != index) return;
@@ -139,32 +158,37 @@ void MprWorkspaceController::handleRotationDrag(std::size_t index, const MprCanv
     auto& drag = *rotationDrag_;
     const auto plane = mprInput::Planes[index];
     auto candidate = drag.pending;
-    if (candidate.mode() == mprInput::Mode::RotateCrosshair) {
-        const auto& raster = drag.activeRaster;
-        const auto pivotUv = mprPivotSourceUv(raster, candidate.frame(plane).reference, *view_.pivot, view_.centers[index]);
-        const auto radial = [pivotUv, &raster](QPointF uv) {
-            return mprInput::Vec2{(uv.x() - pivotUv.x()) * raster.width,
-                                  (1.0 - uv.y() - pivotUv.y()) * raster.height};
-        };
-        const auto from = radial(event.previousUv), to = radial(event.uv);
-        if (std::hypot(from.x, from.y) >= 0.5 && std::hypot(to.x, to.y) >= 0.5)
-            if (drag.pending.drag(plane, mprInput::ScreenAngleDegrees(from, to).value_or(0.0)))
-                candidate = drag.pending;
-    } else {
-        if (drag.projectedRadiusPixels > 0.0 && event.framebufferSize.width() > 0 &&
-            event.framebufferSize.height() > 0) {
-            const auto normalizedTrackballPoint = [&drag](QPointF position) {
-                return mprInput::Vec2{
-                    (position.x() - drag.projectedCenter.x()) / drag.projectedRadiusPixels,
-                    -(position.y() - drag.projectedCenter.y()) / drag.projectedRadiusPixels};
-            };
-            const auto current = normalizedTrackballPoint(event.framebufferPosition);
-            if (const auto delta = drag.pressed.trackballRotationBetween(plane, drag.pressedTrackball, current))
-                candidate.setObjectRotation(*delta * drag.pressed.objectRotation());
+    bool changed = false;
+    if (candidate.mode() == mprInput::Mode::RotateCrosshair ||
+        candidate.mode() == mprInput::Mode::RotateVolume) {
+        const mprInput::Vec2 currentRadial{
+            event.framebufferPosition.x() - drag.projectedCenter.x(),
+            event.framebufferPosition.y() - drag.projectedCenter.y()};
+        if (std::hypot(currentRadial.x, currentRadial.y) < 0.5) {
+            drag.hasPreviousCrosshairRadial = false;
+        } else if (!drag.hasPreviousCrosshairRadial) {
+            drag.previousCrosshairRadial = currentRadial;
+            drag.hasPreviousCrosshairRadial = true;
+        } else {
+            if (const auto screenAngle = mprInput::ScreenAngleDegrees(
+                    drag.previousCrosshairRadial, currentRadial)) {
+                if (std::abs(*screenAngle) > 1e-12) {
+                    if (candidate.mode() == mprInput::Mode::RotateVolume) {
+                        changed = candidate.rotateObjectInPlane(plane, *screenAngle);
+                    } else {
+                        if (const auto rotation = mprInput::CrosshairRotationFromScreenAngle(plane, *screenAngle);
+                            rotation && candidate.drag(plane, *rotation)) changed = true;
+                    }
+                    if (changed) drag.pendingInPlaneScreenAngleDegrees += *screenAngle;
+                }
+            }
+            drag.previousCrosshairRadial = currentRadial;
         }
     }
-    drag.pending = candidate;
-    drag.dirty = true;
+    if (changed) {
+        drag.pending = candidate;
+        drag.dirty = true;
+    }
     if (event.phase == Phase::End) {
         flushDrag(); // Include motion at release even if events were compressed.
         endDrag();
@@ -194,7 +218,7 @@ void MprWorkspaceController::handleCenterDrag(std::size_t index, const MprCanvas
     }
     auto& drag = *centerDrag_;
     if (!event.uvDelta.isNull() && std::isfinite(event.uvDelta.x()) && std::isfinite(event.uvDelta.y())) {
-        drag.totalDisplayUv += event.uvDelta;
+        drag.totalReferenceUv += event.uvDelta;
         drag.dirty = true;
     }
     if (event.phase == Phase::End) {

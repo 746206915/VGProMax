@@ -50,6 +50,37 @@ mprInput::VolumeGrid mprGrid(const vg::app::VolumeGeometry& geometry) {
             {mprVector(geometry.axisX), mprVector(geometry.axisY), mprVector(geometry.axisZ)}};
 }
 
+std::array<MprRaster, 3> fixedGridRasters(const mprInput::VolumeGrid& grid,
+                                          const mprInput::Geometry& orientation) {
+    std::array<MprRaster, 3> result{};
+    for (std::size_t index = 0; index < result.size(); ++index) {
+        const auto plane = mprInput::Planes[index];
+        const std::size_t axisU = plane == mprInput::Plane::YZ ? 1u : 0u;
+        const std::size_t axisV = plane == mprInput::Plane::XY ? 1u : 2u;
+        const auto basis = orientation.frame(plane).reference;
+        const auto matchesAxis = [](mprInput::Vec3 direction, mprInput::Vec3 axis) {
+            return std::abs(std::abs(mprInput::Dot(direction, axis)) - 1.0) < 1e-12;
+        };
+        const bool directAxes = matchesAxis(basis.u, grid.axes[axisU]) &&
+                                matchesAxis(basis.v, grid.axes[axisV]);
+        if (!directAxes || !grid.sizeXYZ[axisU] || !grid.sizeXYZ[axisV] ||
+            !std::isfinite(grid.spacingMm[axisU]) || !std::isfinite(grid.spacingMm[axisV]) ||
+            !(grid.spacingMm[axisU] > 0.0) || !(grid.spacingMm[axisV] > 0.0))
+            continue;
+        const double step = std::min(grid.spacingMm[axisU], grid.spacingMm[axisV]);
+        const double width = std::round((grid.sizeXYZ[axisU] - 1.0) * grid.spacingMm[axisU] / step) + 1.0;
+        const double height = std::round((grid.sizeXYZ[axisV] - 1.0) * grid.spacingMm[axisV] / step) + 1.0;
+        if (!(width >= 1.0 && height >= 1.0) ||
+            width > std::numeric_limits<std::uint32_t>::max() ||
+            height > std::numeric_limits<std::uint32_t>::max())
+            continue;
+        const float spacing = static_cast<float>(step);
+        if (!std::isfinite(spacing) || !(spacing > 0.0f)) continue;
+        result[index] = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), spacing};
+    }
+    return result;
+}
+
 std::array<double, 3> mprBodyFrameSupportExtents(const vg::app::VolumeGeometry& geometry,
     mprInput::Vec3 bodyCenter, const std::array<mprInput::Vec3, 3>& frameCenters) {
     const auto grid = mprGrid(geometry);

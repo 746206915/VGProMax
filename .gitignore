@@ -375,5 +375,39 @@ FodyWeavers.xsd
 /ui-preview.html
 /.qtbase-patch-validation/
 
+# Local smoke-test, validation, and temporary artifacts.
+/test-results/
+/validation/
+/tmp/
+/releases/
+
 # Keep local test directories out of version control.
 [Tt][Ee][Ss][Tt][Ss]/
+!VGProMax/tests/
+VGProMax/tests/*
+!VGProMax/tests/calibration/
+VGProMax/tests/calibration/*
+!VGProMax/tests/calibration/CalibPageDetectionSmokeTests.cpp
+!VGProMax/tests/calibration/Run-CalibPageDetectionSmoke.ps1
+!VGProMax/tests/calibration/CalibrationTargetConfigTests.cpp
+!VGProMax/tests/calibration/Run-CalibrationTargetConfigTests.ps1
+!VGProMax/tests/calibration/CalibPageDetectionSmokeTests.cpp
+!VGProMax/tests/calibration/Run-CalibPageDetectionSmoke.ps1
+!VGProMax/tests/reconstruction/
+VGProMax/tests/reconstruction/*
+!VGProMax/tests/reconstruction/FdkPoseAccumulationTests.cpp
+!VGProMax/tests/reconstruction/ReconstructionRoiPoseTests.cpp
+!VGProMax/tests/mpr/
+!VGProMax/tests/mpr/MprCanvasFitTests.cpp
+
+# Ball detector module regression tests.
+!BallDetection/tests/
+!BallDetection/tests/BallUInt16EdgeTests.cpp
+!BallDetection/tests/Run-BallUInt16EdgeTests.ps1
+!BallDetection/tests/BallDetectionApiTests.cpp
+!BallDetection/tests/Run-BallDetectionApiTests.ps1
+
+# Calibration solver regression tests.
+!Calib/tests/
+!Calib/tests/*.cpp
+!Calib/tests/*.ps1

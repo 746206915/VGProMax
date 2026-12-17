@@ -4,6 +4,7 @@
 #include "../../mpr/MprSlicePlanner.h"
 #include "MprCanvas.h"
 #include "MprWorkspaceWidgets.h"
+#include "../volume3d/Volume3DCanvas.h"
 
 #include <QObject>
 #include <QTimer>
@@ -17,8 +18,6 @@ class QAbstractSpinBox;
 class QStatusBar;
 class QTabWidget;
 class ReconPanel;
-class Volume3DCanvas;
-
 namespace vg::ui {
 
 class GrayscaleWindowController;
@@ -41,6 +40,7 @@ private:
         Vec3 sourceShift{};
         Vec3 locatorOffset{}; // World offset in addition to the layer slider.
         std::optional<mpr::interaction::VolumeGrid> fixedRoiGrid;
+        bool layerOnGridZ = false;
         int layer = 0;
         // Display centers anchor the crosshair and ROI. Sampling centers are
         // absolute world points passed to the slicer for the current source.
@@ -55,6 +55,10 @@ private:
         std::array<int, 3> blendModes{};
         std::array<int, 3> slabPixels{1, 1, 1};
         std::array<int, 3> previousSlabPixels{5, 5, 5};
+        // Accumulated in-plane screen rotations for panels whose normals are
+        // X, Y and Z (YZ, XZ and XY respectively). These are independent
+        // readouts, not a shared Euler decomposition.
+        std::array<double, 3> sliceRotationAngles{};
         std::array<double, 2> windowEndpoints{0.0, 1.0};
         std::array<bool, 3> centerDrafts{};
         std::array<QString, 3> centerDraftText{};
@@ -66,12 +70,11 @@ public:
     class ReferenceSnapshot final {
         friend class MprWorkspaceController;
 
-        ReferenceSnapshot(const ViewState& crosshair, const ViewState& body, const app::VolumeGeometry& geometry)
-            : crosshair_(crosshair), body_(body), geometry_(geometry) {}
+        ReferenceSnapshot(const ViewState& crosshair, const ViewState& body)
+            : crosshair_(crosshair), body_(body) {}
 
         ViewState crosshair_;
         ViewState body_;
-        app::VolumeGeometry geometry_;
     };
 
     class PreparedVolume final {
@@ -127,6 +130,9 @@ private:
         QPointF projectedCenter;
         double projectedRadiusPixels = 0.0;
         mpr::interaction::Vec2 pressedTrackball;
+        mpr::interaction::Vec2 previousCrosshairRadial;
+        bool hasPreviousCrosshairRadial = false;
+        double pendingInPlaneScreenAngleDegrees = 0.0;
         bool dirty = false;
     };
     struct CenterDrag {
@@ -135,7 +141,7 @@ private:
         mpr::interaction::TranslationState pressed;
         Vec3 pressedLocatorOffset;
         Raster activeRaster;
-        QPointF totalDisplayUv;
+        QPointF totalReferenceUv;
         bool dirty = false;
     };
 
@@ -144,25 +150,29 @@ private:
     void syncModeControls();
     void restoreModeState(mpr::interaction::Mode mode, bool resetFit);
     void initializeModeState(const app::VolumeGeometry& geometry, ViewState& state,
-                             mpr::interaction::Mode mode, int layer, bool useReconstructionGrid) const;
+                             mpr::interaction::Mode mode, int layer,
+                             std::optional<BodyRotation> gridRotation) const;
     static void initializeDisplayFrameSizes(ViewState& state);
     void prepareReconstructionModeState(const app::VolumeGeometry& geometry,
-        const app::VolumeGeometry& previousGeometry, const ViewState& previous, ViewState& next) const;
+        const ViewState& previous, ViewState& next,
+        std::optional<BodyRotation> gridRotation) const;
     mpr::planner::MprSlicePlanResult prepareInitialVolume(const app::VolumeGeometry& geometry,
         const app::AppSliceSession& candidate, ViewState& crosshair, ViewState& body,
-        mpr::interaction::Mode activeMode, bool useReconstructionGrid) const;
+        mpr::interaction::Mode activeMode, std::optional<BodyRotation> gridRotation) const;
     mpr::planner::MprSlicePlanResult prepareReconstructionVolume(const app::VolumeGeometry& geometry,
         const app::AppSliceSession& candidate, const ReferenceSnapshot& previous,
-        ViewState& crosshair, ViewState& body, mpr::interaction::Mode activeMode) const;
+        ViewState& crosshair, ViewState& body, mpr::interaction::Mode activeMode,
+        std::optional<BodyRotation> gridRotation) const;
     mpr::planner::MprSlicePlanResult prepareModeSlices(const app::VolumeGeometry& geometry,
         const app::AppSliceSession& candidate, ViewState& state, Slices& slices, bool keepRaster) const;
     void showSlices(Slices& slices, bool resetFit = false);
     bool commitMpr(const app::VolumeGeometry& geometry, const Orientation& orientation, Vec3 pivot,
-                   Vec3 sourceShift, Vec3 offset, const std::array<Vec3, 3>& imageCenters,
+                   Vec3 sourceShift, Vec3 offset, std::array<Vec3, 3> imageCenters,
                    unsigned dirtyViews, bool keepRaster = false, BodyEdit bodyEdit = BodyEdit::None,
                    bool preserveRasterSpacing = false);
     bool moveLocator(const app::VolumeGeometry& geometry, Vec3 offset, int layer);
-    bool applyOrientation(const Orientation& candidate, std::size_t active);
+    bool applyOrientation(const Orientation& candidate, std::size_t active,
+                          double inPlaneScreenAngleDelta = 0.0);
     bool previewOutputPose(const ReconParam& parameters, QString& error);
     Vec3 bodyOffset(const app::VolumeGeometry& geometry) const;
 
@@ -170,23 +180,30 @@ private:
     void changeLayout(int index);
     void roiToggled(bool enabled);
     void refreshReconstructionRoi();
-    void updateRotationHelp(int mode);
-    void changeRotationMode(int mode);
+    bool applyVolume3DGesture(bool rotation, mpr::interaction::detail::Rotation rotationDelta,
+                              Vec3 translationMm);
+    void updateRotationHelp(mpr::interaction::Mode mode);
+    void changeRotationMode(mpr::interaction::Mode mode);
+    void syncSliceAngles(bool discardDrafts = false);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
     void syncCenterSliders();
     void setCenterFromSlider(std::size_t axis, int position);
     void syncSlabControls();
     void syncBodyAngles(const Orientation& orientation, bool discardDrafts = false);
+    void syncOutputPoseFields();
+    void refreshCrosshairOverlays();
+    void refreshCrosshairOverlay(std::size_t viewIndex);
     void syncBodyRoiGrid();
     void changeBodyRoiCount(std::size_t axis, int count);
     void markCenterEdited(std::size_t index);
     void changeCenter(std::size_t index, double value);
     bool checkNumber(QAbstractSpinBox* field);
+    void applySliceAngles();
     void applyBodyAngles();
     void resetViews();
     void changeBlend(std::size_t viewIndex, int mode);
     void changeSlabPixels(std::size_t viewIndex, int pixels);
-    void refreshSlab();
+    void refreshSlab(std::size_t viewIndex);
     void saveSliceSettings();
     void saveSliceTiff(std::size_t viewIndex, bool currentWindow);
 
@@ -219,8 +236,10 @@ private:
     std::optional<CenterDrag> centerDrag_;
     bool poseGestureActive_ = false;
     bool poseGestureChanged_ = false;
+    std::array<bool, 3> sliceAngleDrafts_{};
     std::array<bool, 3> bodyCenterDrafts_{};
     std::array<bool, 3> bodyAngleDrafts_{};
+    std::array<bool, 3> outputPoseOffsetDrafts_{};
 };
 
 } // namespace vg::ui

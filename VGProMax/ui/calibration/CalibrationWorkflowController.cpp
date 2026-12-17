@@ -19,8 +19,8 @@ void CalibrationWorkflowController::setProjection(app::AppProjectionInput::Ptr p
     page_.setProjection(std::move(projection));
 }
 
-void CalibrationWorkflowController::applyGeometry(const CalibResult& result) {
-    const bool applied = reconstruction_.applyCalibration(result);
+void CalibrationWorkflowController::applyGeometry(const CalibResult& result, const CalibConfig& config) {
+    const bool applied = reconstruction_.applyCalibration(result, config);
     footer_.showMessage(applied ? QStringLiteral("标定几何已应用到重建参数。")
                                 : QStringLiteral("标定几何无效，未更新重建参数。"), 5000);
 }

@@ -23,6 +23,16 @@ namespace {
 
 Q_LOGGING_CATEGORY(displayVolumeLifecycle, "vgpromax.volume.lifecycle", QtWarningMsg)
 
+QString sliceBackendStatus(const std::optional<SliceBackend>& backend) {
+    if (!backend) return QStringLiteral("内存");
+    switch (*backend) {
+    case SLICE_BACKEND_CUDA: return QStringLiteral("CUDA");
+    case SLICE_BACKEND_VULKAN: return QStringLiteral("Vulkan");
+    case SLICE_BACKEND_CPU: return QStringLiteral("内存");
+    }
+    return QStringLiteral("内存");
+}
+
 app::VolumeGeometry hostGeometry(const RawVolumeData& data) {
     return {{data.width, data.height, data.depth}, {data.spacingX, data.spacingY, data.spacingZ},
             data.pose.centerMm, data.pose.axisX, data.pose.axisY, data.pose.axisZ};
@@ -173,8 +183,9 @@ bool VolumeDisplayController::installHostVolume(RawVolumeData candidate, MprWork
     grayWindow_.installMprHistogram(gray_sampling::sampleHistogram(hostVolume_.type, std::array{std::as_bytes(voxels)}),
                                     QStringLiteral("三向 MPR 共用：从原始体素分段抽样，范围取自样本"));
     mpr.installVolume(std::move(*prepared));
-    volumeInfo_.setText((imported ? QStringLiteral("已加载体数据 · %1 MiB") : QStringLiteral("重建体数据 · %1 MiB"))
-                            .arg(hostVolume_.bytes.size() / (1024 * 1024)));
+    volumeInfo_.setText(imported
+        ? QStringLiteral("体数据已加载到 %1").arg(sliceBackendStatus(sliceSession_.selectedBackend()))
+        : QStringLiteral("体数据已加载到内存"));
     return true;
 }
 
@@ -215,7 +226,6 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
 
     const auto bytes = source->byteLength;
     const auto device = source->deviceOrdinal;
-    const auto type = source->scalarType;
     const bool systemMemory = source->systemMemory;
     sliceSession_ = std::move(session);
     cudaVolume_ = std::move(candidate);
@@ -225,11 +235,7 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     // The 3D transfer function is independent of the MPR window.
     const auto [displayLow, displayHigh] = displayEndpoints(range);
     installCuda3D(++cudaVolumeRevision_, displayLow, displayHigh, 25);
-    volumeInfo_.setText(systemMemory
-        ? QStringLiteral("系统内存共享重建体 · %1 MiB · CUDA 设备 %2")
-              .arg(bytes / (1024 * 1024)).arg(device)
-        : QStringLiteral("CUDA %1 重建体 · %2 MiB · 设备 %3")
-              .arg(RawScalarTypeName(type)).arg(bytes / (1024 * 1024)).arg(device));
+    volumeInfo_.setText(QStringLiteral("体数据已加载到 CUDA"));
     qCDebug(displayVolumeLifecycle) << "FDK: shared reconstruction volume installed"
                                     << (systemMemory ? "system memory" : "device memory") << device << bytes;
     return true;

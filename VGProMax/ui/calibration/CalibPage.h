@@ -1,68 +1,122 @@
 #pragma once
 
 #include "../../app/AppProjectionInput.h"
-#include "CalibApi.h"
+#include "../../../Calib/include/CalibApi.h"
+#include "../../../BallDetection/include/BallDetectionApi.h"
+#include "CalibrationTargetConfig.h"
 
+#include <QMetaType>
 #include <QImage>
 #include <QWidget>
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
-#include <limits>
+#include <optional>
 #include <vector>
 
 class QLabel;
 class QSpinBox;
 class QDoubleSpinBox;
-class QRadioButton;
+class QSlider;
 class QPushButton;
 class QComboBox;
-class QDialog;
-class QSlider;
-class QToolButton;
-class QWheelEvent;
-class QMouseEvent;
+class QThread;
+class QProgressBar;
+class QTimer;
+
+class CalibPreviewCanvas;
+struct BallInferenceResult;
+struct CalibrationComputationResult;
+
+Q_DECLARE_METATYPE(CalibConfig)
 
 class CalibPage final : public QWidget {
     Q_OBJECT
 public:
     explicit CalibPage(QWidget* parent = nullptr);
+    ~CalibPage() override;
     void setProjection(vg::app::AppProjectionInput::Ptr projection);
 
 Q_SIGNALS:
-    void applyGeometryRequested(const CalibResult& result);
+    void applyGeometryRequested(const CalibResult& result, const CalibConfig& config);
 
 private:
-    void setSampleCoverageEnabled();
+    friend struct CalibPageDetectionSmokeAccess;
+
     void updateFrame();
-    void recordCenter(double x, double y);
+    void startInference(std::uint32_t frame);
+    void finishInference(QThread* worker, const std::shared_ptr<BallInferenceResult>& result);
+    void clearDetectionCache();
+    void updateDetectionOptions();
+    void exportCandidates();
+    void updateCalibrationSamples();
+    void loadCalibrationTarget();
+    void updateCalibrationMode();
+    void updateRoiControls(bool reset);
+    void toggleSequenceDetection();
+    void stopSequenceDetection();
+    void updateSequenceControls();
     void runCalibration();
-    void updateSampleSummary();
-    void exportAnnotations();
+    void finishCalibration(QThread* worker,
+                           const std::shared_ptr<CalibrationComputationResult>& result);
+    void applyCalibrationResult();
 
     vg::app::AppProjectionInput::Ptr projection_;
-    const vg::app::AppProjectionInput* previewProjectionIdentity_ = nullptr;
-    std::size_t previewFrameIndex_ = std::numeric_limits<std::size_t>::max();
-    QImage previewImage_;
-    std::vector<CalibCenterSample> samples_;
-    class ProjectionCanvas* canvas_ = nullptr;
-    QToolButton* previousFrame_ = nullptr;
-    QToolButton* nextFrame_ = nullptr;
+    std::vector<BallDetectionCandidate> candidates_;
+    std::vector<CalibCenterSample> calibrationSamples_;
+    vg::calibration::CalibrationTargetConfig calibrationTarget_;
+    CalibResult calibrationResult_{};
+    CalibConfig calibrationConfig_{};
+    bool hasCalibrationResult_ = false;
+    std::optional<std::size_t> sequenceStoppedFrame_;
+    std::vector<std::vector<BallDetectionCandidate>> frameCandidates_;
+    std::vector<bool> frameEvaluated_;
+    vg::app::AppProjectionInput::Ptr frameCacheProjection_;
+    BallDetectionOptions detectionOptions_{};
+    std::uint64_t detectionOptionsRevision_ = 0;
+    std::uint64_t frameOptionsRevision_ = 0;
+    std::uint64_t calibrationInputRevision_ = 0;
+    std::uint64_t activeCalibrationRevision_ = 0;
+    QImage displayImage_;
+    std::shared_ptr<BallInferenceResult> inferenceResult_;
+    std::shared_ptr<CalibrationComputationResult> calibrationComputation_;
+    std::uint32_t displayFrame_ = 0;
+    std::uint32_t displayWidth_ = 0;
+    std::uint32_t displayHeight_ = 0;
+    QThread* inferenceWorker_ = nullptr;
+    QThread* calibrationWorker_ = nullptr;
+    QProgressBar* detectionProgress_ = nullptr;
+    QTimer* detectionProgressTimer_ = nullptr;
+    double canvasZoom_ = 1.0;
+    CalibPreviewCanvas* canvas_ = nullptr;
     QSpinBox* frame_ = nullptr;
     QSlider* frameSlider_ = nullptr;
     QLabel* frameCount_ = nullptr;
-    QDoubleSpinBox* pixelX_ = nullptr;
-    QDoubleSpinBox* pixelY_ = nullptr;
-    QDoubleSpinBox* distance_ = nullptr;
-    QDoubleSpinBox* angle_ = nullptr;
-    QComboBox* direction_ = nullptr;
-    QRadioButton* topBall_ = nullptr;
-    QLabel* summary_ = nullptr;
-    QLabel* result_ = nullptr;
-    QPushButton* run_ = nullptr;
-    QPushButton* export_ = nullptr;
-    QPushButton* apply_ = nullptr;
-    QPushButton* annotate_ = nullptr;
-    class BallAnnotationDialog* annotationDialog_ = nullptr;
-    CalibResult lastResult_{};
-    bool hasResult_ = false;
+    QLabel* status_ = nullptr;
+    QPushButton* exportCandidates_ = nullptr;
+    QDoubleSpinBox* minimumRadius_ = nullptr;
+    QDoubleSpinBox* maximumRadius_ = nullptr;
+    QDoubleSpinBox* maximumEdgeRms_ = nullptr;
+    QSpinBox* maximumCandidates_ = nullptr;
+    QSpinBox* roiLeft_ = nullptr;
+    QSpinBox* roiTop_ = nullptr;
+    QSpinBox* roiWidth_ = nullptr;
+    QSpinBox* roiHeight_ = nullptr;
+    QPushButton* detectSequence_ = nullptr;
+    bool detectingSequence_ = false;
+    QComboBox* calibrationMode_ = nullptr;
+    QPushButton* loadTarget_ = nullptr;
+    QLabel* targetSummary_ = nullptr;
+    QDoubleSpinBox* pixelSizeX_ = nullptr;
+    QDoubleSpinBox* pixelSizeY_ = nullptr;
+    QDoubleSpinBox* ballDistance_ = nullptr;
+    QLabel* ballDistanceLabel_ = nullptr;
+    QDoubleSpinBox* angleExtent_ = nullptr;
+    QComboBox* rotationDirection_ = nullptr;
+    QPushButton* calibrate_ = nullptr;
+    QProgressBar* calibrationProgress_ = nullptr;
+    QPushButton* applyCalibration_ = nullptr;
+    QLabel* calibrationSampleSummary_ = nullptr;
+    QLabel* calibrationResultLabel_ = nullptr;
 };

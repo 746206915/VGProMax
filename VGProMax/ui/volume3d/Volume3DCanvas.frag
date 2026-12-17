@@ -71,6 +71,14 @@ float sampleVolume(vec3 uvw)
     return mix(lower, upper, fraction.z);
 }
 
+float sampleVolumeNearest(vec3 uvw)
+{
+    ivec3 dimensions = ivec3(camera.volumeInfo.xyz);
+    ivec3 maximum = dimensions - ivec3(1);
+    uvec3 position = uvec3(clamp(ivec3(floor(uvw * vec3(dimensions))), ivec3(0), maximum));
+    return voxelValue(position);
+}
+
 void main()
 {
     vec3 worldOrigin = vec3(screen * camera.projection.xy, camera.projection.z);
@@ -88,7 +96,10 @@ void main()
 
     vec3 inverseExtent = 0.5 / halfExtent;
     vec3 voxelRate = direction * inverseExtent * vec3(camera.volumeInfo.xyz);
-    int steps = int(clamp(ceil((exit - entry) * length(voxelRate)), 1.0, 512.0));
+    float fullResolutionSteps = ceil((exit - entry) * length(voxelRate));
+    float quality = camera.window.w > 0.0 ? clamp(camera.window.w, 0.125, 1.0) : 0.5;
+    float maximumSteps = quality >= 0.99 ? 512.0 : 96.0;
+    int steps = int(clamp(ceil(fullResolutionSteps * quality), 1.0, maximumSteps));
     float stepLength = (exit - entry) / float(steps);
     float density = (10.0 * stepLength) / camera.projection.w;
     float brightness = 0.0;
@@ -96,7 +107,7 @@ void main()
     for (int step = 0; step < steps; ++step) {
         float distance = entry + (float(step) + 0.5) * stepLength;
         vec3 uvw = (origin + distance * direction) * inverseExtent + 0.5;
-        float value = sampleVolume(uvw);
+        float value = quality <= 0.125 ? sampleVolumeNearest(uvw) : sampleVolume(uvw);
         if (camera.window.z != 0.0) {
             value = (isnan(value) || isinf(value)) ? 0.0
                 : clamp((value - camera.window.x) / camera.window.y, 0.0, 1.0);

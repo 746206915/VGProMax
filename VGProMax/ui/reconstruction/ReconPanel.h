@@ -1,7 +1,7 @@
 #pragma once
 
+#include "../../app/AppProjectionInput.h"
 #include "ReconApi.h"
-#include "../../../IterativeRecon/include/IterativeReconApi.h"
 #include "../../../Calib/include/CalibApi.h"
 
 #include <QPointer>
@@ -22,6 +22,7 @@ class ReconPanel final : public QWidget {
     Q_OBJECT
 
 public:
+    friend struct ReconPanelCalibrationSmokeAccess;
     enum class BackendSelection : int {
         Automatic = RECON_BACKEND_AUTOMATIC,
         ForceCuda = RECON_BACKEND_CUDA,
@@ -44,10 +45,6 @@ public:
     struct ReconstructionSettings {
         ReconParam parameters;
         BackendSelection backend = BackendSelection::Automatic;
-        int algorithm = 0; // 0 selects FDK, iterative enum values select IterativeRecon.
-        unsigned int iterations = 20;
-        float relaxation = 1.0f;
-        unsigned int subsetCount = 4;
         BrightFieldInput brightField;
         bool parkerWeighting = false;
         ReconFilterType filterType = RECON_FILTER_RAMP;
@@ -71,9 +68,12 @@ public:
     std::array<double, 3> outputGridSpacing() const noexcept;
     bool setOutputGridCounts(const std::array<unsigned int, 3>& counts);
     bool validateParameters(QString* errorMessage = nullptr) const;
+    bool saveParametersJson(const QString& path, QString& error) const;
+    bool loadParametersJson(const QString& path, QString& error);
     OutputPose outputPose() const noexcept;
     static bool canSetOutputPose(const OutputPose& pose) noexcept;
     void setOutputPoseFromView(const OutputPose& pose);
+    bool applyOutputPose(const OutputPose& pose, QString& error);
     void setOutputPosePreview(OutputPosePreview preview);
 
     BackendSelection backendSelection() const;
@@ -85,6 +85,7 @@ public:
                                  unsigned int fullWidth, unsigned int fullHeight,
                                  unsigned int imageQuantity);
     bool applyCalibration(const CalibResult& result);
+    bool applyCalibration(const CalibResult& result, const CalibConfig& config);
     std::array<unsigned int, 5> projectionDimensions() const;
 
     QPushButton* parametersButton() const noexcept;
@@ -134,10 +135,6 @@ private:
         int direction = 0;
         int dataType = RECON_DATA_FLOAT32;
         BackendSelection backend = BackendSelection::Automatic;
-        int algorithm = 0;
-        unsigned int iterations = 20;
-        double relaxation = 1.0;
-        unsigned int subsetCount = 4;
         BrightFieldInput brightField;
 
         ReconstructionSettings snapshot() const;
@@ -164,6 +161,8 @@ private:
     QLabel* error_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QPushButton* parametersButton_ = nullptr;
+    QPushButton* importParametersButton_ = nullptr;
+    QPushButton* exportParametersButton_ = nullptr;
     QPushButton* startButton_ = nullptr;
     QPushButton* cancelButton_ = nullptr;
     std::array<unsigned int, 3> loadedProjectionDimensions_{};

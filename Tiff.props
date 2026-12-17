@@ -2,7 +2,7 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <VGProMaxDepsRoot Condition="'$(VGProMaxDepsRoot)' == '' and '$(VGProMax_DEPS)' != ''">$(VGProMax_DEPS)</VGProMaxDepsRoot>
-    <VGProMaxDepsRoot Condition="'$(VGProMaxDepsRoot)' == ''">$(LOCALAPPDATA)/VGProMax/external</VGProMaxDepsRoot>
+    <VGProMaxDepsRoot Condition="'$(VGProMaxDepsRoot)' == ''">$(MSBuildThisFileDirectory)external</VGProMaxDepsRoot>
     <VGProMaxTiffInstallDir>$(VGProMaxDepsRoot)/install/libtiff/$(Platform)/$(Configuration)</VGProMaxTiffInstallDir>
     <VGProMaxJsonIncludeDir>$(VGProMaxDepsRoot)/sources/nlohmann-json/single_include</VGProMaxJsonIncludeDir>
   </PropertyGroup>

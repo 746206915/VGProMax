@@ -134,6 +134,22 @@ struct Rotation {
 };
 } // namespace detail
 
+[[nodiscard]] inline std::optional<Vec2> ProjectedGridFrameSizeMm(
+        const VolumeGrid& grid, detail::Rotation rotation, const Basis& frame) noexcept {
+    if (!detail::finite(frame.u) || !detail::finite(frame.v)) return std::nullopt;
+    Vec2 size{};
+    for (std::size_t axis = 0; axis < grid.axes.size(); ++axis) {
+        if (!grid.sizeXYZ[axis] || !std::isfinite(grid.spacingMm[axis]) ||
+            !(grid.spacingMm[axis] > 0.0) || !detail::finite(grid.axes[axis])) return std::nullopt;
+        const auto displayedAxis = rotation.apply(grid.axes[axis]);
+        const double fullLength = grid.sizeXYZ[axis] * grid.spacingMm[axis];
+        size.x += fullLength * std::abs(Dot(displayedAxis, frame.u));
+        size.y += fullLength * std::abs(Dot(displayedAxis, frame.v));
+    }
+    return std::isfinite(size.x) && std::isfinite(size.y) && size.x > 0.0 && size.y > 0.0
+        ? std::optional<Vec2>{size} : std::nullopt;
+}
+
 // Use the source volume's stable oriented-grid bounds for the virtual-sphere
 // radius. Keeping this mapping fixed across gestures lets a reverse drag undo
 // a prior drag exactly, even when the body is non-cubic.
@@ -164,6 +180,37 @@ struct Rotation {
     return std::isfinite(radius) && radius > 0.0 ? std::optional<double>{radius} : std::nullopt;
 }
 
+struct TrackballAxes {
+    Vec3 viewUp;
+    Vec3 viewRight;
+};
+
+[[nodiscard]] inline TrackballAxes VolumeTrackballAxes(Plane active, Basis camera) noexcept {
+    switch (active) {
+    case Plane::XY: return {camera.v * -1.0, camera.u};
+    case Plane::XZ: return {camera.v, camera.u};
+    case Plane::YZ: return {camera.u * -1.0, camera.v};
+    }
+    return {};
+}
+
+[[nodiscard]] inline std::optional<double> VolumeTrackballProjectedRadiusMm(
+        const VolumeGrid& grid, detail::Rotation rotation, Vec3 viewRight, Vec3 viewUp) noexcept {
+    if (!detail::finite(viewRight) || !detail::finite(viewUp)) return std::nullopt;
+    double halfWidth = 0.0;
+    double halfHeight = 0.0;
+    for (std::size_t axis = 0; axis < grid.axes.size(); ++axis) {
+        if (grid.sizeXYZ[axis] == 0 || !std::isfinite(grid.spacingMm[axis]) ||
+            !(grid.spacingMm[axis] > 0.0) || !detail::finite(grid.axes[axis])) return std::nullopt;
+        const double halfLength = 0.5 * (static_cast<double>(grid.sizeXYZ[axis]) - 1.0) * grid.spacingMm[axis];
+        const Vec3 displayedAxis = rotation.apply(grid.axes[axis]);
+        halfWidth += std::abs(Dot(displayedAxis, viewRight)) * halfLength;
+        halfHeight += std::abs(Dot(displayedAxis, viewUp)) * halfLength;
+    }
+    const double radius = std::hypot(halfWidth, halfHeight);
+    return std::isfinite(radius) && radius > 0.0 ? std::optional<double>{radius} : std::nullopt;
+}
+
 // vtkInteractorStyleTrackballActor projects the actor center and a point one
 // half actor-bound diagonal along view-right. Their display-space distance is
 // the virtual sphere radius. The host supplies screen-plane physical
@@ -182,8 +229,8 @@ struct Rotation {
 
 // Match vtkInteractorStyleTrackballActor::Rotate for one mouse event. The
 // screen point is relative to the projected actor center and normalized by
-// the projected half-diagonal. VTK ignores an increment if either endpoint
-// leaves its virtual sphere. Return ordered view-up and view-right angles.
+// the projected half-diagonal. Project points beyond the virtual sphere onto
+// its boundary so drags near the viewport edge can still rotate the volume.
 [[nodiscard]] inline std::optional<Vec2> VolumeTrackballRotationDegrees(
         Vec2 previous, Vec2 current) noexcept {
     const double previousRadiusSquared = previous.x * previous.x + previous.y * previous.y;
@@ -200,12 +247,11 @@ struct Rotation {
     return Vec2{viewUpAngle, viewRightAngle};
 }
 
-// Match the old axial slider's world-Z displacement. All three interactive
-// planes pass through this P; their independently anchored image centers need
-// not equal P. Recompute on offset/layer changes, not on drag. Spacing and axes
-// are used in physical mm, never voxel indices.
+// Reconstructed volumes step the layer along their local Z axis. Other volume
+// sources retain the old world-Z slider span. All three planes pass through P;
+// their independently anchored image centers need not equal P.
 [[nodiscard]] inline std::optional<Vec3> CommonPivot(
-    const VolumeGrid& grid, Vec3 worldOffset, std::uint32_t layer) noexcept {
+    const VolumeGrid& grid, Vec3 worldOffset, std::uint32_t layer, bool layerOnGridZ = false) noexcept {
     if (!detail::finite(grid.center) || !detail::finite(worldOffset) || layer >= grid.sizeXYZ[2])
         return std::nullopt;
     double halfSpanZ = 0;
@@ -217,8 +263,12 @@ struct Rotation {
     }
     if (!std::isfinite(halfSpanZ)) return std::nullopt;
     Vec3 pivot = grid.center + worldOffset;
-    if (grid.sizeXYZ[2] > 1)
+    if (layerOnGridZ) {
+        pivot = pivot + grid.axes[2] * ((static_cast<double>(layer) -
+            0.5 * (static_cast<double>(grid.sizeXYZ[2]) - 1.0)) * grid.spacingMm[2]);
+    } else if (grid.sizeXYZ[2] > 1) {
         pivot.z += (2.0 * layer / (grid.sizeXYZ[2] - 1) - 1.0) * halfSpanZ;
+    }
     return detail::finite(pivot) ? std::optional<Vec3>{pivot} : std::nullopt;
 }
 
@@ -236,20 +286,16 @@ struct Rotation {
     return ImagePosition{pixel, {(pixel.x + 0.5) / width, (pixel.y + 0.5) / height}};
 }
 
-// Convert the total top-down display UV displacement since button-down to a
-// physical tangent vector. Freeze the raster, pitch, reference basis and
-// canvas-to-display-UV transform at button-down; do not use a live transform
-// after pan, zoom or reslice. The MPR shader samples (u, 1-v), so a positive
-// display Y displacement is a *negative* source-row displacement. UV is not
-// clamped; use actual texture size/pitch, not detector or volume voxel pitch.
-[[nodiscard]] inline std::optional<Vec3> DisplayMotionToWorld(
-    const Basis& reference, Vec2 deltaDisplayUv, std::uint32_t width, std::uint32_t height,
-    double spacingU, double spacingV) noexcept {
+// Map plane-reference UV deltas (already transformed from top-down canvas UV)
+// to world millimeters along the sampling raster's U and V axes.
+[[nodiscard]] inline std::optional<Vec3> ReferenceMotionToWorld(
+        const Basis& reference, Vec2 deltaReferenceUv, std::uint32_t width, std::uint32_t height,
+        double spacingU, double spacingV) noexcept {
     if (!width || !height || !(spacingU > 0) || !(spacingV > 0) ||
         !std::isfinite(spacingU) || !std::isfinite(spacingV) ||
-        !std::isfinite(deltaDisplayUv.x) || !std::isfinite(deltaDisplayUv.y)) return std::nullopt;
-    const auto delta = reference.u * (deltaDisplayUv.x * width * spacingU) -
-                       reference.v * (deltaDisplayUv.y * height * spacingV);
+        !std::isfinite(deltaReferenceUv.x) || !std::isfinite(deltaReferenceUv.y)) return std::nullopt;
+    const auto delta = reference.u * (deltaReferenceUv.x * width * spacingU) -
+                       reference.v * (deltaReferenceUv.y * height * spacingV);
     return detail::finite(delta) ? std::optional<Vec3>{delta} : std::nullopt;
 }
 
@@ -265,6 +311,21 @@ struct Rotation {
     return std::atan2(from.x * to.y - from.y * to.x, from.x * to.x + from.y * to.y) * (180.0 / detail::Pi);
 }
 
+// Convert a clockwise screen angle (+Y down) to a right-handed rotation about
+// the active MPR plane normal. XY preserves screen handedness; XZ and YZ are
+// mirrored or transposed against their plane normals.
+[[nodiscard]] inline std::optional<double> CrosshairRotationFromScreenAngle(
+        Plane active, double screenAngleDegrees) noexcept {
+    if (!std::isfinite(screenAngleDegrees)) return std::nullopt;
+    return active == Plane::XY ? screenAngleDegrees : -screenAngleDegrees;
+}
+
+[[nodiscard]] inline std::optional<double> CrosshairRotationFromScreenDrag(
+        Plane active, Vec2 fromScreen, Vec2 toScreen) noexcept {
+    const auto angle = ScreenAngleDegrees(fromScreen, toScreen);
+    return angle ? CrosshairRotationFromScreenAngle(active, *angle) : std::nullopt;
+}
+
 class Geometry {
 public:
     using ObjectRotation = detail::Rotation;
@@ -277,13 +338,29 @@ public:
     // reference drag offset) and recomputes P/centers at its reset layer.
     void reset() noexcept { reference_ = {}; object_ = {}; }
 
-    // Optional bridge for an absolute set of manual angle fields. Sets a
-    // common reference orientation, replacing prior crosshair drags/rolls;
-    // does not bake those angles into the volume or erase its object pose.
+    // Optional bridge for an absolute common reference orientation. Crosshair
+    // angle fields are per-panel readouts and do not use this setter.
     bool setReferenceEuler(Vec3 degrees) noexcept {
         if (!detail::finite(degrees)) return false;
         reference_.fill(detail::Rotation::fromEulerDegrees(degrees));
         return true;
+    }
+
+    void setReferenceRotation(ObjectRotation rotation) noexcept { reference_.fill(rotation); }
+
+    bool rotateObjectInPlane(Plane active, double screenAngleDegrees) noexcept {
+        const auto i = detail::index(active);
+        if (i >= reference_.size() || mode_ != Mode::RotateVolume || !std::isfinite(screenAngleDegrees))
+            return false;
+        const auto angle = CrosshairRotationFromScreenAngle(active, screenAngleDegrees);
+        if (!angle) return false;
+        const Vec3 normal = reference_[i].apply(BaseBases[i].normal);
+        object_ = detail::Rotation::about(normal, *angle) * object_;
+        return true;
+    }
+
+    [[nodiscard]] static constexpr std::size_t inPlaneAngleIndex(Plane active) noexcept {
+        return 2 - detail::index(active);
     }
 
     // Absolute forward object pose in fixed-world X -> Y -> Z degrees. This
@@ -379,27 +456,19 @@ public:
         if (mode_ != Mode::RotateVolume || i >= reference_.size()) return std::nullopt;
         const auto insideSphere = [](Vec2 point) {
             const double radiusSquared = point.x * point.x + point.y * point.y;
-            return std::isfinite(point.x) && std::isfinite(point.y) && radiusSquared <= 1.0;
+            return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(radiusSquared);
         };
         if (!insideSphere(from) || !insideSphere(to)) return std::nullopt;
 
-        const Basis camera = reference_[i].apply(BaseBases[i]);
-        Vec3 viewUp{};
-        Vec3 viewRight{};
-        switch (active) {
-        case Plane::XY:
-            viewUp = camera.v * -1.0;
-            viewRight = camera.u;
-            break;
-        case Plane::XZ:
-            viewUp = camera.v;
-            viewRight = camera.u;
-            break;
-        case Plane::YZ:
-            viewUp = camera.u * -1.0;
-            viewRight = camera.v;
-            break;
-        }
+        const auto projectToSphere = [](Vec2 point) {
+            const double radius = std::hypot(point.x, point.y);
+            if (radius <= 1.0) return point;
+            return Vec2{point.x / radius, point.y / radius};
+        };
+        from = projectToSphere(from);
+        to = projectToSphere(to);
+
+        const auto [viewUp, viewRight] = VolumeTrackballAxes(active, reference_[i].apply(BaseBases[i]));
 
         const auto orientationAt = [viewUp, viewRight](Vec2 point) {
             const double upDegrees = std::asin(point.x) * (180.0 / detail::Pi);
@@ -505,8 +574,8 @@ public:
 
 private:
     Mode mode_ = Mode::RotateCrosshair;
-    // Separate roll per plane keeps the active view fixed even when its two
-    // intersection lines turn. Normals nevertheless remain a rigid triad.
+    // Separate plane orientations keep the active image fixed even when its
+    // two intersection lines turn. Normals nevertheless remain a rigid triad.
     std::array<detail::Rotation, 3> reference_{};
     detail::Rotation object_{};
 };

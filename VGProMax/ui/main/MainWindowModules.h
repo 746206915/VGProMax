@@ -33,12 +33,11 @@ struct MainWindowShellBundle {
     QPushButton* calibNavigation = nullptr;
     QPushButton* workspaceNavigation = nullptr;
     QToolButton* appearanceNavigation = nullptr;
-    QLabel* importContext = nullptr;
     QProgressBar* importProgress = nullptr;
     QPushButton* importCancel = nullptr;
     QWidget* statusCapsule = nullptr;
     QLabel* volumeInfo = nullptr;
-    QLabel* vulkanIndicator = nullptr;
+    QLabel* projectionInfo = nullptr;
 };
 
 MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& logNotice);

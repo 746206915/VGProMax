@@ -92,39 +92,39 @@ QWidget* makeMprView(const QString& title, QColor accent,
     widgets.slabPixels[index]->setRange(1, 1);
     widgets.slabPixels[index]->setEnabled(false);
     widgets.slabPixels[index]->setKeyboardTracking(false);
-    widgets.slabPixels[index]->setMinimumWidth(34);
-    widgets.slabPixels[index]->setMaximumWidth(40);
+    widgets.slabPixels[index]->setMinimumWidth(72);
+    widgets.slabPixels[index]->setMaximumWidth(80);
     widgets.slabPixels[index]->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto* layerLabel = fluentRole(new QLabel(QStringLiteral("层数"), tools), "caption");
     layerLabel->setBuddy(widgets.slabPixels[index]);
     toolRow->addWidget(layerLabel);
     toolRow->addWidget(widgets.slabPixels[index]);
 
-    widgets.saveFullRange[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.saveFullRange[index] = fluentRole(new QToolButton(tools), "compactNav");
     widgets.saveFullRange[index]->setObjectName(QStringLiteral("mprSaveFullRange%1").arg(planeName));
-    fluent_detail::setFontAwesomeIcon(*widgets.saveFullRange[index], QStringLiteral("file-image"));
+    fluent_detail::setCompactFontAwesomeIcon(*widgets.saveFullRange[index], QStringLiteral("save"));
     widgets.saveFullRange[index]->setAccessibleName(QStringLiteral("%1 全灰度范围 TIFF 保存").arg(planeName));
     widgets.saveFullRange[index]->setToolTip(QStringLiteral("保存完整灰度范围 TIFF"));
     toolRow->addWidget(widgets.saveFullRange[index]);
 
-    widgets.saveWindowed[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.saveWindowed[index] = fluentRole(new QToolButton(tools), "compactNav");
     widgets.saveWindowed[index]->setObjectName(QStringLiteral("mprSaveWindowed%1").arg(planeName));
-    fluent_detail::setFontAwesomeIcon(*widgets.saveWindowed[index], QStringLiteral("image"));
+    fluent_detail::setCompactFontAwesomeIcon(*widgets.saveWindowed[index], QStringLiteral("save"));
     widgets.saveWindowed[index]->setAccessibleName(QStringLiteral("%1 当前窗宽窗位 TIFF 保存").arg(planeName));
     widgets.saveWindowed[index]->setToolTip(QStringLiteral("保存当前窗宽窗位 TIFF"));
     toolRow->addWidget(widgets.saveWindowed[index]);
 
-    widgets.crosshairToggles[index] = fluentRole(new QToolButton(tools), "nav");
+    widgets.crosshairToggles[index] = fluentRole(new QToolButton(tools), "compactNav");
     widgets.crosshairToggles[index]->setObjectName(QStringLiteral("mprCrosshairToggle%1").arg(planeName));
     widgets.crosshairToggles[index]->setCheckable(true);
     widgets.crosshairToggles[index]->setChecked(true);
-    fluent_detail::setFontAwesomeIcon(*widgets.crosshairToggles[index], QStringLiteral("crosshairs"));
+    fluent_detail::setCompactFontAwesomeIcon(*widgets.crosshairToggles[index], QStringLiteral("crosshairs"));
     widgets.crosshairToggles[index]->setAccessibleName(QStringLiteral("%1 切面十字线").arg(planeName));
     widgets.crosshairToggles[index]->setToolTip(QStringLiteral("显示或隐藏当前切面的十字线"));
     toolRow->addWidget(widgets.crosshairToggles[index]);
     for (auto* button : {widgets.saveFullRange[index], widgets.saveWindowed[index], widgets.crosshairToggles[index]}) {
         button->setFixedSize(24, 24);
-        button->setIconSize(QSize(16, 16));
+        button->setIconSize(QSize(18, 18));
     }
     toolRow->addStretch(1);
     root->addWidget(tools);
@@ -191,7 +191,8 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int
     result.mpr.canvases[0]->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     result.mpr.canvases[1]->setDisplayPlane(MprCanvas::DisplayPlane::XZ);
     result.mpr.canvases[2]->setDisplayPlane(MprCanvas::DisplayPlane::YZ);
-    result.mpr.bottom->addWidget(makeVolume3DView(QStringLiteral("3D 体视图"), QStringLiteral("体渲染"), instance,
+    result.mpr.bottom->addWidget(makeVolume3DView(QStringLiteral("3D 体视图"),
+                                              QStringLiteral("左拖旋转，右拖平移；Ctrl+左键=右键"), instance,
                                               cudaOrdinal, result));
     grid->addWidget(result.mpr.top);
     grid->addWidget(result.mpr.bottom);

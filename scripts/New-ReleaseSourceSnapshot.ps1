@@ -10,7 +10,7 @@ $entryFiles = 'VGProMax.slnx', 'VGProMax.props', 'Tiff.props', 'QtVarsCache.targ
 
 function Get-SourceInventory {
     $paths = @(& git -C $repo -c core.quotePath=false ls-files --cached --others --exclude-standard -- `
-        AutoSliceLocator Calib FDKRecon IterativeRecon VGProMax VolumeSlice scripts tools/diagnostics $entryFiles `
+        AutoSliceLocator BallDetection Calib FDKRecon VGProMax VolumeSlice scripts tools/diagnostics $entryFiles `
         ':(exclude,glob,icase)**/tests/**' ':(exclude,glob)**/third_party/**' ':(exclude,glob)**/x64/**')
     if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate the release source tree.' }
     foreach ($path in ($paths | Sort-Object -Unique)) {
@@ -26,9 +26,8 @@ function Get-SourceInventory {
 
 $manifest = @(Get-SourceInventory)
 $sourcePaths = @($manifest.Path)
-foreach ($required in $entryFiles + @('VGProMax/VGProMax.vcxproj', 'IterativeRecon/IterativeRecon.vcxproj',
-    'IterativeRecon/core/IterativeRecon.cpp', 'IterativeRecon/core/IterativeCudaABI.h',
-    'IterativeRecon/cuda/IterativeCuda.cu', 'IterativeRecon/include/IterativeReconApi.h',
+foreach ($required in $entryFiles + @('VGProMax/VGProMax.vcxproj',
+    'BallDetection/BallDetection.vcxproj', 'BallDetection/include/BallDetectionApi.h',
     'VGProMax/app/main.cpp', 'VGProMax/app/StartupLog.h',
     'tools/diagnostics/Diagnose-VGProMax.cmd', 'tools/diagnostics/Diagnose-VGProMax.ps1')) {
     if ($required -notin $sourcePaths) { throw "Missing release source: '$required'." }
@@ -40,7 +39,7 @@ foreach ($relative in $sourcePaths -like '*.vcxproj') {
     $projectDir = Split-Path -Parent $projectFile
     $project = [xml][IO.File]::ReadAllText($projectFile)
     $items = @{}
-    foreach ($item in $project.SelectNodes('//*[@Include]') | Where-Object LocalName -in 'ClCompile', 'ClInclude', 'CudaCompile', 'QtMoc', 'None', 'ProjectReference') {
+    foreach ($item in $project.SelectNodes('//*[@Include]') | Where-Object LocalName -in 'ClCompile', 'ClInclude', 'CudaCompile', 'QtMoc', 'None', 'CustomBuild', 'ProjectReference') {
         $fullPath = [IO.Path]::GetFullPath((Join-Path $projectDir $item.Include))
         if (-not $fullPath.StartsWith("$repo\", [StringComparison]::OrdinalIgnoreCase)) {
             throw "Project item is outside the repository: '$relative' -> '$($item.Include)'."
@@ -68,7 +67,7 @@ foreach ($path in $sourcePaths -like 'VGProMax/ui/*') {
     $validKinds = switch ([IO.Path]::GetExtension($path)) {
         '.cpp' { 'ClCompile' }
         { $_ -in '.h', '.hpp' } { 'ClInclude', 'QtMoc' }
-        { $_ -in '.vert', '.frag', '.glsl', '.comp', '.geom', '.tesc', '.tese' } { 'None' }
+        { $_ -in '.vert', '.frag', '.glsl', '.comp', '.geom', '.tesc', '.tese' } { 'None', 'CustomBuild' }
     }
     if ($validKinds -and $appItems[$path] -notin $validKinds) {
         throw "Render input is missing or misclassified in VGProMax.vcxproj: '$path'."
@@ -77,7 +76,9 @@ foreach ($path in $sourcePaths -like 'VGProMax/ui/*') {
 
 if ($InventoryOnly) { $manifest; return }
 
-$releaseRoot = (Resolve-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'VGProMax\releases')).ProviderPath
+$releaseRoot = Join-Path $repo 'releases'
+$null = New-Item -ItemType Directory -Force -Path $releaseRoot
+$releaseRoot = (Resolve-Path -LiteralPath $releaseRoot).ProviderPath
 $output = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).TrimEnd('\')
 if (-not $output.StartsWith("$releaseRoot\", [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $output)) {
     throw "Use a new snapshot directory under '$releaseRoot': '$output'."

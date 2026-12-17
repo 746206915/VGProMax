@@ -116,7 +116,7 @@ foreach ($required in 'Include/vulkan/vulkan.h', 'Bin/glslc.exe', 'Lib/vulkan-1.
 
 $QtInstall = Find-QtInstall $QtInstall
 
-if (-not $DependenciesRoot) { $DependenciesRoot = Join-Path $env:LOCALAPPDATA 'VGProMax/external' }
+if (-not $DependenciesRoot) { $DependenciesRoot = Join-Path $repoRoot 'external' }
 $DependenciesRoot = [IO.Path]::GetFullPath($DependenciesRoot)
 if (-not $CudaToolkitDir) {
     if ($env:CUDA_PATH_V13_5) { $CudaToolkitDir = $env:CUDA_PATH_V13_5 }

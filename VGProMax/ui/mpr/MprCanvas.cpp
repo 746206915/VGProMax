@@ -320,14 +320,13 @@ private:
         }
         const QSize displayTextureSize(static_cast<int>(displayRaster.x), static_cast<int>(displayRaster.y));
         const double maxZoom = inspectionZoom(fitted, displayTextureSize);
-        const double bodyMaxZoom = referenceFrameSizeMm.isEmpty() ? maxZoom : 1.0;
         const auto referenceImageBase = referenceFrameSizeMm.isEmpty()
             ? fitted : vg::mpr_display::fitPhysicalFrame(size.width(), size.height(),
                 displayFrameSize.x, displayFrameSize.y);
-        const auto referenceImage = referenceImageBase;
         const bool fixedReferenceFrame = !referenceFrameSizeMm.isEmpty();
         SlicePush push{};
         ImageRect image;
+        ImageRect referenceImage;
         std::optional<MprCanvas::CrosshairOverlay> overlay;
         std::optional<roi::SliceOutline> outline;
         {
@@ -335,9 +334,15 @@ private:
             const auto& view = window_->view_;
             const double zoom = std::min(view.zoom, maxZoom);
             image = zoomedImageRect(fitted, size, zoom, view.centerUv);
+            referenceImage = referenceImageBase;
+            if (fixedReferenceFrame) {
+                const auto centeredRaster = zoomedImageRect(fitted, size, zoom, {0.5, 0.5});
+                referenceImage = vg::mpr_display::followImageZoomAndPan(
+                    referenceImage, centeredRaster, image, zoom);
+            }
             const bool inspection = window_->wheelZoomEnabled_ && (zoom > 1.0 ||
                 image.width >= displayTextureSize.width() || image.height >= displayTextureSize.height());
-            window_->inputViewport_ = {size, fitted, bodyMaxZoom, referenceImage, std::nullopt, fixedReferenceFrame};
+            window_->inputViewport_ = {size, fitted, maxZoom, referenceImage, std::nullopt, fixedReferenceFrame};
             push.endpointWindow = window_->endpointWindow_;
             const bool tinyFloatWindow = push.endpointWindow[3] != 0 && textureFormat_ == VK_FORMAT_R32_SFLOAT;
             const bool nearest = inspection || (tinyFloatWindow && !textureLinear_);
@@ -1262,7 +1267,10 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
         QMutexLocker locker(&sliceMutex_);
         ready = wheelZoomEnabled_ && !slice_.empty() && !inputViewport_.framebuffer.isEmpty();
     }
-    const auto button = event->button();
+    const auto sourceButton = event->button();
+    const auto button = sourceButton == Qt::LeftButton &&
+            event->modifiers().testFlag(Qt::ControlModifier)
+        ? Qt::RightButton : sourceButton;
     const bool canDragCenter = centerDragHandler_ && button == centerDragButton_;
     if (!ready || !(button == Qt::LeftButton || (button == Qt::RightButton && (canDragCenter || rightDragHandler_)))) {
         QVulkanWindow::mousePressEvent(event);
@@ -1278,8 +1286,9 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
         if (!input.framebuffer.isEmpty() && image.width > 0.0 && image.height > 0.0) {
             dragImage_ = image;
             dragCenterHitImage_ = input.centerHitImage.width > 0.0 && input.centerHitImage.height > 0.0
-                ? zoomedImageRect(input.centerHitImage, input.framebuffer,
-                    std::min(view_.zoom, input.maxZoom), view_.centerUv)
+                ? (input.fixedReferenceFrame ? input.centerHitImage
+                    : zoomedImageRect(input.centerHitImage, input.framebuffer,
+                        std::min(view_.zoom, input.maxZoom), view_.centerUv))
                 : image;
             dragCenterHitOverlay_ = input.centerHitOverlay;
             dragLogicalSize_ = size();
@@ -1289,7 +1298,7 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
     }
     std::optional<RightDragEvent> begin;
     const auto centerBegin = canDragCenter ? centerDragStep(CenterDragEvent::Phase::Begin, position, position, button)
-                                          : std::nullopt;
+                                           : std::nullopt;
     if (centerBegin) {
         dragUv_ = centerBegin->uv;
     } else if (button == Qt::RightButton) {
@@ -1305,6 +1314,7 @@ void MprCanvas::mousePressEvent(QMouseEvent* event) {
     // without explicit native grabs, the normal Qt press grab may still work.
     mouseGrabbed_ = isExposed() && setMouseGrabEnabled(true);
     dragButton_ = button;
+    dragSourceButton_ = sourceButton;
     dragCenter_ = centerBegin.has_value();
     dragPosition_ = position;
     event->accept();
@@ -1332,7 +1342,7 @@ void MprCanvas::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     event->accept();
-    if (!event->buttons().testFlag(dragButton_)) {
+    if (!event->buttons().testFlag(dragSourceButton_)) {
         endDrag(dragPosition_, true);
         return;
     }
@@ -1342,7 +1352,7 @@ void MprCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void MprCanvas::mouseReleaseEvent(QMouseEvent* event) {
-    if (dragButton_ == Qt::NoButton || event->button() != dragButton_) {
+    if (dragButton_ == Qt::NoButton || event->button() != dragSourceButton_) {
         QVulkanWindow::mouseReleaseEvent(event);
         return;
     }
@@ -1363,8 +1373,9 @@ std::optional<MprCanvas::DragCoordinates> MprCanvas::dragCoordinates(QPointF fro
             std::min(view_.zoom, input.maxZoom), view_.centerUv);
     const auto centerHitImage = dragMappingFrozen_ ? dragCenterHitImage_ :
         (input.centerHitImage.width > 0.0 && input.centerHitImage.height > 0.0
-            ? zoomedImageRect(input.centerHitImage, input.framebuffer,
-                std::min(view_.zoom, input.maxZoom), view_.centerUv)
+            ? (input.fixedReferenceFrame ? input.centerHitImage
+                : zoomedImageRect(input.centerHitImage, input.framebuffer,
+                    std::min(view_.zoom, input.maxZoom), view_.centerUv))
             : image);
     const auto& centerHitOverlay = dragMappingFrozen_ ? dragCenterHitOverlay_ : input.centerHitOverlay;
     if (requireCenterHit && (!centerHitOverlay ||
@@ -1471,6 +1482,7 @@ void MprCanvas::endDrag(QPointF position, bool canceled) {
         updateDrag(position);
     }
     dragButton_ = Qt::NoButton;
+    dragSourceButton_ = Qt::NoButton;
     dragCenter_ = false;
     dragMappingFrozen_ = false;
     if (std::exchange(mouseGrabbed_, false))

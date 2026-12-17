@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../app/AppProjectionInput.h"
+#include "../../../Calib/include/CalibApi.h"
 
 #include <QObject>
 
@@ -18,7 +19,7 @@ public:
     void setProjection(app::AppProjectionInput::Ptr projection);
 
 private:
-    void applyGeometry(const CalibResult& result);
+    void applyGeometry(const CalibResult& result, const CalibConfig& config);
 
     CalibPage& page_;
     ReconPanel& reconstruction_;

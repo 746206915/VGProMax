@@ -57,12 +57,12 @@ MainWindow::MainWindow() {
     const auto shell = vg::ui::makeMainWindowShell(footer, QString::fromWCharArray(productLog::locationNotice()));
     const auto workspace = vg::ui::makeMainWindowWorkspace(&vulkanInstance_, ReconParam{}.deviceId, footer);
     const auto panels = vg::ui::makeMainWindowInspector(shell.central, &vulkanInstance_);
-    vulkanIndicator_ = shell.vulkanIndicator;
+    projectionInfo_ = shell.projectionInfo;
     dataTabs_ = workspace.dataTabs;
     projectionPage_ = workspace.projectionPage;
     reconPanel_ = panels.reconPanel;
 
-    importController_ = new ImportWorkflowController(this, shell.importContext, shell.importProgress, shell.importCancel, this);
+    importController_ = new ImportWorkflowController(this, shell.importProgress, shell.importCancel, this);
     calibration_ = std::make_unique<CalibrationWorkflowController>(*panels.calibPage, *reconPanel_, footer);
     grayWindow_ = std::make_unique<vg::ui::GrayscaleWindowController>(
         *panels.grayPanel, *panels.graySource, *dataTabs_, workspace.mpr.canvases, *projectionPage_);
@@ -70,7 +70,6 @@ MainWindow::MainWindow() {
         *workspace.volume3DUnavailable, *shell.volumeInfo, *grayWindow_);
 
     vg::ui::installMainWindowModules(*this, shell, workspace, panels);
-    setVulkanIndicator(true);
     for (auto* canvas : workspace.mpr.canvases)
         canvas->setVulkanFailureHandler(std::bind_front(&MainWindow::handleMprVulkanFailure, this));
     workspace.projectionPage->canvas().setVulkanFailureHandler(
@@ -92,7 +91,7 @@ MainWindow::MainWindow() {
 
     connectImportWorkflow(footer);
     updateVolumeActions();
-    footer.showMessage(QStringLiteral("Vulkan 初始化中  |  仅内存工作"));
+    footer.showMessage(QStringLiteral("应用初始化中  |  数据尚未加载"));
 }
 
 MainWindow::~MainWindow() {
@@ -136,15 +135,14 @@ void MainWindow::handleMprVulkanFailure(const QString& reason) {
     vulkanFailureReported_ = true;
     productLog::mark("error.mpr.exit-requested");
     vulkanReady_ = false;
-    setVulkanIndicator(false);
     QMessageBox::critical(this, QStringLiteral("Vulkan 渲染失败"), withLogLocation(reason));
     QCoreApplication::exit(2);
 }
 
-void MainWindow::setVulkanIndicator(bool ready) {
-    if (!vulkanIndicator_) return;
-    vg::ui::setIndicatorState(*vulkanIndicator_, ready, QStringLiteral("Vulkan 已加载"),
-                              QStringLiteral("Vulkan 未加载"));
+void MainWindow::setProjectionIndicator(bool loaded) {
+    if (!projectionInfo_) return;
+    vg::ui::setIndicatorState(*projectionInfo_, loaded, QStringLiteral("投影图-已加载到内存"),
+                              QStringLiteral("投影图-未加载到内存"));
 }
 
 void MainWindow::connectImportWorkflow(QStatusBar& footer) {
@@ -170,12 +168,6 @@ void MainWindow::updateVolumeActions() {
 }
 
 bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error) {
-    const auto width = projection ? projection->width() : volume.width;
-    const auto height = projection ? projection->height() : volume.height;
-    const auto depth = projection ? projection->depth() : volume.depth;
-    const auto type = projection ? projection->type() : volume.type;
-    const bool bigEndian = projection ? projection->sourceBigEndian() : volume.sourceBigEndian;
-
     if (projection) {
         Q_ASSERT(!reconstruction_->isActive());
         if (!projectionPage_->setProjection(projection, error)) return false;
@@ -183,15 +175,10 @@ bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectio
         reconstruction_->setProjection(projection);
         grayWindow_->installProjectionHistogram(*projection);
         dataTabs_->setCurrentWidget(projectionPage_);
+        setProjectionIndicator(true);
     } else if (!volumeDisplay_->installImported(std::move(volume), *mprWorkspace_, error)) {
         return false;
     }
-
-    const auto description = QStringLiteral("%1  |  %2 × %3 × %4  |  %5  |  %6")
-        .arg(projection ? QStringLiteral("投影") : QStringLiteral("体数据"))
-        .arg(width).arg(height).arg(depth)
-        .arg(RawScalarTypeName(type), bigEndian ? QStringLiteral("大端序") : QStringLiteral("小端序"));
-    statusBar()->showMessage(description);
     return true;
 }
 
@@ -208,7 +195,10 @@ void MainWindow::stopVolumeOperations() {
     if (importController_) importController_->stopForShutdown();
     if (reconstruction_) reconstruction_->stopForShutdown();
     // Task cancellation/join precedes unmapping its input.
-    if (projectionPage_) projectionPage_->releaseProjection();
+    if (projectionPage_) {
+        projectionPage_->releaseProjection();
+        setProjectionIndicator(false);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

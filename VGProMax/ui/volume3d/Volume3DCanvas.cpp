@@ -6,14 +6,19 @@
 #include "../../imaging/ScalarType.h"
 
 #include <QDebug>
+#include <QEvent>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QSize>
 #include <QThread>
+#include <QTimer>
 #include <QVersionNumber>
 #include <QVulkanFunctions>
 #include <QWindow>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <array>
@@ -38,6 +43,84 @@
 namespace {
 
 namespace roi = vg::reconstruction_roi;
+namespace interaction = vg::mpr::interaction;
+
+constexpr double volume3DZoomPerNotch = 1.25;
+constexpr double angleUnitsPerNotch = 120.0;
+constexpr double touchpadPixelsPerNotch = 80.0;
+constexpr double minVolume3DZoom = 1.0;
+constexpr double maxVolume3DZoom = 32.0;
+
+double wheelNotches(const QWheelEvent& event) {
+    if (!event.pixelDelta().isNull())
+        return event.pixelDelta().y() / touchpadPixelsPerNotch;
+    return event.angleDelta().y() / angleUnitsPerNotch;
+}
+
+QPointF framebufferPoint(QPointF logicalPoint, QSize logicalSize, QSize framebufferSize) {
+    if (logicalSize.isEmpty() || framebufferSize.isEmpty()) return {};
+    return {logicalPoint.x() * framebufferSize.width() / logicalSize.width(),
+            logicalPoint.y() * framebufferSize.height() / logicalSize.height()};
+}
+
+std::optional<interaction::Vec2> trackballPoint(QPointF framebufferPosition,
+                                                QPointF projectedCenter,
+                                                double projectedRadiusPixels) {
+    if (!(projectedRadiusPixels > 0.0) || !std::isfinite(projectedRadiusPixels))
+        return std::nullopt;
+    return interaction::VolumeTrackballPoint(
+        {framebufferPosition.x() - projectedCenter.x(), projectedCenter.y() - framebufferPosition.y()},
+        {}, projectedRadiusPixels);
+}
+
+QPointF projectedVolumeCenter(interaction::Vec2 cameraCenter,
+                               interaction::Vec2 projection,
+                               QSize framebufferSize) {
+    if (framebufferSize.isEmpty() || !(projection.x > 0.0) || !(projection.y > 0.0))
+        return {};
+    return {0.5 * framebufferSize.width() * (1.0 + cameraCenter.x / projection.x),
+            0.5 * framebufferSize.height() * (1.0 - cameraCenter.y / projection.y)};
+}
+
+interaction::Vec2 clampCameraPan(interaction::Vec2 requestedPan,
+                                 interaction::Vec2 baseCenter,
+                                 interaction::Vec2 projection,
+                                 interaction::Vec2 projectedHalfSpan) {
+    const auto clampAxis = [](double pan, double center, double halfView, double halfVolume) {
+        if (!(std::isfinite(pan) && std::isfinite(center) && std::isfinite(halfView) &&
+              std::isfinite(halfVolume) && halfView > 0.0 && halfVolume > 0.0))
+            return 0.0;
+        const double visible = std::min(halfView, halfVolume) * 0.05;
+        const double limit = std::max(0.0, halfView + halfVolume - visible);
+        return std::clamp(center + pan, -limit, limit) - center;
+    };
+    return {clampAxis(requestedPan.x, baseCenter.x, projection.x, projectedHalfSpan.x),
+            clampAxis(requestedPan.y, baseCenter.y, projection.y, projectedHalfSpan.y)};
+}
+
+bool sameDisplayPose(const std::optional<roi::VolumePose>& left,
+                     const std::optional<roi::VolumePose>& right) {
+    if (left.has_value() != right.has_value()) return false;
+    if (!left) return true;
+    if (left->centerMm.x != right->centerMm.x || left->centerMm.y != right->centerMm.y ||
+        left->centerMm.z != right->centerMm.z || left->halfLengthsMm != right->halfLengthsMm)
+        return false;
+    for (std::size_t axis = 0; axis < left->axes.size(); ++axis) {
+        if (left->axes[axis].x != right->axes[axis].x ||
+            left->axes[axis].y != right->axes[axis].y ||
+            left->axes[axis].z != right->axes[axis].z)
+            return false;
+    }
+    return true;
+}
+
+bool isIdentityRotation(const interaction::detail::Rotation& rotation) noexcept {
+    if (!std::isfinite(rotation.w) || !std::isfinite(rotation.vector.x) ||
+        !std::isfinite(rotation.vector.y) || !std::isfinite(rotation.vector.z))
+        return false;
+    const double vectorSquared = interaction::Dot(rotation.vector, rotation.vector);
+    return vectorSquared <= 1e-24 && std::abs(std::abs(rotation.w) - 1.0) <= 1e-12;
+}
 
 void queueCanvasUpdate(QWindow* window) {
     QMetaObject::invokeMethod(window, [window] {
@@ -121,10 +204,23 @@ static_assert(sizeof(Camera) == 120 && offsetof(Camera, projection) == 48 && off
               offsetof(Camera, volumeInfo) == 96 && offsetof(Camera, volumeAddress) == 112);
 constexpr VkShaderStageFlags kCameraStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+void applyInteractionRotation(Camera& camera, const interaction::detail::Rotation& rotation) {
+    const auto apply = [&rotation](std::array<float, 4>& axis) {
+        const auto transformed = rotation.apply(interaction::Vec3{axis[0], axis[1], axis[2]});
+        axis[0] = static_cast<float>(transformed.x);
+        axis[1] = static_cast<float>(transformed.y);
+        axis[2] = static_cast<float>(transformed.z);
+    };
+    apply(camera.axisX);
+    apply(camera.axisY);
+    apply(camera.axisZ);
+}
+
 struct VolumeFrame {
     Camera camera;
     roi::Vec3 centerMm;
     double unitMm = 0.0;
+    interaction::VolumeGrid grid;
 };
 
 void setVolumeAddress(Camera& camera, const vg::app::CudaVolumeView& source) noexcept {
@@ -162,6 +258,13 @@ bool makeCamera(const vg::mpr::VolumeView& volume, VolumeFrame& frame) {
     camera.projection[2] += 1e-4f;
     frame.centerMm = {volume.center.x, volume.center.y, volume.center.z};
     frame.unitMm = longest;
+    frame.grid = {{volume.center.x, volume.center.y, volume.center.z},
+        {static_cast<std::uint32_t>(volume.sizeX), static_cast<std::uint32_t>(volume.sizeY),
+         static_cast<std::uint32_t>(volume.sizeZ)},
+        {volume.spacingX, volume.spacingY, volume.spacingZ},
+        {{{volume.axisX.x, volume.axisX.y, volume.axisX.z},
+          {volume.axisY.x, volume.axisY.y, volume.axisY.z},
+          {volume.axisZ.x, volume.axisZ.y, volume.axisZ.z}}}};
     return true;
 }
 
@@ -591,31 +694,82 @@ public:
         if (useVolume && pipeline_)
             syncVolume(commandBuffer);
 
+        const auto interactionState = window_.interactionState();
+        const int frameIndex = std::clamp(window_.currentFrame(), 0,
+                                          QVulkanWindow::MAX_CONCURRENT_FRAME_COUNT - 1);
+        const std::size_t qualityIndex = interactionState.renderScale >= 0.75f ? 0u
+            : interactionState.renderScale >= 0.375f ? 1u : 2u;
+        auto& target = offscreenTargets_[static_cast<std::size_t>(frameIndex)][qualityIndex];
+        const bool hasTarget = target.framebuffer && target.descriptorSet && offscreenRenderPass_ &&
+                               compositePipeline_ && pipeline_;
+
+        if (hasTarget) {
+            lastCameraValid_ = false;
+            VkClearValue volumeClear{};
+            volumeClear.color = clearColor_;
+            VkRenderPassBeginInfo volumePass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            volumePass.renderPass = offscreenRenderPass_;
+            volumePass.framebuffer = target.framebuffer;
+            volumePass.renderArea.extent = {static_cast<std::uint32_t>(target.extent.width()),
+                                            static_cast<std::uint32_t>(target.extent.height())};
+            volumePass.clearValueCount = 1;
+            volumePass.pClearValues = &volumeClear;
+            functions_->vkCmdBeginRenderPass(commandBuffer, &volumePass, VK_SUBPASS_CONTENTS_INLINE);
+            if (useVolume && textureReady_ && !deviceLost_)
+                drawVolume(commandBuffer, volumePass.renderArea);
+            functions_->vkCmdEndRenderPass(commandBuffer);
+        }
+
         VkClearValue clearValues[3]{};
         clearValues[0].color = clearColor_;
         clearValues[1].depthStencil = {1.0f, 0};
         clearValues[2].color = clearColor_;
-
-        VkRenderPassBeginInfo pass{};
-        pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         pass.renderPass = renderPass;
         pass.framebuffer = framebuffer;
-        pass.renderArea.extent = {
-            static_cast<std::uint32_t>(size.width()),
-            static_cast<std::uint32_t>(size.height())};
+        pass.renderArea.extent = {static_cast<std::uint32_t>(size.width()),
+                                  static_cast<std::uint32_t>(size.height())};
         pass.clearValueCount = window_.sampleCountFlagBits() > VK_SAMPLE_COUNT_1_BIT ? 3u : 2u;
         pass.pClearValues = clearValues;
-
         functions_->vkCmdBeginRenderPass(commandBuffer, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        if (useVolume && pipeline_ && textureReady_ && !deviceLost_)
-            drawVolume(commandBuffer, pass.renderArea);
+        if (hasTarget) {
+            VkViewport viewport{0.0f, 0.0f, static_cast<float>(size.width()),
+                                static_cast<float>(size.height()), 0.0f, 1.0f};
+            const VkRect2D fullArea{{0, 0}, {static_cast<std::uint32_t>(size.width()),
+                                              static_cast<std::uint32_t>(size.height())}};
+            functions_->vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+            functions_->vkCmdSetScissor(commandBuffer, 0, 1, &fullArea);
+            functions_->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipeline_);
+            functions_->vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                compositePipelineLayout_, 0, 1, &target.descriptorSet, 0, nullptr);
+            functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        }
+        if (hasTarget && useVolume && pipeline_ && textureReady_ && !deviceLost_ && lastCameraValid_) {
+            const auto display = window_.displayState(attemptedRevision_);
+            if (display.showReconstructionRoi)
+                drawRoi(commandBuffer, lastCamera_, display.roiPose, static_cast<float>(size.width()),
+                        static_cast<float>(size.height()));
+        }
         functions_->vkCmdEndRenderPass(commandBuffer);
         window_.frameReady();
     }
 
 private:
+    static constexpr std::size_t kRenderScaleCount = 3;
+    struct OffscreenTarget {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        QSize extent;
+    };
     enum class BarrierResult { Failed, Complete, Uncertain };
     bool createBindings();
+    bool createOffscreenRenderPass();
+    bool createOffscreenTargets(const QSize& swapchainSize);
+    bool createCompositePipeline();
+    void destroyOffscreenTargets();
     vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
     bool installSharedVolume(const Volume3DCanvas::DeviceState& state, std::uint64_t revision, std::stop_token stop);
     BarrierResult submitBufferBarrier(VkBuffer buffer, VkDeviceSize byteLength, std::uint32_t sourceFamily,
@@ -636,6 +790,7 @@ private:
     bool finishInteropTransfer();
 #endif
     bool prepareStaging(const vg::mpr::VolumeView& volume, std::size_t count);
+    bool prepareRawStaging(const void* source, VkDeviceSize sourceBytes, VkDeviceSize bufferBytes);
     void recordUpload(VkCommandBuffer commandBuffer, const VkExtent3D& extent);
     void syncVolume(VkCommandBuffer commandBuffer);
     void drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area);
@@ -658,6 +813,16 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkRenderPass offscreenRenderPass_ = VK_NULL_HANDLE;
+    VkPipeline compositePipeline_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout compositeDescriptorLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool compositeDescriptorPool_ = VK_NULL_HANDLE;
+    VkPipelineLayout compositePipelineLayout_ = VK_NULL_HANDLE;
+    VkSampler compositeSampler_ = VK_NULL_HANDLE;
+    std::array<std::array<OffscreenTarget, kRenderScaleCount>, QVulkanWindow::MAX_CONCURRENT_FRAME_COUNT>
+        offscreenTargets_{};
+    bool lastCameraValid_ = false;
+    Camera lastCamera_{};
     roi::Lines roiLines_;
     VkImage texture_ = VK_NULL_HANDLE;
     VkDeviceMemory textureMemory_ = VK_NULL_HANDLE;
@@ -674,6 +839,7 @@ private:
     VkDeviceMemory renderMemory_ = VK_NULL_HANDLE;
     VkDeviceAddress renderAddress_ = 0;
     VkDeviceSize renderBytes_ = 0;
+    VkMemoryPropertyFlags renderMemoryFlags_ = 0;
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory stagingMemory_ = VK_NULL_HANDLE;
     int stagingFrame_ = -1;
@@ -714,6 +880,51 @@ bool Volume3DCanvasRenderer::createBindings() {
         pipelineLayout_ = VK_NULL_HANDLE;
         return false;
     }
+
+    VkDescriptorSetLayoutBinding samplerBinding{};
+    samplerBinding.binding = 0;
+    samplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    samplerBinding.descriptorCount = 1;
+    samplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo compositeDescriptorInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    compositeDescriptorInfo.bindingCount = 1;
+    compositeDescriptorInfo.pBindings = &samplerBinding;
+    if (!checkVk(functions_->vkCreateDescriptorSetLayout(device_, &compositeDescriptorInfo, nullptr,
+                                                          &compositeDescriptorLayout_),
+                 "create volume composite descriptor layout"))
+        return false;
+
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        static_cast<std::uint32_t>(QVulkanWindow::MAX_CONCURRENT_FRAME_COUNT * kRenderScaleCount)};
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    poolInfo.maxSets = poolSize.descriptorCount;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = &poolSize;
+    if (!checkVk(functions_->vkCreateDescriptorPool(device_, &poolInfo, nullptr, &compositeDescriptorPool_),
+                 "create volume composite descriptor pool"))
+        return false;
+
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.maxLod = 0.0f;
+    if (!checkVk(functions_->vkCreateSampler(device_, &samplerInfo, nullptr, &compositeSampler_),
+                 "create volume composite sampler"))
+        return false;
+
+    VkPipelineLayoutCreateInfo compositeLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    compositeLayoutInfo.setLayoutCount = 1;
+    compositeLayoutInfo.pSetLayouts = &compositeDescriptorLayout_;
+    if (!checkVk(functions_->vkCreatePipelineLayout(device_, &compositeLayoutInfo, nullptr,
+                                                     &compositePipelineLayout_),
+                 "create volume composite pipeline layout"))
+        return false;
     return true;
 }
 
@@ -722,24 +933,67 @@ bool Volume3DCanvasRenderer::createRenderBuffer(VkDeviceSize byteLength) {
         return renderBytes_ == byteLength;
     VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = byteLength;
-    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!checkVk(functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &renderBuffer_),
-                 "create Host 3D rendering buffer"))
+                 "create 3D rendering buffer"))
         return false;
     VkMemoryRequirements requirements{};
     functions_->vkGetBufferMemoryRequirements(device_, renderBuffer_, &requirements);
     VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    if (!allocateMemory(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        renderMemory_, nullptr, &addressFlags))
+    if (!allocateMemory(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                        renderMemory_, &renderMemoryFlags_, &addressFlags))
         return false;
     if (!checkVk(functions_->vkBindBufferMemory(device_, renderBuffer_, renderMemory_, 0),
-                 "bind Host 3D rendering buffer"))
+                 "bind 3D rendering buffer"))
         return false;
     renderAddress_ = getBufferDeviceAddress(renderBuffer_);
     if (!renderAddress_) return false;
     renderBytes_ = byteLength;
     return true;
+}
+
+bool Volume3DCanvasRenderer::prepareRawStaging(const void* source, VkDeviceSize sourceBytes,
+                                               VkDeviceSize bufferBytes) {
+    if (!source || !sourceBytes || bufferBytes < sourceBytes)
+        return false;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bufferBytes;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!checkVk(functions_->vkCreateBuffer(device_, &info, nullptr, &stagingBuffer_),
+                 "create 3D volume upload buffer")) {
+        stagingBuffer_ = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkMemoryRequirements requirements{};
+    functions_->vkGetBufferMemoryRequirements(device_, stagingBuffer_, &requirements);
+    VkMemoryPropertyFlags flags = 0;
+    if (!allocateMemory(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        stagingMemory_, &flags) ||
+        !checkVk(functions_->vkBindBufferMemory(device_, stagingBuffer_, stagingMemory_, 0),
+                 "bind 3D volume upload buffer"))
+        return false;
+
+    void* mapped = nullptr;
+    if (!checkVk(functions_->vkMapMemory(device_, stagingMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
+                 "map 3D volume upload buffer"))
+        return false;
+    std::memcpy(mapped, source, static_cast<std::size_t>(sourceBytes));
+    if (bufferBytes > sourceBytes)
+        std::memset(static_cast<std::uint8_t*>(mapped) + sourceBytes, 0,
+                    static_cast<std::size_t>(bufferBytes - sourceBytes));
+    bool flushed = true;
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = stagingMemory_;
+        range.size = VK_WHOLE_SIZE;
+        flushed = checkVk(functions_->vkFlushMappedMemoryRanges(device_, 1, &range),
+                           "flush 3D volume upload buffer");
+    }
+    functions_->vkUnmapMemory(device_, stagingMemory_);
+    return flushed;
 }
 
 VkDeviceAddress Volume3DCanvasRenderer::getBufferDeviceAddress(VkBuffer buffer) const {
@@ -1283,8 +1537,204 @@ VkShaderModule Volume3DCanvasRenderer::createShader(const std::uint32_t* code, s
     return shader;
 }
 
+bool Volume3DCanvasRenderer::createOffscreenRenderPass() {
+    VkAttachmentDescription attachment{};
+    attachment.format = window_.colorFormat();
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorReference;
+
+    std::array<VkSubpassDependency, 2> dependencies{};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    info.attachmentCount = 1;
+    info.pAttachments = &attachment;
+    info.subpassCount = 1;
+    info.pSubpasses = &subpass;
+    info.dependencyCount = static_cast<std::uint32_t>(dependencies.size());
+    info.pDependencies = dependencies.data();
+    return checkVk(functions_->vkCreateRenderPass(device_, &info, nullptr, &offscreenRenderPass_),
+                   "create 3D offscreen render pass");
+}
+
+bool Volume3DCanvasRenderer::createOffscreenTargets(const QSize& swapchainSize) {
+    if (swapchainSize.isEmpty() || !offscreenRenderPass_ || !compositeDescriptorPool_)
+        return false;
+    constexpr std::array<float, kRenderScaleCount> scales{1.0f, 0.5f, 0.25f};
+    const auto imageCount = std::min(window_.concurrentFrameCount(),
+                                     QVulkanWindow::MAX_CONCURRENT_FRAME_COUNT);
+    for (int frameIndex = 0; frameIndex < imageCount; ++frameIndex) {
+        for (std::size_t qualityIndex = 0; qualityIndex < kRenderScaleCount; ++qualityIndex) {
+            auto& target = offscreenTargets_[static_cast<std::size_t>(frameIndex)][qualityIndex];
+            target.extent = QSize(std::max(1, static_cast<int>(std::lround(swapchainSize.width() * scales[qualityIndex]))),
+                                  std::max(1, static_cast<int>(std::lround(swapchainSize.height() * scales[qualityIndex]))));
+            VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            imageInfo.imageType = VK_IMAGE_TYPE_2D;
+            imageInfo.format = window_.colorFormat();
+            imageInfo.extent = {static_cast<std::uint32_t>(target.extent.width()),
+                                static_cast<std::uint32_t>(target.extent.height()), 1};
+            imageInfo.mipLevels = 1;
+            imageInfo.arrayLayers = 1;
+            imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+            imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+            imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (!checkVk(functions_->vkCreateImage(device_, &imageInfo, nullptr, &target.image),
+                         "create 3D offscreen color image"))
+                return false;
+
+            VkMemoryRequirements requirements{};
+            functions_->vkGetImageMemoryRequirements(device_, target.image, &requirements);
+            if (!allocateMemory(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, target.memory) ||
+                !checkVk(functions_->vkBindImageMemory(device_, target.image, target.memory, 0),
+                         "bind 3D offscreen color image"))
+                return false;
+
+            VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            viewInfo.image = target.image;
+            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            viewInfo.format = window_.colorFormat();
+            viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (!checkVk(functions_->vkCreateImageView(device_, &viewInfo, nullptr, &target.view),
+                         "create 3D offscreen image view"))
+                return false;
+
+            VkFramebufferCreateInfo framebufferInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            framebufferInfo.renderPass = offscreenRenderPass_;
+            framebufferInfo.attachmentCount = 1;
+            framebufferInfo.pAttachments = &target.view;
+            framebufferInfo.width = static_cast<std::uint32_t>(target.extent.width());
+            framebufferInfo.height = static_cast<std::uint32_t>(target.extent.height());
+            framebufferInfo.layers = 1;
+            if (!checkVk(functions_->vkCreateFramebuffer(device_, &framebufferInfo, nullptr,
+                                                          &target.framebuffer),
+                         "create 3D offscreen framebuffer"))
+                return false;
+
+            VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            setInfo.descriptorPool = compositeDescriptorPool_;
+            setInfo.descriptorSetCount = 1;
+            setInfo.pSetLayouts = &compositeDescriptorLayout_;
+            if (!checkVk(functions_->vkAllocateDescriptorSets(device_, &setInfo, &target.descriptorSet),
+                         "allocate 3D composite descriptor set"))
+                return false;
+            VkDescriptorImageInfo descriptorImage{};
+            descriptorImage.sampler = compositeSampler_;
+            descriptorImage.imageView = target.view;
+            descriptorImage.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = target.descriptorSet;
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &descriptorImage;
+            functions_->vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        }
+    }
+    return true;
+}
+
+bool Volume3DCanvasRenderer::createCompositePipeline() {
+    using namespace volume_3d_shader;
+    const VkShaderModule vertex = createShader(kCompositeVertex, sizeof(kCompositeVertex));
+    const VkShaderModule fragment = createShader(kCompositeFragment, sizeof(kCompositeFragment));
+    if (!vertex || !fragment) {
+        if (vertex) functions_->vkDestroyShaderModule(device_, vertex, nullptr);
+        if (fragment) functions_->vkDestroyShaderModule(device_, fragment, nullptr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertex;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fragment;
+    stages[0].pName = stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = window_.sampleCountFlagBits();
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+    constexpr VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = states;
+
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = compositePipelineLayout_;
+    info.renderPass = window_.defaultRenderPass();
+    const bool success = checkVk(functions_->vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1,
+        &info, nullptr, &compositePipeline_), "create 3D composite pipeline");
+    functions_->vkDestroyShaderModule(device_, fragment, nullptr);
+    functions_->vkDestroyShaderModule(device_, vertex, nullptr);
+    return success;
+}
+
+void Volume3DCanvasRenderer::destroyOffscreenTargets() {
+    if (!functions_)
+        return;
+    for (auto& frame : offscreenTargets_) {
+        for (auto& target : frame) {
+            if (target.descriptorSet && compositeDescriptorPool_)
+                functions_->vkFreeDescriptorSets(device_, compositeDescriptorPool_, 1, &target.descriptorSet);
+            if (target.framebuffer) functions_->vkDestroyFramebuffer(device_, target.framebuffer, nullptr);
+            if (target.view) functions_->vkDestroyImageView(device_, target.view, nullptr);
+            if (target.image) functions_->vkDestroyImage(device_, target.image, nullptr);
+            if (target.memory) functions_->vkFreeMemory(device_, target.memory, nullptr);
+            target = {};
+        }
+    }
+}
+
 void Volume3DCanvasRenderer::initSwapChainResources() {
     if (!pipelineLayout_)
+        return;
+
+    if (!createOffscreenRenderPass())
         return;
 
     using namespace volume_3d_shader;
@@ -1307,7 +1757,7 @@ void Volume3DCanvasRenderer::initSwapChainResources() {
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         raster.lineWidth = 1.0f;
         VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        multisample.rasterizationSamples = window_.sampleCountFlagBits();
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         VkPipelineColorBlendAttachmentState attachment{};
         attachment.blendEnable = VK_TRUE;
@@ -1335,7 +1785,7 @@ void Volume3DCanvasRenderer::initSwapChainResources() {
         info.pColorBlendState = &blend;
         info.pDynamicState = &dynamic;
         info.layout = pipelineLayout_;
-        info.renderPass = window_.defaultRenderPass();
+        info.renderPass = offscreenRenderPass_;
         if (!checkVk(functions_->vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_),
                      "create volume graphics pipeline")) {
             functions_->vkDestroyPipeline(device_, pipeline_, nullptr);
@@ -1344,7 +1794,18 @@ void Volume3DCanvasRenderer::initSwapChainResources() {
     }
     functions_->vkDestroyShaderModule(device_, fragment, nullptr);
     functions_->vkDestroyShaderModule(device_, vertex, nullptr);
-    if (pipeline_ && !roiLines_.create(*functions_, device_, window_.defaultRenderPass(), window_.sampleCountFlagBits()))
+    if (!pipeline_)
+        return;
+    if (!createOffscreenTargets(window_.swapChainImageSize())) {
+        qWarning("Volume3DCanvas: could not create reduced-resolution render targets.");
+        destroyOffscreenTargets();
+        return;
+    }
+    if (!createCompositePipeline()) {
+        destroyOffscreenTargets();
+        return;
+    }
+    if (!roiLines_.create(*functions_, device_, window_.defaultRenderPass(), window_.sampleCountFlagBits()))
         qWarning("Volume3DCanvas: could not create the reconstruction ROI overlay pipeline.");
 }
 
@@ -1354,9 +1815,16 @@ void Volume3DCanvasRenderer::releaseSwapChainResources() {
         return;
     destroyStaging();
     roiLines_.release(*functions_, device_);
+    destroyOffscreenTargets();
+    if (compositePipeline_)
+        functions_->vkDestroyPipeline(device_, compositePipeline_, nullptr);
+    compositePipeline_ = VK_NULL_HANDLE;
     if (pipeline_)
         functions_->vkDestroyPipeline(device_, pipeline_, nullptr);
     pipeline_ = VK_NULL_HANDLE;
+    if (offscreenRenderPass_)
+        functions_->vkDestroyRenderPass(device_, offscreenRenderPass_, nullptr);
+    offscreenRenderPass_ = VK_NULL_HANDLE;
 }
 
 void Volume3DCanvasRenderer::releaseResources() {
@@ -1397,6 +1865,15 @@ void Volume3DCanvasRenderer::releaseResources() {
         renderMemory_ = VK_NULL_HANDLE;
         renderAddress_ = 0;
         renderBytes_ = 0;
+        renderMemoryFlags_ = 0;
+        if (compositePipelineLayout_)
+            functions_->vkDestroyPipelineLayout(device_, compositePipelineLayout_, nullptr);
+        if (compositeSampler_)
+            functions_->vkDestroySampler(device_, compositeSampler_, nullptr);
+        if (compositeDescriptorPool_)
+            functions_->vkDestroyDescriptorPool(device_, compositeDescriptorPool_, nullptr);
+        if (compositeDescriptorLayout_)
+            functions_->vkDestroyDescriptorSetLayout(device_, compositeDescriptorLayout_, nullptr);
         functions_->vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     }
     pipelineLayout_ = VK_NULL_HANDLE;
@@ -1404,6 +1881,10 @@ void Volume3DCanvasRenderer::releaseResources() {
     sampler_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     descriptorSet_ = VK_NULL_HANDLE;
+    compositePipelineLayout_ = VK_NULL_HANDLE;
+    compositeSampler_ = VK_NULL_HANDLE;
+    compositeDescriptorPool_ = VK_NULL_HANDLE;
+    compositeDescriptorLayout_ = VK_NULL_HANDLE;
     attemptedRevision_.reset();
     functions_ = nullptr;
     device_ = VK_NULL_HANDLE;
@@ -1582,6 +2063,7 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     // This is before this frame records any references to the old volume.
     if (!releaseVolumeAfterIdle())
         return;
+    window_.resetInteractionLocked();
     attemptedRevision_ = state.revision;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (!deviceLost_ && state.device.source) {
@@ -1607,6 +2089,40 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
         qWarning("Volume3DCanvas: physical volume extents exceed the precision of the ray caster.");
         return;
     }
+    {
+        const auto& camera = volumeFrame_.camera;
+        QMutexLocker locker(&window_.volumeMutex_);
+        const interaction::Vec2 projection{camera.projection[0], camera.projection[1]};
+        const interaction::Vec2 projectedHalfSpanValue{
+            projectedHalfSpan(camera, 0), projectedHalfSpan(camera, 1)};
+        const auto trackballRadiusMm = interaction::VolumeTrackballRadiusMm(volumeFrame_.grid, {});
+        const double trackballRadius = trackballRadiusMm
+            ? *trackballRadiusMm / volumeFrame_.unitMm : 0.0;
+        const bool changed = !window_.interactionViewValid_ ||
+            window_.interactionBaseProjection_.x != projection.x ||
+            window_.interactionBaseProjection_.y != projection.y ||
+            window_.interactionProjectedHalfSpan_.x != projectedHalfSpanValue.x ||
+            window_.interactionProjectedHalfSpan_.y != projectedHalfSpanValue.y ||
+            window_.interactionTrackballRadiusUnits_ != trackballRadius;
+        if (changed) {
+            const bool dragInProgress = window_.interactionDragging_;
+            window_.interactionBaseProjection_ = projection;
+            window_.interactionBaseCameraCenter_ = {};
+            window_.interactionProjectedHalfSpan_ = projectedHalfSpanValue;
+            window_.interactionTrackballRadiusUnits_ = trackballRadius;
+            window_.interactionUnitMm_ = volumeFrame_.unitMm;
+            window_.interactionRotation_ = {};
+            window_.interactionPan_ = {};
+            window_.interactionZoom_ = minVolume3DZoom;
+            window_.interactionActive_ = false;
+            window_.interactionDragging_ = false;
+            window_.interactionViewValid_ = false;
+            ++window_.interactionViewGeneration_;
+            locker.unlock();
+            if (dragInProgress)
+                window_.scheduleInteractionDragCancel();
+        }
+    }
 
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sourceBytesPerVoxel;
     if (bytes > std::numeric_limits<VkDeviceSize>::max() - 3) {
@@ -1617,33 +2133,66 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     if (!createRenderBuffer(bufferBytes)) {
         return;
     }
-    void* mapped = nullptr;
-    if (!checkVk(functions_->vkMapMemory(device_, renderMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
-                 "map host volume render buffer"))
-        return;
-    std::memcpy(mapped, volume.data, static_cast<std::size_t>(bytes));
-    if (bufferBytes > bytes)
-        std::memset(static_cast<std::uint8_t*>(mapped) + bytes, 0,
-                    static_cast<std::size_t>(bufferBytes - bytes));
-    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-    range.memory = renderMemory_;
-    range.size = VK_WHOLE_SIZE;
-    const auto status = functions_->vkFlushMappedMemoryRanges(device_, 1, &range);
-    functions_->vkUnmapMemory(device_, renderMemory_);
-    if (status != VK_SUCCESS) return;
+    if (renderMemoryFlags_ & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        void* mapped = nullptr;
+        if (!checkVk(functions_->vkMapMemory(device_, renderMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
+                     "map host volume render buffer"))
+            return;
+        std::memcpy(mapped, volume.data, static_cast<std::size_t>(bytes));
+        if (bufferBytes > bytes)
+            std::memset(static_cast<std::uint8_t*>(mapped) + bytes, 0,
+                        static_cast<std::size_t>(bufferBytes - bytes));
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = renderMemory_;
+        range.size = VK_WHOLE_SIZE;
+        const auto status = (renderMemoryFlags_ & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            ? VK_SUCCESS : functions_->vkFlushMappedMemoryRanges(device_, 1, &range);
+        functions_->vkUnmapMemory(device_, renderMemory_);
+        if (status != VK_SUCCESS) return;
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = renderBuffer_;
+        barrier.size = bufferBytes;
+        functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    } else {
+        if (!prepareRawStaging(volume.data, bytes, bufferBytes))
+            return;
+        VkBufferMemoryBarrier sourceBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        sourceBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        sourceBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        sourceBarrier.srcQueueFamilyIndex = sourceBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sourceBarrier.buffer = stagingBuffer_;
+        sourceBarrier.size = bufferBytes;
+        functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &sourceBarrier, 0, nullptr);
+        VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        before.srcAccessMask = 0;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.srcQueueFamilyIndex = before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        before.buffer = renderBuffer_;
+        before.size = bufferBytes;
+        functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &before, 0, nullptr);
+        VkBufferCopy copy{0, 0, bufferBytes};
+        functions_->vkCmdCopyBuffer(commandBuffer, stagingBuffer_, renderBuffer_, 1, &copy);
+        VkBufferMemoryBarrier after{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        after.srcQueueFamilyIndex = after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        after.buffer = renderBuffer_;
+        after.size = bufferBytes;
+        functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &after, 0, nullptr);
+        stagingFrame_ = window_.currentFrame();
+    }
     volumeFrame_.camera.volumeInfo = {static_cast<std::uint32_t>(volume.sizeX),
         static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ),
         volume.scalarType == vg::mpr::ScalarType::UInt16 ? 1u : 0u};
     volumeFrame_.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
         static_cast<std::uint32_t>(renderAddress_ >> 32)};
-    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-    barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.buffer = renderBuffer_;
-    barrier.size = bufferBytes;
-    functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
     volumeFrame_.camera.window = {0.0f, 1.0f, 0.0f, 0.0f};
     textureReady_ = true;
 }
@@ -1651,19 +2200,27 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
 void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area) {
     const float width = static_cast<float>(area.extent.width);
     const float height = static_cast<float>(area.extent.height);
-    const float aspect = width / height;
+    const auto outputSize = window_.swapChainImageSize();
+    const float outputWidth = outputSize.isEmpty() ? width : static_cast<float>(outputSize.width());
+    const float outputHeight = outputSize.isEmpty() ? height : static_cast<float>(outputSize.height());
+    const float aspect = outputWidth / outputHeight;
     const auto display = window_.displayState(attemptedRevision_);
+    const auto interactionState = window_.interactionState();
     const auto& original = volumeFrame_.camera;
     Camera fitted = original;
     if (display.pose && !applyDisplayPose(fitted, volumeFrame_, *display.pose))
         return;
-    fitted.projection[0] = std::max(original.projection[0], original.projection[1] * aspect) * 1.1f;
+    applyInteractionRotation(fitted, interactionState.rotation);
+    fitted.projection[0] = std::max(projectedHalfSpan(fitted, 0),
+                                    projectedHalfSpan(fitted, 1) * aspect) * 1.1f;
     fitted.projection[1] = fitted.projection[0] / aspect;
-    if (display.showReconstructionRoi && display.pose && display.pose->halfLengthsMm) {
+    fitted.projection[2] = projectedHalfSpan(fitted, 2) + 1e-4f;
+    fitted.projection[3] = 2.0f * fitted.projection[2];
+    if (display.showReconstructionRoi && display.roiPose && display.roiPose->halfLengthsMm) {
         const std::array halfLengths{
-            (*display.pose->halfLengthsMm)[0] / volumeFrame_.unitMm,
-            (*display.pose->halfLengthsMm)[1] / volumeFrame_.unitMm,
-            (*display.pose->halfLengthsMm)[2] / volumeFrame_.unitMm};
+            (*display.roiPose->halfLengthsMm)[0] / volumeFrame_.unitMm,
+            (*display.roiPose->halfLengthsMm)[1] / volumeFrame_.unitMm,
+            (*display.roiPose->halfLengthsMm)[2] / volumeFrame_.unitMm};
         const auto projectedRoiHalfSpan = [&](std::size_t component) {
             return std::abs(fitted.axisX[component]) * halfLengths[0] +
                    std::abs(fitted.axisY[component]) * halfLengths[1] +
@@ -1677,6 +2234,30 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
             std::max(horizontal, vertical * aspect) * 1.1));
         fitted.projection[1] = fitted.projection[0] / aspect;
     }
+    const float fitProjectionX = fitted.projection[0];
+    const float fitProjectionY = fitted.projection[1];
+    {
+        QMutexLocker locker(&window_.volumeMutex_);
+        window_.interactionBaseProjection_ = {fitProjectionX, fitProjectionY};
+        window_.interactionBaseCameraCenter_ = {fitted.center[0], fitted.center[1]};
+        window_.interactionProjectedHalfSpan_ = {projectedHalfSpan(fitted, 0), projectedHalfSpan(fitted, 1)};
+        window_.interactionViewValid_ = true;
+    }
+    fitted.projection[0] = static_cast<float>(fitted.projection[0] / interactionState.zoom);
+    fitted.projection[1] = static_cast<float>(fitted.projection[1] / interactionState.zoom);
+    const auto boundedPan = clampCameraPan(interactionState.pan,
+        {fitted.center[0], fitted.center[1]},
+        {fitted.projection[0], fitted.projection[1]},
+        {projectedHalfSpan(fitted, 0), projectedHalfSpan(fitted, 1)});
+    fitted.center[0] += static_cast<float>(boundedPan.x);
+    fitted.center[1] += static_cast<float>(boundedPan.y);
+    {
+        QMutexLocker locker(&window_.volumeMutex_);
+        window_.interactionPan_ = boundedPan;
+    }
+    fitted.window[3] = interactionState.sampleQuality;
+    lastCamera_ = fitted;
+    lastCameraValid_ = true;
     const bool volumeFitsView = std::abs(fitted.center[0]) <= fitted.projection[0] + projectedHalfSpan(fitted, 0) &&
                                 std::abs(fitted.center[1]) <= fitted.projection[1] + projectedHalfSpan(fitted, 1);
 
@@ -1688,7 +2269,6 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     }
-    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, display.pose, width, height);
 }
 
 void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
@@ -1763,6 +2343,7 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     renderMemory_ = VK_NULL_HANDLE;
     renderAddress_ = 0;
     renderBytes_ = 0;
+    renderMemoryFlags_ = 0;
     if (result == VK_ERROR_DEVICE_LOST)
         checkVk(result, "device lost while retiring the 3D volume");
     return true;
@@ -1833,6 +2414,18 @@ Volume3DCanvas::Volume3DCanvas(QVulkanInstance* instance, QColor background)
     : background_(background.isValid() ? std::move(background) : QColor(12, 15, 18)) {
     setVulkanInstance(instance);
     setMinimumSize(QSize(180, 140));
+    interactionQualityTimer_ = new QTimer(this);
+    interactionQualityTimer_->setSingleShot(true);
+    connect(interactionQualityTimer_, &QTimer::timeout, this, [this] {
+        QMutexLocker locker(&volumeMutex_);
+        if (!interactionDragButton_ && interactionActive_) {
+            interactionActive_ = false;
+            interactionDragging_ = false;
+            locker.unlock();
+            if (isExposed())
+                requestUpdate();
+        }
+    });
 }
 
 bool Volume3DCanvas::configureHostRenderingDevice() {
@@ -1909,12 +2502,424 @@ bool Volume3DCanvas::setVolume(const vg::mpr::VolumeView& volume, const QByteArr
 }
 
 void Volume3DCanvas::setDisplayPose(std::optional<roi::VolumePose> pose, bool showReconstructionRoi) {
-    if (pose && (!roi::validPose(*pose) || !pose->halfLengthsMm)) return;
+    setDisplayGeometry(pose, pose, showReconstructionRoi);
+}
+
+void Volume3DCanvas::setDisplayGeometry(std::optional<roi::VolumePose> anatomyPose,
+        std::optional<roi::VolumePose> roiPose, bool showReconstructionRoi) {
+    if ((anatomyPose && (!roi::validPose(*anatomyPose) || !anatomyPose->halfLengthsMm)) ||
+        (roiPose && (!roi::validPose(*roiPose) || !roiPose->halfLengthsMm)))
+        return;
+    bool displayChanged = false;
     {
         QMutexLocker locker(&volumeMutex_);
-        display_ = {std::move(pose), showReconstructionRoi};
+        displayChanged = !sameDisplayPose(display_.pose, anatomyPose) ||
+            !sameDisplayPose(display_.roiPose, roiPose) ||
+            display_.showReconstructionRoi != showReconstructionRoi;
+        if (displayChanged) {
+            interactionRotation_ = {};
+            interactionPan_ = {};
+            interactionZoom_ = minVolume3DZoom;
+            interactionActive_ = false;
+            interactionDragging_ = false;
+            interactionViewValid_ = false;
+            ++interactionViewGeneration_;
+        }
+        display_ = {std::move(anatomyPose), std::move(roiPose), showReconstructionRoi};
     }
+    if (displayChanged && interactionDragButton_ != Qt::NoButton)
+        endInteractionDrag(interactionDragPosition_, true);
     queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setMprGestureHandler(MprGestureHandler handler) {
+    mprGestureHandler_ = std::move(handler);
+}
+
+bool Volume3DCanvas::event(QEvent* event) {
+    switch (event->type()) {
+    case QEvent::Resize:
+    case QEvent::DevicePixelRatioChange:
+        scheduleInteractionDragCancel();
+        {
+            QMutexLocker locker(&volumeMutex_);
+            if (interactionDragButton_ != Qt::NoButton) {
+                interactionRotation_ = interactionDragPressedRotation_;
+                interactionPan_ = interactionDragPressedPan_;
+                interactionActive_ = false;
+            }
+            interactionViewValid_ = false;
+            ++interactionViewGeneration_;
+        }
+        break;
+    case QEvent::UngrabMouse:
+    case QEvent::WindowDeactivate:
+    case QEvent::Hide: {
+        const QPointer<Volume3DCanvas> guard(this);
+        const bool handled = QVulkanWindow::event(event);
+        if (guard)
+            endInteractionDrag(interactionDragPosition_, true);
+        return handled;
+    }
+    default:
+        break;
+    }
+    return QVulkanWindow::event(event);
+}
+
+void Volume3DCanvas::wheelEvent(QWheelEvent* event) {
+    const QPointF position = event->position();
+    const QSize logicalSize = size();
+    const QSize framebufferSize = swapChainImageSize();
+    const double notches = wheelNotches(*event);
+    if (event->modifiers() != Qt::NoModifier || notches == 0.0 ||
+        !(position.x() >= 0.0 && position.x() < logicalSize.width() &&
+          position.y() >= 0.0 && position.y() < logicalSize.height()) || framebufferSize.isEmpty()) {
+        QVulkanWindow::wheelEvent(event);
+        return;
+    }
+
+    bool changed = false;
+    bool viewReady = true;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        if (volume_.snapshot.hasVolume() || volume_.device.source) {
+            const double current = interactionZoom_;
+            const double factor = std::pow(volume3DZoomPerNotch,
+                                           std::clamp(notches, -64.0, 64.0));
+            const double target = std::clamp(current * factor,
+                                             minVolume3DZoom, maxVolume3DZoom);
+            if (target != current) {
+                if (!interactionViewValid_ || !(interactionBaseProjection_.x > 0.0) ||
+                    !(interactionBaseProjection_.y > 0.0)) {
+                    viewReady = false;
+                } else {
+                    const auto framebufferCursor = framebufferPoint(position, logicalSize, framebufferSize);
+                    const double screenX = 2.0 * framebufferCursor.x() / framebufferSize.width() - 1.0;
+                    const double screenY = 1.0 - 2.0 * framebufferCursor.y() / framebufferSize.height();
+                    const double previousProjectionX = interactionBaseProjection_.x / current;
+                    const double previousProjectionY = interactionBaseProjection_.y / current;
+                    const double targetProjectionX = interactionBaseProjection_.x / target;
+                    const double targetProjectionY = interactionBaseProjection_.y / target;
+                    const interaction::Vec2 nextPan{
+                        interactionPan_.x + screenX * (targetProjectionX - previousProjectionX),
+                        interactionPan_.y + screenY * (targetProjectionY - previousProjectionY)};
+                    interactionPan_ = clampCameraPan(nextPan, interactionBaseCameraCenter_,
+                        {targetProjectionX, targetProjectionY}, interactionProjectedHalfSpan_);
+                    interactionZoom_ = target;
+                    interactionActive_ = true;
+                    interactionDragging_ = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (!viewReady) {
+        QVulkanWindow::wheelEvent(event);
+        return;
+    }
+    if (!changed) {
+        QVulkanWindow::wheelEvent(event);
+        return;
+    }
+    event->accept();
+    if (interactionQualityTimer_)
+        interactionQualityTimer_->start(120);
+    if (isExposed())
+        requestUpdate();
+}
+
+void Volume3DCanvas::mousePressEvent(QMouseEvent* event) {
+    if (interactionDragButton_ != Qt::NoButton) {
+        event->accept();
+        return;
+    }
+    const auto sourceButton = event->button();
+    const auto button = sourceButton == Qt::LeftButton &&
+            event->modifiers().testFlag(Qt::ControlModifier)
+        ? Qt::RightButton : sourceButton;
+    if ((button != Qt::LeftButton && button != Qt::RightButton) ||
+        !hasVolume() || size().isEmpty()) {
+        QVulkanWindow::mousePressEvent(event);
+        return;
+    }
+
+    const QSize logicalSize = size();
+    const QSize framebufferSize = swapChainImageSize();
+    if (logicalSize.isEmpty() || framebufferSize.isEmpty()) {
+        QVulkanWindow::mousePressEvent(event);
+        return;
+    }
+    const auto framebufferPosition = framebufferPoint(event->position(), logicalSize, framebufferSize);
+    bool viewReady = false;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        const bool hasVolume = volume_.snapshot.hasVolume() || volume_.device.source;
+        viewReady = hasVolume && interactionViewValid_ &&
+            std::isfinite(interactionBaseProjection_.x) && interactionBaseProjection_.x > 0.0 &&
+            std::isfinite(interactionBaseProjection_.y) && interactionBaseProjection_.y > 0.0 &&
+            std::isfinite(interactionZoom_) && interactionZoom_ >= minVolume3DZoom;
+        if (viewReady) {
+            interactionDragPressedRotation_ = interactionRotation_;
+            interactionDragPressedPan_ = interactionPan_;
+            interactionDragProjection_ = {interactionBaseProjection_.x / interactionZoom_,
+                                          interactionBaseProjection_.y / interactionZoom_};
+            interactionDragBaseCameraCenter_ = interactionBaseCameraCenter_;
+            interactionDragProjectedHalfSpan_ = interactionProjectedHalfSpan_;
+            interactionDragVolumeRevision_ = volume_.revision;
+            interactionDragViewGeneration_ = interactionViewGeneration_;
+            interactionDragUnitMm_ = interactionUnitMm_;
+            interactionDragPosition_ = event->position();
+            interactionDragPressedPosition_ = event->position();
+            interactionDragSize_ = logicalSize;
+            interactionDragFramebufferSize_ = framebufferSize;
+            const double radiusUnits = interactionTrackballRadiusUnits_;
+            const double projectionScale = interactionDragProjection_.x;
+            const double pixelsPerUnit = framebufferSize.width() / (2.0 * projectionScale);
+            interactionDragTrackballRadiusPixels_ = radiusUnits * pixelsPerUnit;
+            const interaction::Vec2 renderedCenter{
+                interactionDragBaseCameraCenter_.x + interactionDragPressedPan_.x,
+                interactionDragBaseCameraCenter_.y + interactionDragPressedPan_.y};
+            interactionDragProjectedCenter_ = projectedVolumeCenter(renderedCenter,
+                interactionDragProjection_, framebufferSize);
+            if (button == Qt::LeftButton) {
+                const auto pressed = trackballPoint(framebufferPosition, interactionDragProjectedCenter_,
+                                                     interactionDragTrackballRadiusPixels_);
+                viewReady = pressed && std::hypot(pressed->x, pressed->y) <= 1.0;
+                if (viewReady)
+                    interactionDragPressedTrackball_ = *pressed;
+            }
+        }
+    }
+    if (!viewReady) {
+        interactionDragSize_ = {};
+        interactionDragFramebufferSize_ = {};
+        QVulkanWindow::mousePressEvent(event);
+        return;
+    }
+    interactionDragButton_ = button;
+    interactionDragSourceButton_ = sourceButton;
+    interactionMouseGrabbed_ = isExposed() && setMouseGrabEnabled(true);
+    {
+        QMutexLocker locker(&volumeMutex_);
+        interactionActive_ = true;
+        interactionDragging_ = true;
+    }
+    if (interactionQualityTimer_)
+        interactionQualityTimer_->stop();
+    event->accept();
+    if (isExposed())
+        requestUpdate();
+}
+
+void Volume3DCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton)
+        mousePressEvent(event);
+    else
+        QVulkanWindow::mouseDoubleClickEvent(event);
+}
+
+void Volume3DCanvas::mouseMoveEvent(QMouseEvent* event) {
+    if (interactionDragButton_ == Qt::NoButton) {
+        QVulkanWindow::mouseMoveEvent(event);
+        return;
+    }
+    event->accept();
+    if (!event->buttons().testFlag(interactionDragSourceButton_)) {
+        endInteractionDrag(interactionDragPosition_, true);
+        return;
+    }
+    if (!updateInteractionDrag(event->position()))
+        endInteractionDrag(interactionDragPosition_, true);
+}
+
+void Volume3DCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (interactionDragButton_ == Qt::NoButton || event->button() != interactionDragSourceButton_) {
+        QVulkanWindow::mouseReleaseEvent(event);
+        return;
+    }
+    event->accept();
+    endInteractionDrag(event->position(), false);
+}
+
+bool Volume3DCanvas::updateInteractionDrag(QPointF position) {
+    if (interactionDragButton_ == Qt::NoButton)
+        return false;
+
+    const auto framebufferPosition = framebufferPoint(position, interactionDragSize_,
+                                                       interactionDragFramebufferSize_);
+    if (!std::isfinite(framebufferPosition.x()) || !std::isfinite(framebufferPosition.y()))
+        return false;
+    if (interactionDragButton_ == Qt::RightButton) {
+        const QPointF pressedPosition = framebufferPoint(interactionDragPressedPosition_, interactionDragSize_,
+                                                          interactionDragFramebufferSize_);
+        const double deltaX = framebufferPosition.x() - pressedPosition.x();
+        const double deltaY = framebufferPosition.y() - pressedPosition.y();
+        if (!std::isfinite(deltaX) || !std::isfinite(deltaY)) return true;
+        bool changed = false;
+        {
+            QMutexLocker locker(&volumeMutex_);
+            if ((volume_.snapshot.hasVolume() || volume_.device.source) &&
+                volume_.revision == interactionDragVolumeRevision_ && interactionViewValid_ &&
+                interactionDragViewGeneration_ == interactionViewGeneration_) {
+                const double projectionX = interactionDragProjection_.x;
+                const double projectionY = interactionDragProjection_.y;
+                interactionPan_ = clampCameraPan({
+                    interactionDragPressedPan_.x + 2.0 * deltaX / interactionDragFramebufferSize_.width() * projectionX,
+                    interactionDragPressedPan_.y - 2.0 * deltaY / interactionDragFramebufferSize_.height() * projectionY},
+                    interactionDragBaseCameraCenter_, {projectionX, projectionY},
+                    interactionDragProjectedHalfSpan_);
+                interactionDragPosition_ = position;
+                changed = true;
+            }
+        }
+        if (changed && isExposed())
+            requestUpdate();
+        return changed;
+    }
+
+    const auto current = trackballPoint(framebufferPosition, interactionDragProjectedCenter_,
+                                        interactionDragTrackballRadiusPixels_);
+    interactionDragPosition_ = position;
+    if (!current) return true;
+
+    bool changed = false;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        if ((volume_.snapshot.hasVolume() || volume_.device.source) &&
+            volume_.revision == interactionDragVolumeRevision_ && interactionViewValid_ &&
+            interactionDragViewGeneration_ == interactionViewGeneration_) {
+            interaction::Geometry geometry;
+            geometry.setMode(interaction::Mode::RotateVolume);
+            if (const auto rotationDelta = geometry.trackballRotationBetween(
+                    interaction::Plane::XY, interactionDragPressedTrackball_, *current)) {
+                interactionRotation_ = *rotationDelta * interactionDragPressedRotation_;
+                interactionPan_ = interactionDragPressedPan_;
+            }
+            changed = true;
+        }
+    }
+    if (changed && isExposed())
+        requestUpdate();
+    return changed;
+}
+
+void Volume3DCanvas::endInteractionDrag(QPointF position, bool canceled) {
+    if (interactionDragButton_ == Qt::NoButton)
+        return;
+    if (!canceled) {
+        if (!updateInteractionDrag(position))
+            canceled = true;
+    }
+    MprGesture gesture;
+    bool hasMprGesture = false;
+    if (!canceled && mprGestureHandler_ && interactionDragButton_ != Qt::NoButton) {
+        QMutexLocker locker(&volumeMutex_);
+        if (interactionDragVolumeRevision_ == volume_.revision && interactionViewValid_ &&
+            interactionDragViewGeneration_ == interactionViewGeneration_ && interactionDragUnitMm_ > 0.0) {
+            gesture.rotation = interactionDragButton_ == Qt::LeftButton;
+            if (gesture.rotation) {
+                gesture.rotationDelta = interactionRotation_ * interactionDragPressedRotation_.inverse();
+                gesture.rotation = std::isfinite(gesture.rotationDelta.w) &&
+                    std::isfinite(gesture.rotationDelta.vector.x) &&
+                    std::isfinite(gesture.rotationDelta.vector.y) &&
+                    std::isfinite(gesture.rotationDelta.vector.z) &&
+                    !isIdentityRotation(gesture.rotationDelta);
+            } else {
+                gesture.translationMm = {
+                    (interactionPan_.x - interactionDragPressedPan_.x) * interactionDragUnitMm_,
+                    (interactionPan_.y - interactionDragPressedPan_.y) * interactionDragUnitMm_, 0.0};
+                gesture.rotation = false;
+                hasMprGesture = std::isfinite(gesture.translationMm.x) &&
+                    std::isfinite(gesture.translationMm.y) &&
+                    (std::abs(gesture.translationMm.x) > 1e-12 || std::abs(gesture.translationMm.y) > 1e-12);
+            }
+            if (gesture.rotation)
+                hasMprGesture = true;
+        }
+    }
+    const bool canRestoreTransient = canceled && [&] {
+        QMutexLocker locker(&volumeMutex_);
+        return interactionDragVolumeRevision_ == volume_.revision &&
+            interactionDragViewGeneration_ == interactionViewGeneration_;
+    }();
+    interactionDragButton_ = Qt::NoButton;
+    interactionDragSourceButton_ = Qt::NoButton;
+    interactionDragSize_ = {};
+    interactionDragFramebufferSize_ = {};
+    interactionDragPressedPosition_ = {};
+    interactionDragTrackballRadiusPixels_ = 0.0;
+    interactionDragVolumeRevision_ = 0;
+    interactionDragViewGeneration_ = 0;
+    interactionDragUnitMm_ = 0.0;
+    if (std::exchange(interactionMouseGrabbed_, false))
+        setMouseGrabEnabled(false);
+    {
+        QMutexLocker locker(&volumeMutex_);
+        if (canRestoreTransient) {
+            interactionRotation_ = interactionDragPressedRotation_;
+            interactionPan_ = interactionDragPressedPan_;
+        }
+        interactionActive_ = !canceled && !canRestoreTransient;
+        interactionDragging_ = false;
+    }
+    if (interactionQualityTimer_) {
+        if (canceled)
+            interactionQualityTimer_->stop();
+        else
+            interactionQualityTimer_->start(120);
+    }
+    if (isExposed())
+        requestUpdate();
+    const bool committedToMpr = hasMprGesture && mprGestureHandler_ && mprGestureHandler_(gesture);
+    if (hasMprGesture && mprGestureHandler_ && !committedToMpr) {
+        QMutexLocker locker(&volumeMutex_);
+        interactionRotation_ = interactionDragPressedRotation_;
+        interactionPan_ = interactionDragPressedPan_;
+        interactionActive_ = false;
+        locker.unlock();
+        if (interactionQualityTimer_)
+            interactionQualityTimer_->stop();
+        if (isExposed())
+            requestUpdate();
+    }
+}
+
+Volume3DCanvas::InteractionState Volume3DCanvas::interactionState() const {
+    QMutexLocker locker(&volumeMutex_);
+    const float renderScale = interactionDragging_ ? 0.25f : interactionActive_ ? 0.5f : 1.0f;
+    const float sampleQuality = interactionDragging_ ? 0.35f : interactionActive_ ? 0.65f : 1.0f;
+    return {interactionRotation_, interactionPan_, interactionZoom_, renderScale,
+            sampleQuality, interactionDragging_, interactionActive_};
+}
+
+void Volume3DCanvas::resetInteractionStateLocked() noexcept {
+    interactionRotation_ = {};
+    interactionPan_ = {};
+    interactionZoom_ = minVolume3DZoom;
+    interactionViewValid_ = false;
+    ++interactionViewGeneration_;
+    interactionActive_ = false;
+    interactionDragging_ = false;
+}
+
+void Volume3DCanvas::scheduleInteractionDragCancel() {
+    QMetaObject::invokeMethod(this, [this] {
+        bool staleDrag = false;
+        {
+            QMutexLocker locker(&volumeMutex_);
+            staleDrag = interactionDragButton_ != Qt::NoButton &&
+                (interactionDragVolumeRevision_ != volume_.revision || !interactionViewValid_ ||
+                 interactionDragViewGeneration_ != interactionViewGeneration_);
+        }
+        if (staleDrag)
+            endInteractionDrag(interactionDragPosition_, true);
+    }, Qt::QueuedConnection);
+}
+
+void Volume3DCanvas::resetInteractionLocked() noexcept {
+    QMutexLocker locker(&volumeMutex_);
+    resetInteractionStateLocked();
 }
 
 bool Volume3DCanvas::configureCudaDevice(int ordinal) {
@@ -2029,11 +3034,14 @@ Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(const vg::app
         if (status == DeviceVolumeStatus::Installed) {
             volume_.device = std::move(candidate);
             volume_.revision = revision;
+            resetInteractionStateLocked();
         }
         volumeChangeInProgress_ = false;
     }
-    if (status == DeviceVolumeStatus::Installed)
+    if (status == DeviceVolumeStatus::Installed) {
+        scheduleInteractionDragCancel();
         queueCanvasUpdate(this);
+    }
     return status;
 #else
     Q_UNUSED(source);
@@ -2078,8 +3086,10 @@ bool Volume3DCanvas::storeVolume(const vg::mpr::VolumeView& volume, const QByteA
         retired = std::exchange(volume_.device, DeviceState{});
         volume_.snapshot = std::move(replacement);
         display_ = {};
+        resetInteractionStateLocked();
         ++volume_.revision;
     }
+    scheduleInteractionDragCancel();
     queueCanvasUpdate(this);
     return true;
 }
@@ -2104,6 +3114,7 @@ bool Volume3DCanvas::retireVolume() {
             volume_.snapshot = {};
             oldSource = std::exchange(volume_.device, DeviceState{});
             display_ = {};
+            resetInteractionStateLocked();
             ++volume_.revision;
         }
     }
@@ -2112,8 +3123,10 @@ bool Volume3DCanvas::retireVolume() {
         QMutexLocker locker(&volumeMutex_);
         volumeChangeInProgress_ = false;
     }
-    if (retired)
+    if (retired) {
+        scheduleInteractionDragCancel();
         queueCanvasUpdate(this); // Background redraw only; no resources left to retire.
+    }
     return retired;
 }
 
@@ -2128,8 +3141,10 @@ void Volume3DCanvas::clearVolume() {
             return;
         volume_.snapshot = {};
         retired = std::exchange(volume_.device, DeviceState{});
+        resetInteractionStateLocked();
         ++volume_.revision;
     }
+    scheduleInteractionDragCancel();
     queueCanvasUpdate(this);
 }
 

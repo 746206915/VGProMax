@@ -15,8 +15,8 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QToolButton>
-#include <QVBoxLayout>
 #include <QWidget>
+#include <QVBoxLayout>
 
 #include <array>
 #include <limits>
@@ -112,26 +112,6 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     tools->addWidget(result.appearanceNavigation);
     outer->addWidget(toolbar);
 
-    auto* importStatus = fluentRole(new QWidget, "command");
-    auto* importRow = new QHBoxLayout(importStatus);
-    importRow->setContentsMargins(18, 4, 18, 4);
-    result.importContext = new QLabel;
-    result.importContext->setObjectName(QStringLiteral("volumeImportContext"));
-    result.importContext->setWordWrap(true);
-    result.importProgress = new QProgressBar;
-    result.importProgress->setObjectName(QStringLiteral("volumeImportProgress"));
-    result.importProgress->setAccessibleName(QStringLiteral("数据导入进度"));
-    result.importProgress->setRange(0, 100);
-    result.importProgress->hide();
-    result.importCancel = new QPushButton(QStringLiteral("取消导入"));
-    result.importCancel->setObjectName(QStringLiteral("volumeImportCancel"));
-    result.importCancel->hide();
-    importRow->addWidget(result.importContext, 1);
-    importRow->addWidget(result.importProgress);
-    importRow->addWidget(result.importCancel);
-    outer->addWidget(importStatus);
-    importStatus->hide();
-
     result.workspacePages = new QStackedWidget;
     result.workspacePages->setObjectName(QStringLiteral("workspacePages"));
     outer->addWidget(result.workspacePages, 1);
@@ -145,16 +125,27 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     result.volumeInfo = fluentRole(new QLabel(QStringLiteral("未加载体数据")), "caption");
     result.volumeInfo->setObjectName(QStringLiteral("workspaceVolumeInfo"));
     statusLayout->addWidget(result.volumeInfo);
-    result.vulkanIndicator = fluentRole(new QLabel, "caption");
-    result.vulkanIndicator->setObjectName(QStringLiteral("vulkanStatusIndicator"));
-    result.vulkanIndicator->setProperty(fluent_detail::statusProperty, QStringLiteral("unavailable"));
-    result.vulkanIndicator->setAccessibleName(QStringLiteral("Vulkan 未加载"));
-    statusLayout->addWidget(result.vulkanIndicator);
+    result.projectionInfo = fluentRole(new QLabel, "caption");
+    result.projectionInfo->setObjectName(QStringLiteral("projectionStatusIndicator"));
+    result.projectionInfo->setProperty(fluent_detail::statusProperty, QStringLiteral("unavailable"));
+    result.projectionInfo->setAccessibleName(QStringLiteral("投影图-未加载到内存"));
+    statusLayout->addWidget(result.projectionInfo);
+    result.importProgress = new QProgressBar(result.statusCapsule);
+    result.importProgress->setObjectName(QStringLiteral("volumeImportProgress"));
+    result.importProgress->setAccessibleName(QStringLiteral("数据导入进度"));
+    result.importProgress->setRange(0, 100);
+    result.importProgress->setFixedWidth(150);
+    result.importProgress->hide();
+    result.importCancel = new QPushButton(QStringLiteral("取消导入"), result.statusCapsule);
+    result.importCancel->setObjectName(QStringLiteral("volumeImportCancel"));
+    result.importCancel->hide();
+    statusLayout->addWidget(result.importProgress);
+    statusLayout->addWidget(result.importCancel);
     footer.setContentsMargins(12, 5, 12, 5);
     footer.setSizeGripEnabled(false);
     footer.addPermanentWidget(result.statusCapsule);
-    setIndicatorState(*result.vulkanIndicator, false, QStringLiteral("Vulkan 已加载"),
-                      QStringLiteral("Vulkan 未加载"));
+    setIndicatorState(*result.projectionInfo, false, QStringLiteral("投影图-已加载到内存"),
+                      QStringLiteral("投影图-未加载到内存"));
     if (!logNotice.isEmpty()) {
         auto* logLocation = new QLabel(logNotice);
         logLocation->setProperty("vgFluentRole", QStringLiteral("caption"));

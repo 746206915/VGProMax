@@ -45,27 +45,11 @@ QScrollArea* makeInspectorPage(QWidget* contents) {
     auto* scroll = new QScrollArea;
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    contents->setMinimumWidth(0);
+    contents->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     scroll->setWidget(contents);
     return scroll;
-}
-
-QWidget* makeRotationModeSelector(MprWorkspaceInputWidgets& inputs, QWidget* parent,
-                                  QButtonGroup* group, bool volumeMode) {
-    auto* selector = fluentRole(new QWidget(parent), "segmentedControl");
-    auto* row = new QHBoxLayout(selector);
-    row->setContentsMargins(3, 3, 3, 3);
-    row->setSpacing(2);
-    if (!inputs.rotationModes) inputs.rotationModes = group;
-    auto* button = volumeMode
-        ? (inputs.rotateVolume = fluentRole(new QPushButton(QStringLiteral("旋转体数据")), "segment"))
-        : (inputs.rotateCrosshair = fluentRole(new QPushButton(QStringLiteral("旋转十字线")), "segment"));
-    button->setObjectName(volumeMode ? QStringLiteral("mprRotateVolume") : QStringLiteral("mprRotateCrosshair"));
-    button->setCheckable(true);
-    button->setDefault(false);
-    group->addButton(button, volumeMode ? 1 : 0);
-    if (!volumeMode) button->setChecked(true);
-    row->addWidget(button, 1);
-    return selector;
 }
 
 } // namespace
@@ -76,8 +60,8 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     result.calibPage = new CalibPage(parent);
     result.inspector = fluentRole(new QWidget, "page");
     result.inspector->setObjectName(QStringLiteral("workspaceTools"));
-    result.inspector->setMinimumWidth(320);
-    result.inspector->setMaximumWidth(350);
+    result.inspector->setMinimumWidth(280);
+    result.inspector->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto* inspectorLayout = new QVBoxLayout(result.inspector);
     inspectorLayout->setContentsMargins(8, 8, 8, 8);
     inspectorLayout->setSpacing(6);
@@ -113,7 +97,6 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     result.side = new QStackedWidget;
     result.side->setObjectName(QStringLiteral("workspaceInspectorPages"));
     result.mpr.inspectorPages = result.side;
-    result.mpr.rotationModes = new QButtonGroup(result.side);
     inspectorLayout->addWidget(result.side, 1);
 
     auto* sliceParams = fluentRole(new QWidget, "page");
@@ -123,38 +106,36 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     auto* sliceTitle = fluentRole(new QLabel(QStringLiteral("切片参数")), "title");
     sliceTitle->setObjectName(QStringLiteral("sectionTitle"));
     sliceLayout->addWidget(sliceTitle, 0, Qt::AlignLeft);
-    auto* viewHelp = fluentRole(new QLabel(QStringLiteral("滚轮缩放；左拖平移画面或交点。右键拖动按当前旋转模式操作。")), "caption");
+    auto* viewHelp = fluentRole(new QLabel(QStringLiteral("滚轮缩放；左拖平移画面或交点；Ctrl+左键等同右键拖动。")), "caption");
     viewHelp->setWordWrap(true);
     sliceLayout->addWidget(viewHelp);
 
-    auto* angleCardLayout = addInspectorCard(sliceLayout, QStringLiteral("体数据欧拉角（XYZ，°）"));
-    auto* bodyTitle = fluentRole(new QLabel(QStringLiteral("按 X、Y、Z 轴顺序显示体数据姿态。")), "caption");
-    bodyTitle->setToolTip(QStringLiteral("应用后更新体数据姿态和重建参数。"));
-    angleCardLayout->addWidget(bodyTitle);
-    const std::array<QString, 3> angleAxes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
-    for (int i = 0; i < 3; ++i) {
-        auto* angle = result.mpr.bodyAngles[i] = new vg::ui::ParameterDoubleSpinBox;
-        angle->setObjectName(QStringLiteral("mprBodyAngle%1").arg(angleAxes[i]));
-        angle->setAccessibleName(QStringLiteral("体数据 %1 轴角度（°）").arg(angleAxes[i]));
-        angle->setRange(0.0, 360.0);
-        angle->setDecimals(2);
-        angle->setKeyboardTracking(false);
-        auto* axis = vg::ui::inputUnitLabel(angleAxes[i]);
-        axis->setBuddy(angle);
-        auto* row = new QHBoxLayout;
-        row->setSpacing(6);
-        row->addWidget(axis);
-        row->addWidget(angle, 1);
-        angleCardLayout->addLayout(row);
-    }
-    result.mpr.applyBody = new QPushButton(QStringLiteral("应用体数据欧拉角"));
-    result.mpr.applyBody->setObjectName(QStringLiteral("mprApplyBodyPose"));
-    angleCardLayout->addWidget(result.mpr.applyBody);
-
-    sliceLayout->addWidget(makeRotationModeSelector(result.mpr, sliceParams, result.mpr.rotationModes, false));
+    auto* orientationCard = addInspectorCard(sliceLayout, QStringLiteral("切片角度"));
     result.mpr.rotationHelp = fluentRole(new QLabel, "caption");
     result.mpr.rotationHelp->setWordWrap(true);
-    sliceLayout->addWidget(result.mpr.rotationHelp);
+    orientationCard->addWidget(result.mpr.rotationHelp);
+    result.mpr.rotationControls = new QWidget;
+    auto* rotationInput = new QGridLayout(result.mpr.rotationControls);
+    rotationInput->setContentsMargins(0, 0, 0, 0);
+    rotationInput->setHorizontalSpacing(6);
+    rotationInput->setVerticalSpacing(4);
+    const std::array<QString, 3> rotationAxes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
+    for (int i = 0; i < 3; ++i) {
+        auto* axis = fluentRole(new QLabel(rotationAxes[i]), "caption");
+        auto* angle = result.mpr.sliceRotationAngles[i] = new vg::ui::ParameterDoubleSpinBox;
+        angle->setObjectName(QStringLiteral("mprSliceRotation%1Deg").arg(rotationAxes[i]));
+        angle->setAccessibleName(rotationAxes[i]);
+        angle->setRange(-static_cast<double>(std::numeric_limits<float>::max()),
+                        static_cast<double>(std::numeric_limits<float>::max()));
+        angle->setDecimals(3);
+        angle->setKeyboardTracking(false);
+        angle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        axis->setBuddy(angle);
+        rotationInput->addWidget(axis, i, 0);
+        rotationInput->addWidget(vg::ui::withInputUnit(angle, QStringLiteral("°")), i, 1);
+    }
+    rotationInput->setColumnStretch(1, 1);
+    orientationCard->addWidget(result.mpr.rotationControls);
 
     auto* positionCard = addInspectorCard(sliceLayout, QStringLiteral("切片定位"));
     result.mpr.sliceIndexLabel = fluentRole(new QLabel(QStringLiteral("未加载体数据")), "caption");
@@ -205,7 +186,52 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     bodyCardLayout->setContentsMargins(8, 7, 8, 7);
     bodyCardLayout->setSpacing(5);
     bodyCardLayout->addWidget(fluentRole(new QLabel(QStringLiteral("旋转体数据")), "section"));
-    bodyCardLayout->addWidget(makeRotationModeSelector(result.mpr, bodyCard, result.mpr.rotationModes, true));
+    auto* bodyPoseControls = new QWidget(bodyCard);
+    auto* bodyPoseLayout = new QVBoxLayout(bodyPoseControls);
+    bodyPoseLayout->setContentsMargins(0, 0, 0, 0);
+    bodyPoseLayout->setSpacing(5);
+    auto* bodyAngleTitle = fluentRole(new QLabel(QStringLiteral("体数据 / 重建网格旋转角（Voxel XYZ，°）")), "caption");
+    bodyAngleTitle->setToolTip(QStringLiteral("这里显示重建参数 VoxelxRotate、VoxelyRotate、VoxelzRotate 的绝对角度；应用后使用这些值重建。"));
+    bodyPoseLayout->addWidget(bodyAngleTitle);
+    const std::array<QString, 3> angleAxes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
+    for (int i = 0; i < 3; ++i) {
+        auto* angle = result.mpr.bodyAngles[i] = new vg::ui::ParameterDoubleSpinBox;
+        angle->setObjectName(QStringLiteral("mprBodyAngle%1").arg(angleAxes[i]));
+        angle->setAccessibleName(angleAxes[i]);
+        angle->setRange(-360.0, 360.0);
+        angle->setDecimals(8);
+        angle->setKeyboardTracking(false);
+        auto* axis = vg::ui::inputUnitLabel(angleAxes[i]);
+        axis->setBuddy(angle);
+        auto* row = new QHBoxLayout;
+        row->setSpacing(6);
+        row->addWidget(axis);
+        row->addWidget(angle, 1);
+        bodyPoseLayout->addLayout(row);
+    }
+    result.mpr.outputPoseControls = new QWidget(bodyPoseControls);
+    auto* outputPoseLayout = new QVBoxLayout(result.mpr.outputPoseControls);
+    outputPoseLayout->setContentsMargins(0, 0, 0, 0);
+    outputPoseLayout->setSpacing(4);
+    outputPoseLayout->addWidget(fluentRole(new QLabel(QStringLiteral("重建中心偏移（XYZ，mm）")), "caption"));
+    for (int i = 0; i < 3; ++i) {
+        auto* axis = vg::ui::inputUnitLabel(axes[i]);
+        auto* offset = result.mpr.outputPoseOffsets[i] = new vg::ui::ParameterDoubleSpinBox;
+        offset->setObjectName(QStringLiteral("mprOutputPoseOffset%1").arg(axes[i]));
+        offset->setAccessibleName(QStringLiteral("重建中心 %1 偏移（mm）").arg(axes[i]));
+        offset->setRange(-100000.0, 100000.0);
+        offset->setDecimals(4);
+        offset->setKeyboardTracking(false);
+        auto* row = new QHBoxLayout;
+        row->setSpacing(6);
+        row->addWidget(axis);
+        row->addWidget(offset, 1);
+        outputPoseLayout->addLayout(row);
+    }
+    bodyPoseLayout->addWidget(result.mpr.outputPoseControls);
+    result.mpr.applyBody = new QPushButton(QStringLiteral("应用旋转角"));
+    result.mpr.applyBody->setObjectName(QStringLiteral("mprApplyBodyPose"));
+    bodyPoseLayout->addWidget(result.mpr.applyBody);
 
     auto* roiTitle = fluentRole(new QLabel(QStringLiteral("ROI 范围（体素数）")), "caption");
     roiTitle->setToolTip(QStringLiteral("修改后同步重建参数与切片视图中的 ROI 框。"));
@@ -228,6 +254,7 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
         bodyLayout->addWidget(count, i + 1, 1);
     }
     bodyLayout->setColumnStretch(1, 1);
+    bodyCardLayout->addWidget(bodyPoseControls);
     bodyCardLayout->addWidget(result.mpr.bodyControls);
     reconLayout->addWidget(bodyCard);
     reconLayout->addStretch();

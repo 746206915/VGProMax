@@ -127,7 +127,6 @@ inline constexpr std::array<std::array<std::size_t, 2>, 12> BoxEdges{{
     };
     std::sort(crossings.begin(), crossings.begin() + count,
               [&](Vec3 first, Vec3 second) { return angle(first) < angle(second); });
-    result.count = count;
     for (std::size_t index = 0; index < count; ++index) {
         const auto relative = crossings[index] - slice.centerOffsetMm;
         const double displayU = 0.5 + Dot(relative, slice.columnAxis) / imageWidthMm;
@@ -135,6 +134,7 @@ inline constexpr std::array<std::array<std::size_t, 2>, 12> BoxEdges{{
         if (!std::isfinite(displayU) || !std::isfinite(displayV)) return std::nullopt;
         result.displayUv[index] = {displayU, displayV};
     }
+    result.count = count;
     return result;
 }
 

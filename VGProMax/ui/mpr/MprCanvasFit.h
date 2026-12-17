@@ -25,6 +25,17 @@ struct ImageRect {
     double height = 0.0;
 };
 
+[[nodiscard]] inline constexpr ImageRect followImageZoomAndPan(
+        ImageRect reference, ImageRect centeredRaster, ImageRect displayedRaster, double zoom) noexcept {
+    const double centerX = centeredRaster.x + centeredRaster.width * 0.5;
+    const double centerY = centeredRaster.y + centeredRaster.height * 0.5;
+    reference.x = centerX + (reference.x - centerX) * zoom + displayedRaster.x - centeredRaster.x;
+    reference.y = centerY + (reference.y - centerY) * zoom + displayedRaster.y - centeredRaster.y;
+    reference.width *= zoom;
+    reference.height *= zoom;
+    return reference;
+}
+
 // Map output top-down UV to shader coordinates before the fragment shader's
 // shared vertical texture flip.
 [[nodiscard]] inline constexpr Uv fragmentTextureUv(DisplayPlane plane, Uv screenUv) noexcept {

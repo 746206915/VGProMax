@@ -133,6 +133,7 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
 
     canvas_ = new MprCanvas(QColor(QStringLiteral("#67a9f5")), instance);
     canvas_->setObjectName(QStringLiteral("projectionCanvas"));
+    canvas_->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     canvas_->setWheelZoomEnabled(true);
     canvas_->setTitle(QStringLiteral("投影预览"));
     auto* surface = QWidget::createWindowContainer(canvas_, this);

@@ -37,7 +37,7 @@ protected:
 private:
     bool initializeVulkan();
     void handleMprVulkanFailure(const QString& reason);
-    void setVulkanIndicator(bool ready);
+    void setProjectionIndicator(bool loaded);
     void connectImportWorkflow(QStatusBar& footer);
     bool canBeginImport() const noexcept;
     bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error);
@@ -47,7 +47,7 @@ private:
 
     QVulkanInstance vulkanInstance_;
     ReconPanel* reconPanel_ = nullptr;
-    QLabel* vulkanIndicator_ = nullptr;
+    QLabel* projectionInfo_ = nullptr;
     QTabWidget* dataTabs_ = nullptr;
     vg::ui::ProjectionPreviewPage* projectionPage_ = nullptr;
     std::unique_ptr<vg::ui::CalibrationWorkflowController> calibration_;

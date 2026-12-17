@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{6CB31575-B62F-49CB-AE9B-1CEEB3B2C498}</ProjectGuid>
+    <RootNamespace>BallDetection</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="..\VGProMax.props" />
+  </ImportGroup>
+  <PropertyGroup>
+    <TargetName>BallDetection</TargetName>
+    <OpenCVRoot Condition="'$(OpenCVRoot)' == ''">C:\opencv</OpenCVRoot>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)src;$(OpenCVRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>BALL_DETECTION_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <ImportLibrary>$(OutDir)BallDetection.lib</ImportLibrary>
+      <AdditionalLibraryDirectories>$(OpenCVRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>opencv_world4120.lib;kernel32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="include\BallDetectionApi.h" />
+    <ClInclude Include="src\BallUInt16EdgeDetector.h" />
+    <ClInclude Include="src\BallCircleFit.h" />
+    <ClInclude Include="src\BallDetectionTypes.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\BallDetectionApi.cpp" />
+    <ClCompile Include="src\BallUInt16EdgeDetector.cpp" />
+    <ClCompile Include="src\BallCircleFit.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckBallDetectionOpenCV" BeforeTargets="ClCompile">
+    <Error Condition="!Exists('$(OpenCVRoot)\include\opencv2\imgproc.hpp')"
+           Text="BallDetection.dll requires OpenCV headers under $(OpenCVRoot)." />
+    <Error Condition="!Exists('$(OpenCVRoot)\lib\opencv_world4120.lib')"
+           Text="BallDetection.dll requires $(OpenCVRoot)\lib\opencv_world4120.lib." />
+    <Error Condition="!Exists('$(OpenCVRoot)\bin\opencv_world4120.dll')"
+           Text="BallDetection.dll requires $(OpenCVRoot)\bin\opencv_world4120.dll." />
+  </Target>
+  <Target Name="DeployBallDetectionOpenCV" AfterTargets="Build">
+    <Copy SourceFiles="$(OpenCVRoot)\bin\opencv_world4120.dll"
+          DestinationFolder="$(TargetDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="GetBallDetectionRuntime" Outputs="@(BallDetectionRuntime)">
+    <ItemGroup>
+      <BallDetectionRuntime Include="$(TargetPath);$(TargetDir)opencv_world4120.dll" />
+    </ItemGroup>
+  </Target>
+</Project>
