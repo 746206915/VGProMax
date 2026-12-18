@@ -452,8 +452,7 @@ SliceStatus Extract(const SliceHandle& handle, const SliceRequest& request, cons
 
     std::size_t pixels = 0, rowBytes = 0;
     if (!Multiply(slice.width, slice.height, pixels) || pixels > std::vector<float>().max_size() ||
-        !Multiply(slice.width, vg::imaging::ScalarTypeSize(outputType), rowBytes) ||
-        output.rowPitchBytes > kSizeMax)
+        !Multiply(slice.width, vg::imaging::ScalarTypeSize(outputType), rowBytes))
         return SLICE_STATUS_SIZE_OVERFLOW;
     const auto pitch = output.rowPitchBytes ? static_cast<std::size_t>(output.rowPitchBytes) : rowBytes;
     if (pitch < rowBytes) return SLICE_STATUS_INVALID_ARGUMENT;

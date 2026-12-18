@@ -2,18 +2,25 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [string]$CacheRoot = $(if ($env:VGProMax_DEPS) { $env:VGProMax_DEPS } else { Join-Path $env:LOCALAPPDATA 'VGProMax/external' }),
+    [string]$CacheRoot = $env:VGProMax_DEPS,
     [string]$VisualStudioPath = $env:VSINSTALLDIR
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $CacheRoot) { $CacheRoot = Join-Path $repoRoot 'external' }
 $cacheRoot = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheRoot))
 $repoPrefix = $repoRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+$repoExternalRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot 'external')).TrimEnd([IO.Path]::DirectorySeparatorChar)
+$repoExternalPrefix = $repoExternalRoot + [IO.Path]::DirectorySeparatorChar
 
-function Assert-ExternalPath([string]$Path) {
-    if ($Path.Equals($repoRoot, [StringComparison]::OrdinalIgnoreCase) -or $Path.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Dependency cache paths must be outside the repository: $Path"
+function Assert-CachePath([string]$Path) {
+    $insideRepository = $Path.Equals($repoRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)
+    $insideIgnoredCache = $Path.Equals($repoExternalRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.StartsWith($repoExternalPrefix, [StringComparison]::OrdinalIgnoreCase)
+    if ($insideRepository -and -not $insideIgnoredCache) {
+        throw "Dependency cache paths must be outside the repository or under its ignored external directory: $Path"
     }
     for ($part = $Path; $part; $part = [IO.Path]::GetDirectoryName($part)) {
         if ((Test-Path -LiteralPath $part) -and
@@ -26,7 +33,7 @@ function Assert-ExternalPath([string]$Path) {
 function Ensure-Source([string]$Destination, [string]$Url, [string]$Tag, [string]$Commit) {
     $tagRef = "refs/tags/$Tag"
     $gitDir = Join-Path $Destination '.git'
-    Assert-ExternalPath $gitDir
+    Assert-CachePath $gitDir
     if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) {
         if (Test-Path -LiteralPath $Destination) { throw "Expected a standalone Git clone at $Destination" }
         & git clone --depth 1 --branch $Tag $Url $Destination
@@ -69,7 +76,7 @@ $nativeLibrary = if ($Configuration -eq 'Debug') { Join-Path $installDir 'lib/ti
 $header = Join-Path $installDir 'include/tiffio.h'
 $jsonHeader = Join-Path $jsonSource 'single_include/nlohmann/json.hpp'
 foreach ($path in @($cacheRoot, $tiffSource, $jsonHeader, $cacheFile, $nativeLibrary, $library, $header)) {
-    Assert-ExternalPath $path
+    Assert-CachePath $path
 }
 
 $vsPath = $null

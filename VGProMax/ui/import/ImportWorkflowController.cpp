@@ -5,8 +5,6 @@
 #include "../../app/StartupLog.h"
 
 #include <QDebug>
-#include <QFileInfo>
-#include <QLabel>
 #include <QLoggingCategory>
 #include <QProgressBar>
 #include <QPushButton>
@@ -20,10 +18,9 @@
 namespace productLog = vg::startup;
 Q_LOGGING_CATEGORY(importLifecycle, "vgpromax.volume.lifecycle", QtWarningMsg)
 
-ImportWorkflowController::ImportWorkflowController(QWidget* dialogParent, QLabel* context,
-                                                   QProgressBar* progress, QPushButton* cancel, QObject* parent)
-    : QObject(parent), dialogParent_(dialogParent), context_(context),
-      progress_(progress), cancel_(cancel), poll_(new QTimer(this)) {
+ImportWorkflowController::ImportWorkflowController(QWidget* dialogParent, QProgressBar* progress,
+                                                   QPushButton* cancel, QObject* parent)
+    : QObject(parent), dialogParent_(dialogParent), progress_(progress), cancel_(cancel), poll_(new QTimer(this)) {
     poll_->setInterval(40);
     connect(poll_, &QTimer::timeout, this, &ImportWorkflowController::poll);
     connect(cancel_, &QPushButton::clicked, this, &ImportWorkflowController::cancelImport);
@@ -68,7 +65,6 @@ void ImportWorkflowController::beginImport(int kind, const QString& path) {
         return;
     }
 
-    context_->parentWidget()->hide();
     auto* dialog = new RawImportDialog(dialogParent_, path, kind);
     dialog->setObjectName(QStringLiteral("dataImportOptions"));
     dialog_ = dialog;
@@ -86,12 +82,6 @@ void ImportWorkflowController::beginImport(int kind, const QString& path) {
         productLog::event(productLog::Level::Info, "import.begin", importingProjection_);
         if (importingProjection_) request.target = LoadJob::Target::Projection;
         retirementAttempted_ = false;
-        importName_ = QStringLiteral("%1 · %2").arg(
-            importingProjection_ ? QStringLiteral("投影") : QStringLiteral("体数据"),
-            QFileInfo(request.path).fileName());
-        context_->setText(QStringLiteral("%1：正在检查文件和参数…").arg(importName_));
-        context_->parentWidget()->show();
-        context_->setToolTip({});
         progress_->setRange(0, 0);
         progress_->show();
 
@@ -131,7 +121,6 @@ void ImportWorkflowController::poll() {
         if (current.token != token_) return;
         if (!importingProjection_) {
             retirementAttempted_ = true;
-            context_->setText(QStringLiteral("%1：正在释放旧体数据…").arg(importName_));
             if (!retire_ || !retire_(error)) {
                 importJob_.cancel(token_);
                 finishImport(false, error);
@@ -148,7 +137,6 @@ void ImportWorkflowController::poll() {
             productLog::event(productLog::Level::Info, "import.read.begin", importingProjection_);
             progress_->setRange(0, 100);
             progress_->setValue(0);
-            context_->setText(QStringLiteral("%1：正在读取像素…").arg(importName_));
         }
         break;
     }
@@ -157,14 +145,11 @@ void ImportWorkflowController::poll() {
             const auto bytes = std::min(current.completed, current.total);
             const auto percent = static_cast<int>(100.0L * bytes / current.total);
             progress_->setValue(std::min(99, percent));
-            context_->setText(QStringLiteral("%1：已读取 %2 / %3 MiB").arg(importName_)
-                .arg(static_cast<double>(bytes) / (1024 * 1024), 0, 'f', 2)
-                .arg(static_cast<double>(current.total) / (1024 * 1024), 0, 'f', 2));
         }
         break;
     case LoadJob::Phase::Ready: {
         RawVolumeData loaded;
-        vg::app::AppProjectionInput::Ptr projection;
+        vg::app::AppProjectionInput::Owner projection;
         QString error;
         bool success = false;
         qCDebug(importLifecycle) << "Import" << token_ << "preflight/read completed";
@@ -188,7 +173,7 @@ void ImportWorkflowController::poll() {
             if (!retire_(retirementError) && !retirementError.isEmpty())
                 error += QStringLiteral("；") + retirementError;
         }
-        finishImport(success, success ? QStringLiteral("导入完成") : QStringLiteral("导入失败：%1").arg(error));
+        finishImport(success, success ? QString() : QStringLiteral("导入失败：%1").arg(error));
         break;
     }
     case LoadJob::Phase::Failed:
@@ -226,10 +211,8 @@ void ImportWorkflowController::finishImport(bool success, const QString& message
     cancel_->hide();
     progress_->setRange(0, 100);
     progress_->setValue(success ? 100 : 0);
-    progress_->setVisible(success);
-    const auto text = QStringLiteral("%1：%2").arg(importName_, message);
-    context_->setText(text);
-    context_->setToolTip(text);
+    progress_->hide();
+    if (!success) Q_EMIT statusMessage(message, cancelled ? 3000 : 6000);
     if (refreshActions_) refreshActions_();
 }
 
@@ -244,4 +227,6 @@ void ImportWorkflowController::stopForShutdown() {
     }
     importJob_.cancelAndWait();
     token_ = 0;
+    cancel_->hide();
+    progress_->hide();
 }

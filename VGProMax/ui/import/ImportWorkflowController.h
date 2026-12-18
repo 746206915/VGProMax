@@ -7,7 +7,6 @@
 
 #include <functional>
 
-class QLabel;
 class QProgressBar;
 class QPushButton;
 class QTimer;
@@ -19,10 +18,10 @@ class ImportWorkflowController final : public QObject {
 
 public:
     using LoadJob = vg::app::AppVolumeLoadJob;
-    using InstallCallback = std::function<bool(RawVolumeData, vg::app::AppProjectionInput::Ptr, QString&)>;
+    using InstallCallback = std::function<bool(RawVolumeData, vg::app::AppProjectionInput::Owner, QString&)>;
 
-    ImportWorkflowController(QWidget* dialogParent, QLabel* context,
-                             QProgressBar* progress, QPushButton* cancel, QObject* parent = nullptr);
+    ImportWorkflowController(QWidget* dialogParent, QProgressBar* progress,
+                             QPushButton* cancel, QObject* parent = nullptr);
 
     bool hasDialog() const noexcept;
     bool isActive() const noexcept;
@@ -46,14 +45,12 @@ private:
     void finishImport(bool success, const QString& message, bool cancelled = false);
 
     QWidget* dialogParent_ = nullptr;
-    QLabel* context_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QPushButton* cancel_ = nullptr;
     QTimer* poll_ = nullptr;
     RawImportDialog* dialog_ = nullptr;
     LoadJob importJob_;
     LoadJob::Token token_ = 0;
-    QString importName_;
     bool importingProjection_ = false;
     bool retirementAttempted_ = false;
     bool shuttingDown_ = false;

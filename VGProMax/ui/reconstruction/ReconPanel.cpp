@@ -9,6 +9,7 @@
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFile>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -17,12 +18,16 @@
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSaveFile>
+#include <QMessageBox>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -101,6 +106,13 @@ bool axisPointsTowardNominalZ(const ReconParam& p) {
     return z * (1.0 / std::sqrt(x*x + y*y + z*z)) > 1e-4;
 }
 
+bool validCalibrationGeometry(const CalibResult& result) noexcept {
+    return std::isfinite(result.SDD) && std::isfinite(result.SOD) &&
+        std::isfinite(result.DetectorOffsetH) && std::isfinite(result.DetectorOffsetV) &&
+        std::isfinite(result.AxisRotateX) && std::isfinite(result.AxisRotateY) &&
+        std::isfinite(result.AxisOffsetH) && result.SDD > result.SOD && result.SOD > 0.0;
+}
+
 QString actualName(ReconBackend backend) {
     switch (backend) {
     case RECON_BACKEND_CUDA: return QStringLiteral("CUDA");
@@ -120,6 +132,89 @@ QString backendReasonText(const QString& reason) {
         folded.contains(QStringLiteral("cudaerrornodevice")))
         return QStringLiteral("未检测到支持 CUDA 的设备");
     return reason;
+}
+
+bool readJsonNumber(const nlohmann::json& object, const char* key, double& value) {
+    const auto found = object.find(key);
+    if (found == object.end() || !found->is_number()) return false;
+    try {
+        value = found->get<double>();
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
+    return std::isfinite(value);
+}
+
+bool readJsonUnsigned(const nlohmann::json& object, const char* key, std::uint64_t& value) {
+    const auto found = object.find(key);
+    if (found == object.end() || !found->is_number_integer()) return false;
+    try {
+        if (found->is_number_unsigned()) {
+            value = found->get<std::uint64_t>();
+            return true;
+        }
+        const auto signedValue = found->get<std::int64_t>();
+        if (signedValue < 0) return false;
+        value = static_cast<std::uint64_t>(signedValue);
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
+}
+
+template <std::size_t N>
+bool readJsonFiniteArray(const nlohmann::json& value, std::array<double, N>& output) {
+    if (!value.is_array() || value.size() != output.size()) return false;
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        if (!value[index].is_number()) return false;
+        try {
+            output[index] = value[index].get<double>();
+        } catch (const nlohmann::json::exception&) {
+            return false;
+        }
+        if (!std::isfinite(output[index])) return false;
+    }
+    return true;
+}
+
+bool readJsonUnsignedArray(const nlohmann::json& value, std::array<unsigned int, 3>& output) {
+    if (!value.is_array() || value.size() != output.size()) return false;
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        if (!value[index].is_number_integer()) return false;
+        std::uint64_t number = 0;
+        try {
+            if (value[index].is_number_unsigned()) number = value[index].get<std::uint64_t>();
+            else {
+                const auto signedNumber = value[index].get<std::int64_t>();
+                if (signedNumber < 0) return false;
+                number = static_cast<std::uint64_t>(signedNumber);
+            }
+        } catch (const nlohmann::json::exception&) {
+            return false;
+        }
+        if (number > std::numeric_limits<unsigned int>::max()) return false;
+        output[index] = static_cast<unsigned int>(number);
+    }
+    return true;
+}
+
+bool readJsonInt(const nlohmann::json& object, const char* key, int& value) {
+    const auto found = object.find(key);
+    if (found == object.end() || !found->is_number_integer()) return false;
+    try {
+        if (found->is_number_unsigned()) {
+            const auto number = found->get<std::uint64_t>();
+            if (number > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) return false;
+            value = static_cast<int>(number);
+            return true;
+        }
+        const auto number = found->get<std::int64_t>();
+        if (number < std::numeric_limits<int>::min() || number > std::numeric_limits<int>::max()) return false;
+        value = static_cast<int>(number);
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
 }
 
 } // namespace
@@ -161,7 +256,7 @@ public:
         buildGeometry(page(QStringLiteral("探测器与扫描几何")));
         buildBrightField(page(QStringLiteral("校正")));
         buildOutput(page(QStringLiteral("输出体")));
-        buildAlgorithm(page(QStringLiteral("算法")));
+        buildReconstruction(page(QStringLiteral("重建方式")));
         auto* footer = role(new QFrame(this), "footer");
         auto* footerLayout = new QVBoxLayout(footer);
         footerLayout->setContentsMargins(0, 8, 0, 0);
@@ -298,7 +393,7 @@ private:
         vg::ui::addNumberRow(*scanForm, QStringLiteral("源到转轴参考中心（SOD）"), real(scan, "reconParamSOD", 0, 1000000, 6, draft_.sod), mm);
         vg::ui::addNumberRow(*scanForm, QStringLiteral("起始角"), real(scan, "reconParamStartAngle", -100000, 100000, 6, draft_.startAngle), deg);
         vg::ui::addNumberRow(*scanForm, QStringLiteral("角度范围"), real(scan, "reconParamAngleExtent", 0, 100000, 6, draft_.angleExtent), deg);
-        parker_ = new QCheckBox(QStringLiteral("启用 Parker 短扫冗余加权（仅 FDK）"), scan);
+        parker_ = new QCheckBox(QStringLiteral("启用 Parker 短扫冗余加权"), scan);
         parker_->setObjectName(QStringLiteral("reconParamEnableParkerWeighting"));
         parker_->setChecked(draft_.parkerWeighting);
         parker_->setToolTip(QStringLiteral("仅对角度范围足以覆盖完整数据的短扫描生效；默认关闭。"));
@@ -460,48 +555,10 @@ private:
         layout->addStretch();
     }
 
-    void buildAlgorithm(QWidget* page) {
+    void buildReconstruction(QWidget* page) {
         auto* body = new QVBoxLayout(page);
         body->setContentsMargins(2, 8, 8, 8);
-        QFrame* card = nullptr;
-        auto* form = formCard(card, page, QStringLiteral("重建算法"));
-        auto* algorithm = new vg::ui::ParameterComboBox(card);
-        algorithm->setObjectName(QStringLiteral("reconParamAlgorithm"));
-        algorithm->addItem(QStringLiteral("FDK 锥束解析重建"), 0);
-        algorithm->addItem(QStringLiteral("SIRT"), ITER_RECON_ALGORITHM_SIRT);
-        algorithm->addItem(QStringLiteral("SART"), ITER_RECON_ALGORITHM_SART);
-        algorithm->addItem(QStringLiteral("OS-SART"), ITER_RECON_ALGORITHM_OS_SART);
-        algorithm->addItem(QStringLiteral("CGLS"), ITER_RECON_ALGORITHM_CGLS);
-        algorithm->setCurrentIndex(algorithm->findData(draft_.algorithm));
-        reads_.push_back([this, algorithm] {
-            draft_.algorithm = algorithm->currentData().toInt();
-        });
-        form->addRow(QStringLiteral("算法"), algorithm);
-        auto* iterations = integer(card, "reconParamIterations", 1, 10000, draft_.iterations);
-        form->addRow(QStringLiteral("迭代次数"), iterations);
-        auto* relaxation = real(card, "reconParamRelaxation", 0.01, 2.0, 3, draft_.relaxation);
-        form->addRow(QStringLiteral("松弛因子"), relaxation);
-        auto* subsets = integer(card, "reconParamSubsetCount", 1, 4096, draft_.subsetCount);
-        form->addRow(QStringLiteral("OS-SART 子集数"), subsets);
-        const auto updateAlgorithmFields = [this, algorithm, iterations, relaxation, subsets] {
-            const int selected = algorithm->currentData().toInt();
-            const bool iterative = selected != 0;
-            parker_->setEnabled(!iterative);
-            filterType_->setEnabled(!iterative);
-            iterations->setEnabled(iterative);
-            relaxation->setEnabled(iterative && selected != ITER_RECON_ALGORITHM_CGLS);
-            subsets->setEnabled(selected == ITER_RECON_ALGORITHM_OS_SART);
-            if (selected == ITER_RECON_ALGORITHM_CGLS) {
-                relaxation->setValue(1.0);
-                draft_.relaxation = 1.0;
-            }
-        };
-        connect(algorithm, &QComboBox::currentIndexChanged, this,
-                [updateAlgorithmFields](int) { updateAlgorithmFields(); });
-        updateAlgorithmFields();
-        form->addRow(heading(card, QStringLiteral("四种迭代算法使用 CUDA IterativeRecon，内部以 Float32 求解，可输出 Float32 或自动窗 UInt16。后端选择仍独立于算法；当前迭代算法仅提供 CUDA 后端。"), "caption"));
-        body->addWidget(card);
-
+        body->addWidget(heading(page, QStringLiteral("使用 FDK 锥束解析重建。"), "caption"));
         QFrame* backendCard = nullptr;
         auto* backendForm = formCard(backendCard, page, QStringLiteral("后端策略"));
         auto* backend = new vg::ui::ParameterComboBox(backendCard);
@@ -543,12 +600,26 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     auto* title = heading(this, QStringLiteral("重建"), "title");
     title->setObjectName(QStringLiteral("sectionTitle"));
     header->addWidget(title);
-    header->addWidget(heading(this, QStringLiteral("FDK、SIRT、SART、OS-SART、CGLS 重建"), "caption"));
+    header->addWidget(heading(this, QStringLiteral("FDK 锥束解析重建"), "caption"));
     root->addLayout(header);
+    auto* parameterActions = new QHBoxLayout;
+    parameterActions->setSpacing(4);
     parametersButton_ = role(new QPushButton(QStringLiteral("重建参数…"), this), "command");
     parametersButton_->setObjectName(QStringLiteral("openReconParameters"));
     vg::ui::fluent_detail::setFontAwesomeIcon(*parametersButton_, QStringLiteral("sliders-h"));
-    root->addWidget(parametersButton_);
+    parametersButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    importParametersButton_ = new QPushButton(QStringLiteral("导入"), this);
+    importParametersButton_->setObjectName(QStringLiteral("importReconParametersJson"));
+    importParametersButton_->setProperty("vgFluentRole", QStringLiteral("command"));
+    importParametersButton_->setToolTip(QStringLiteral("从 JSON 文件载入重建参数"));
+    exportParametersButton_ = new QPushButton(QStringLiteral("导出"), this);
+    exportParametersButton_->setObjectName(QStringLiteral("exportReconParametersJson"));
+    exportParametersButton_->setProperty("vgFluentRole", QStringLiteral("command"));
+    exportParametersButton_->setToolTip(QStringLiteral("将当前重建参数保存为 JSON 文件"));
+    parameterActions->addWidget(parametersButton_);
+    parameterActions->addWidget(importParametersButton_);
+    parameterActions->addWidget(exportParametersButton_);
+    root->addLayout(parameterActions);
 
     auto* backendCard = role(new QFrame(this), "card");
     backendCard->setObjectName(QStringLiteral("reconBackendSummary"));
@@ -606,6 +677,31 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     root->addWidget(footer);
 
     connect(parametersButton_, &QPushButton::clicked, this, &ReconPanel::openParameters);
+    connect(importParametersButton_, &QPushButton::clicked, this, [this] {
+        if (running_ || dialog_ || !isEnabled()) return;
+        const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("导入重建参数"), {},
+            QStringLiteral("重建参数 JSON (*.json);;所有文件 (*.*)"));
+        if (path.isEmpty()) return;
+        QString error;
+        if (!loadParametersJson(path, error)) {
+            QMessageBox::critical(this, QStringLiteral("导入失败"), error);
+            return;
+        }
+        setStatusText(QStringLiteral("重建参数已导入。"));
+    });
+    connect(exportParametersButton_, &QPushButton::clicked, this, [this] {
+        if (running_ || dialog_ || !isEnabled()) return;
+        auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出重建参数"), {},
+            QStringLiteral("重建参数 JSON (*.json);;所有文件 (*.*)"));
+        if (path.isEmpty()) return;
+        if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".json");
+        QString error;
+        if (!saveParametersJson(path, error)) {
+            QMessageBox::critical(this, QStringLiteral("导出失败"), error);
+            return;
+        }
+        setStatusText(QStringLiteral("重建参数已导出。"));
+    });
     connect(startButton_, &QPushButton::clicked, this, &ReconPanel::handleStartClicked);
     connect(cancelButton_, &QPushButton::clicked, this, &ReconPanel::cancelRequested);
     updateBackendPolicy();
@@ -640,16 +736,6 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
         error = QStringLiteral("旋转方向无效。");
     else if (p.DataType != RECON_DATA_FLOAT32 && p.DataType != RECON_DATA_UINT16)
         error = QStringLiteral("输出数据类型无效。");
-    else if (settings.algorithm < 0 || settings.algorithm > ITER_RECON_ALGORITHM_CGLS)
-        error = QStringLiteral("重建算法无效。");
-    else if (settings.algorithm != 0 && (settings.iterations == 0 || !std::isfinite(settings.relaxation) ||
-             settings.relaxation <= 0 || settings.relaxation > 2))
-        error = QStringLiteral("迭代次数必须大于零，松弛因子必须在 0 到 2 之间。");
-    else if (settings.algorithm == ITER_RECON_ALGORITHM_OS_SART &&
-             (!settings.subsetCount || settings.subsetCount > p.ImageQuantity))
-        error = QStringLiteral("OS-SART 子集数必须在 1 到投影帧数之间。");
-    else if (settings.algorithm == ITER_RECON_ALGORITHM_CGLS && settings.relaxation != 1.0f)
-        error = QStringLiteral("CGLS 的松弛因子必须为 1.0。");
     else if (!finite(p.StartAngle) || !finite(p.AngleExtent) || !finite(p.DetectorOffsetV) ||
              !finite(p.DetectorOffsetH) || !finite(p.AxisRotateX) || !finite(p.AxisRotateY) ||
              !finite(p.AxisOffsetH) || !finite(p.VoxelxOffset) || !finite(p.VoxelyOffset) ||
@@ -664,7 +750,7 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
         error = QStringLiteral("转轴必须朝向名义 +Z 且与参考中平面相交（归一化轴向 Z 分量须大于 0.0001）。");
     else if (!std::isfinite(p.PxSize) || !std::isfinite(p.PySize) || p.PxSize <= 0 || p.PySize <= 0)
         error = QStringLiteral("行、列像元间距必须大于零。");
-    else if (!std::isfinite(p.AngleExtent) || p.AngleExtent <= 0)
+    else if (p.AngleExtent <= 0)
         error = QStringLiteral("扫描角度范围必须大于零。");
     else if (!finite(p.RxStep) || !finite(p.RyStep) || !finite(p.RzStep) ||
              !p.Rxn || !p.Ryn || !p.Rzn || p.RxStep <= 0 || p.RyStep <= 0 || p.RzStep <= 0)
@@ -704,12 +790,8 @@ ReconPanel::ReconstructionSettings ReconPanel::ParameterValues::snapshot() const
     p.VoxelxOffset = static_cast<float>(pose.offsetMm[0]); p.VoxelyOffset = static_cast<float>(pose.offsetMm[1]); p.VoxelzOffset = static_cast<float>(pose.offsetMm[2]);
     p.VoxelxRotate = static_cast<float>(pose.rotationDegrees[0]); p.VoxelyRotate = static_cast<float>(pose.rotationDegrees[1]); p.VoxelzRotate = static_cast<float>(pose.rotationDegrees[2]);
     result.backend = backend;
-    result.algorithm = algorithm;
-    result.iterations = iterations;
-    result.relaxation = static_cast<float>(relaxation);
-    result.subsetCount = subsetCount;
     result.brightField = brightField;
-    result.parkerWeighting = algorithm == 0 && parkerWeighting;
+    result.parkerWeighting = parkerWeighting;
     result.filterType = filterType;
     return result;
 }
@@ -741,6 +823,206 @@ bool ReconPanel::validateParameters(QString* errorMessage) const {
     return error.isEmpty();
 }
 
+bool ReconPanel::saveParametersJson(const QString& path, QString& error) const {
+    if (path.trimmed().isEmpty()) {
+        error = QStringLiteral("请选择 JSON 保存路径。");
+        return false;
+    }
+    const auto& values = values_;
+    const auto json = nlohmann::json{
+        {"projection", {{"width", values.projection[0]}, {"height", values.projection[1]},
+                         {"fullWidth", values.projection[2]}, {"fullHeight", values.projection[3]},
+                         {"frames", values.projection[4]}}},
+        {"geometry", {{"sddMm", values.sdd}, {"sodMm", values.sod}, {"pixelSpacingMm", {values.px, values.py}},
+                       {"startAngleDegrees", values.startAngle}, {"angleExtentDegrees", values.angleExtent},
+                       {"rotateDirection", values.direction},
+                       {"detectorOffsetMm", {values.detectorOffsetV, values.detectorOffsetH}},
+                       {"axisRotateDegrees", {values.axisRotateX, values.axisRotateY}},
+                       {"axisOffsetHMm", values.axisOffsetH}}},
+        {"output", {{"voxelCounts", values.counts}, {"spacingMm", values.spacing},
+                     {"centerOffsetMm", values.pose.offsetMm}, {"rotationDegrees", values.pose.rotationDegrees},
+                     {"dataType", values.dataType}}},
+        {"fdk", {{"backend", static_cast<int>(values.backend)},
+                  {"parkerWeighting", values.parkerWeighting}, {"filterType", static_cast<int>(values.filterType)}}},
+        {"brightField", {{"path", values.brightField.path.toUtf8().toStdString()},
+                          {"sourceBigEndian", values.brightField.sourceBigEndian},
+                          {"headerOffset", values.brightField.headerOffset}}}
+    };
+    const auto payload = QByteArray::fromStdString(json.dump(2));
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(payload) != payload.size() || !file.commit()) {
+        error = file.errorString();
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
+    if (running_ || dialog_ || !isEnabled()) {
+        error = QStringLiteral("重建参数当前不可更改。");
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = file.errorString();
+        return false;
+    }
+    nlohmann::json json;
+    try {
+        json = nlohmann::json::parse(file.readAll().toStdString());
+    } catch (const nlohmann::json::exception& exception) {
+        error = QStringLiteral("JSON 格式无效：%1").arg(QString::fromUtf8(exception.what()));
+        return false;
+    }
+    if (!json.is_object()) {
+        error = QStringLiteral("JSON 文件内容无效。");
+        return false;
+    }
+    const auto requiredObject = [&json](const char* key) -> const nlohmann::json* {
+        const auto found = json.find(key);
+        return found != json.end() && found->is_object() ? &*found : nullptr;
+    };
+    const auto* projection = requiredObject("projection");
+    const auto* geometry = requiredObject("geometry");
+    const auto* output = requiredObject("output");
+    const auto* fdk = requiredObject("fdk");
+    const auto* algorithm = fdk ? nullptr : requiredObject("algorithm");
+    // Older parameter files called this group "algorithm".  The current
+    // application only exposes the FDK path, but the fields used by that path
+    // are unchanged, so accept the legacy name when no current group exists.
+    const auto* reconstruction = fdk ? fdk : algorithm;
+    const auto* brightField = requiredObject("brightField");
+    if (!projection || !geometry || !output || !reconstruction || !brightField) {
+        error = QStringLiteral("JSON 缺少必要参数分组。");
+        return false;
+    }
+    if (algorithm) {
+        int algorithmId = 0;
+        if (!readJsonInt(*algorithm, "id", algorithmId) || algorithmId != 0) {
+            error = QStringLiteral("当前版本只支持 FDK 重建参数。");
+            return false;
+        }
+    }
+    ParameterValues draft = values_;
+    std::array<std::uint64_t, 5> projectionValues{};
+    constexpr std::array projectionKeys{"width", "height", "fullWidth", "fullHeight", "frames"};
+    for (std::size_t index = 0; index < projectionValues.size(); ++index) {
+        if (!readJsonUnsigned(*projection, projectionKeys[index], projectionValues[index]) ||
+            projectionValues[index] > std::numeric_limits<unsigned int>::max()) {
+            error = QStringLiteral("投影尺寸参数格式无效。");
+            return false;
+        }
+    }
+    for (std::size_t index = 0; index < projectionValues.size(); ++index)
+        draft.projection[index] = static_cast<unsigned int>(projectionValues[index]);
+    if (loadedProjectionDimensions_[0]) {
+        if (draft.projection[0] != loadedProjectionDimensions_[0] ||
+            draft.projection[1] != loadedProjectionDimensions_[1] ||
+            draft.projection[4] != loadedProjectionDimensions_[2]) {
+            error = QStringLiteral("JSON 中的投影宽、高或帧数与当前已加载投影不匹配。");
+            return false;
+        }
+        draft.projection[0] = loadedProjectionDimensions_[0];
+        draft.projection[1] = loadedProjectionDimensions_[1];
+        draft.projection[4] = loadedProjectionDimensions_[2];
+    }
+    std::array<double, 2> pixelSpacingValues{};
+    std::array<double, 2> detectorOffsetValues{};
+    std::array<double, 2> axisRotateValues{};
+    std::array<double, 3> spacingValues{};
+    if (!readJsonNumber(*geometry, "sddMm", draft.sdd) || !readJsonNumber(*geometry, "sodMm", draft.sod) ||
+        !readJsonFiniteArray(geometry->value("pixelSpacingMm", nlohmann::json{}), pixelSpacingValues) ||
+        !readJsonNumber(*geometry, "startAngleDegrees", draft.startAngle) ||
+        !readJsonNumber(*geometry, "angleExtentDegrees", draft.angleExtent) ||
+        !readJsonInt(*geometry, "rotateDirection", draft.direction) ||
+        !readJsonFiniteArray(geometry->value("detectorOffsetMm", nlohmann::json{}), detectorOffsetValues) ||
+        !readJsonFiniteArray(geometry->value("axisRotateDegrees", nlohmann::json{}), axisRotateValues) ||
+        !readJsonNumber(*geometry, "axisOffsetHMm", draft.axisOffsetH)) {
+        error = QStringLiteral("扫描几何参数格式无效。");
+        return false;
+    }
+    draft.px = pixelSpacingValues[0];
+    draft.py = pixelSpacingValues[1];
+    draft.detectorOffsetV = detectorOffsetValues[0];
+    draft.detectorOffsetH = detectorOffsetValues[1];
+    draft.axisRotateX = axisRotateValues[0];
+    draft.axisRotateY = axisRotateValues[1];
+    if (!readJsonUnsignedArray(output->value("voxelCounts", nlohmann::json{}), draft.counts) ||
+        !readJsonFiniteArray(output->value("spacingMm", nlohmann::json{}), spacingValues) ||
+        !readJsonFiniteArray(output->value("centerOffsetMm", nlohmann::json{}), draft.pose.offsetMm) ||
+        !readJsonFiniteArray(output->value("rotationDegrees", nlohmann::json{}), draft.pose.rotationDegrees) ||
+        !readJsonInt(*output, "dataType", draft.dataType)) {
+        error = QStringLiteral("输出体参数格式无效。");
+        return false;
+    }
+    draft.spacing = spacingValues;
+    int backend = 0;
+    int filter = 0;
+    const auto parker = reconstruction->find("parkerWeighting");
+    if (!readJsonInt(*reconstruction, "backend", backend) ||
+        parker == reconstruction->end() || !parker->is_boolean() ||
+        !readJsonInt(*reconstruction, "filterType", filter)) {
+        error = QStringLiteral("FDK 参数格式无效。");
+        return false;
+    }
+    draft.backend = static_cast<BackendSelection>(backend);
+    draft.parkerWeighting = parker->get<bool>();
+    draft.filterType = static_cast<ReconFilterType>(filter);
+    const auto brightPath = brightField->find("path");
+    const auto endian = brightField->find("sourceBigEndian");
+    std::uint64_t headerOffset = 0;
+    if (brightPath == brightField->end() || !brightPath->is_string() ||
+        endian == brightField->end() || !endian->is_boolean() ||
+        !readJsonUnsigned(*brightField, "headerOffset", headerOffset)) {
+        error = QStringLiteral("明场参数格式无效。");
+        return false;
+    }
+    const auto brightPathUtf8 = brightPath->get<std::string>();
+    draft.brightField.path = QString::fromUtf8(brightPathUtf8.data(), static_cast<qsizetype>(brightPathUtf8.size()));
+    draft.brightField.width = loadedProjectionDimensions_[0];
+    draft.brightField.height = loadedProjectionDimensions_[1];
+    draft.brightField.sourceBigEndian = endian->get<bool>();
+    draft.brightField.headerOffset = headerOffset;
+    if (draft.backend != BackendSelection::Automatic && draft.backend != BackendSelection::ForceCuda &&
+        draft.backend != BackendSelection::ForceVulkanCompute && draft.backend != BackendSelection::ForceCpu) {
+        error = QStringLiteral("重建后端策略无效。");
+        return false;
+    }
+    if ((draft.filterType != RECON_FILTER_RAMP && draft.filterType != RECON_FILTER_HANN_RAM_LAK) ||
+        headerOffset > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+        draft.sdd > 1000000 || draft.sod > 1000000 || draft.px > 10000 || draft.py > 10000 ||
+        std::abs(draft.startAngle) > 100000 || draft.angleExtent > 100000 ||
+        std::abs(draft.detectorOffsetV) > 100000 || std::abs(draft.detectorOffsetH) > 100000 ||
+        std::abs(draft.axisRotateX) > 180 || std::abs(draft.axisRotateY) > 180 ||
+        std::abs(draft.axisOffsetH) > 100000 ||
+        std::any_of(draft.counts.begin(), draft.counts.end(), [](unsigned int count) { return count > 16384; }) ||
+        std::any_of(draft.spacing.begin(), draft.spacing.end(), [](double value) { return std::abs(value) > 1000; }) ||
+        !canSetOutputPose(draft.pose)) {
+        error = QStringLiteral("参数超出界面允许范围。");
+        return false;
+    }
+    const auto draftError = parametersError(draft);
+    if (!draftError.isEmpty()) {
+        error = draftError;
+        return false;
+    }
+    if (previewOutputPose_ && (draft.pose != values_.pose || draft.axisOffsetH != values_.axisOffsetH ||
+        draft.axisRotateX != values_.axisRotateX || draft.axisRotateY != values_.axisRotateY)) {
+        QString previewError;
+        if (!previewOutputPose_(draft.snapshot().parameters, previewError)) {
+            error = previewError;
+            return false;
+        }
+    }
+    const auto oldBackend = values_.backend;
+    values_ = std::move(draft);
+    publishParameters();
+    if (oldBackend != values_.backend) Q_EMIT backendSelectionChanged(values_.backend);
+    error.clear();
+    return true;
+}
+
 ReconPanel::BackendSelection ReconPanel::backendSelection() const { return values_.backend; }
 bool ReconPanel::debugBackendOverride() const { return values_.backend != BackendSelection::Automatic; }
 bool ReconPanel::isRunning() const noexcept { return running_; }
@@ -758,10 +1040,7 @@ void ReconPanel::setProjectionDimensions(unsigned int width, unsigned int height
 
 std::array<unsigned int, 5> ReconPanel::projectionDimensions() const { return values_.projection; }
 bool ReconPanel::applyCalibration(const CalibResult& result) {
-    if (running_ || !std::isfinite(result.SDD) || !std::isfinite(result.SOD) ||
-        !std::isfinite(result.DetectorOffsetH) || !std::isfinite(result.DetectorOffsetV) ||
-        !std::isfinite(result.AxisRotateX) || !std::isfinite(result.AxisRotateY) ||
-        !std::isfinite(result.AxisOffsetH) || !(result.SDD > result.SOD && result.SOD > 0.0)) return false;
+    if (running_ || !validCalibrationGeometry(result)) return false;
     values_.sdd = result.SDD;
     values_.sod = result.SOD;
     values_.detectorOffsetH = result.DetectorOffsetH;
@@ -769,6 +1048,33 @@ bool ReconPanel::applyCalibration(const CalibResult& result) {
     values_.axisRotateX = result.AxisRotateX;
     values_.axisRotateY = result.AxisRotateY;
     values_.axisOffsetH = result.AxisOffsetH;
+    publishParameters();
+    return true;
+}
+
+bool ReconPanel::applyCalibration(const CalibResult& result, const CalibConfig& config) {
+    if (running_ || !std::isfinite(config.PxSize) || !std::isfinite(config.PySize) ||
+        config.PxSize <= 0.0 || config.PySize <= 0.0 || config.ImageWidth == 0 ||
+        config.ImageHeight == 0 || config.ImageQuantity == 0 ||
+        !std::isfinite(config.AngleExtent) || config.AngleExtent <= 0.0 ||
+        (config.RotateDirection != 0 && config.RotateDirection != 1) ||
+        (loadedProjectionDimensions_[0] &&
+         (config.ImageWidth != loadedProjectionDimensions_[0] ||
+          config.ImageHeight != loadedProjectionDimensions_[1] ||
+          config.ImageQuantity != loadedProjectionDimensions_[2]))) return false;
+    if (dialog_) dialog_->reject();
+    if (!validCalibrationGeometry(result)) return false;
+    values_.sdd = result.SDD;
+    values_.sod = result.SOD;
+    values_.detectorOffsetH = result.DetectorOffsetH;
+    values_.detectorOffsetV = result.DetectorOffsetV;
+    values_.axisRotateX = result.AxisRotateX;
+    values_.axisRotateY = result.AxisRotateY;
+    values_.axisOffsetH = result.AxisOffsetH;
+    values_.px = config.PxSize;
+    values_.py = config.PySize;
+    values_.angleExtent = config.AngleExtent;
+    values_.direction = config.RotateDirection;
     publishParameters();
     return true;
 }
@@ -839,6 +1145,32 @@ void ReconPanel::setOutputPoseFromView(const OutputPose& pose) {
     publishParameters();
 }
 
+bool ReconPanel::applyOutputPose(const OutputPose& pose, QString& error) {
+    if (running_ || !canSetOutputPose(pose)) {
+        error = QStringLiteral("重建输出位姿超出允许范围，未应用。");
+        return false;
+    }
+    if (values_.pose == pose) {
+        error.clear();
+        return true;
+    }
+    ParameterValues draft = values_;
+    draft.pose = pose;
+    error = parametersError(draft);
+    if (!error.isEmpty()) return false;
+    if (previewOutputPose_) {
+        QString previewError;
+        if (!previewOutputPose_(draft.snapshot().parameters, previewError)) {
+            error = previewError;
+            return false;
+        }
+    }
+    values_ = std::move(draft);
+    publishParameters();
+    error.clear();
+    return true;
+}
+
 void ReconPanel::setOutputPosePreview(OutputPosePreview preview) {
     previewOutputPose_ = std::move(preview);
 }
@@ -848,12 +1180,16 @@ void ReconPanel::openParameters() {
     auto* dialog = new ParametersDialog(*this);
     dialog_ = dialog;
     parametersButton_->setEnabled(false);
+    importParametersButton_->setEnabled(false);
+    exportParametersButton_->setEnabled(false);
     startButton_->setEnabled(false);
     connect(dialog, &QDialog::finished, this, [this, dialog](int result) {
         if (dialog_ != dialog) return;
         dialog_.clear();
         dialog->deleteLater();
         parametersButton_->setEnabled(!running_);
+        importParametersButton_->setEnabled(!running_);
+        exportParametersButton_->setEnabled(!running_);
         if (result != QDialog::Accepted || !dialog->validated() || running_ || !isEnabled()) {
             startButton_->setEnabled(!running_ && startError().isEmpty());
             return;
@@ -877,6 +1213,8 @@ void ReconPanel::setRunning(bool running) {
     running_ = running;
     if (running_ && dialog_) dialog_->reject();
     parametersButton_->setEnabled(!running_ && !dialog_);
+    importParametersButton_->setEnabled(!running_ && !dialog_);
+    exportParametersButton_->setEnabled(!running_ && !dialog_);
     cancelButton_->setEnabled(running_);
     updateBackendPolicy();
     updateBackendObservation();

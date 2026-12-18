@@ -23,6 +23,14 @@ inline Rotation outputGridRotation(const ReconParam& parameters) noexcept {
         {parameters.VoxelxRotate, parameters.VoxelyRotate, parameters.VoxelzRotate}) * scanRotation(parameters);
 }
 
+inline Rotation objectRotationForGrid(const ReconParam& parameters, Rotation baseGridRotation) noexcept {
+    return baseGridRotation * outputGridRotation(parameters).inverse();
+}
+
+inline Rotation gridRotationForDisplayedBody(Rotation displayRotation, Rotation baseGridRotation) noexcept {
+    return displayRotation.inverse() * baseGridRotation;
+}
+
 inline Vec3 outputCenter(const ReconParam& parameters) noexcept {
     return {static_cast<double>(parameters.AxisOffsetH) + parameters.VoxelxOffset,
             parameters.VoxelyOffset, parameters.VoxelzOffset};

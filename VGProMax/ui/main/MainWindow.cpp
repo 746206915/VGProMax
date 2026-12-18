@@ -62,7 +62,7 @@ MainWindow::MainWindow() {
     projectionPage_ = workspace.projectionPage;
     reconPanel_ = panels.reconPanel;
 
-    importController_ = new ImportWorkflowController(this, shell.importContext, shell.importProgress, shell.importCancel, this);
+    importController_ = new ImportWorkflowController(this, shell.importProgress, shell.importCancel, this);
     calibration_ = std::make_unique<CalibrationWorkflowController>(*panels.calibPage, *reconPanel_, footer);
     grayWindow_ = std::make_unique<vg::ui::GrayscaleWindowController>(
         *panels.grayPanel, *panels.graySource, *dataTabs_, workspace.mpr.canvases, *projectionPage_);
@@ -167,30 +167,36 @@ void MainWindow::updateVolumeActions() {
     mprWorkspace_->setEditingAllowed(canImport);
 }
 
-bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error) {
-    const auto width = projection ? projection->width() : volume.width;
-    const auto height = projection ? projection->height() : volume.height;
-    const auto depth = projection ? projection->depth() : volume.depth;
-    const auto type = projection ? projection->type() : volume.type;
-    const bool bigEndian = projection ? projection->sourceBigEndian() : volume.sourceBigEndian;
-
+bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection,
+                                     QString& error) {
     if (projection) {
         Q_ASSERT(!reconstruction_->isActive());
-        if (!projectionPage_->setProjection(projection, error)) return false;
-        calibration_->setProjection(projection);
-        reconstruction_->setProjection(projection);
-        grayWindow_->installProjectionHistogram(*projection);
+        const auto* previous = projectionOwner_.get();
+        const auto* borrowed = projection.get();
+        try {
+            if (!projectionPage_->setProjection(borrowed, error)) return false;
+            calibration_->setProjection(borrowed);
+            reconstruction_->setProjection(borrowed);
+            grayWindow_->installProjectionHistogram(*projection);
+        } catch (...) {
+            // The incoming Owner is still alive while unwinding. Restore the
+            // previous borrowed view before it goes out of scope; otherwise a
+            // page could retain a pointer to the just-failed local Owner.
+            projectionPage_->releaseProjection();
+            calibration_->setProjection(previous);
+            reconstruction_->setProjection(previous);
+            if (previous) grayWindow_->installProjectionHistogram(*previous);
+            throw;
+        }
+        // Old borrowers have detached or joined before this replaces the
+        // previous owner. Keep the incoming Owner local until all new borrows
+        // have been installed.
+        projectionOwner_ = std::move(projection);
         dataTabs_->setCurrentWidget(projectionPage_);
         setProjectionIndicator(true);
     } else if (!volumeDisplay_->installImported(std::move(volume), *mprWorkspace_, error)) {
         return false;
     }
-
-    const auto description = QStringLiteral("%1  |  %2 × %3 × %4  |  %5  |  %6")
-        .arg(projection ? QStringLiteral("投影") : QStringLiteral("体数据"))
-        .arg(width).arg(height).arg(depth)
-        .arg(RawScalarTypeName(type), bigEndian ? QStringLiteral("大端序") : QStringLiteral("小端序"));
-    statusBar()->showMessage(description);
     return true;
 }
 
@@ -206,11 +212,14 @@ void MainWindow::stopVolumeOperations() {
     if (mprWorkspace_) mprWorkspace_->setEditingAllowed(false);
     if (importController_) importController_->stopForShutdown();
     if (reconstruction_) reconstruction_->stopForShutdown();
-    // Task cancellation/join precedes unmapping its input.
+    if (calibration_) calibration_->setProjection(nullptr);
+    // Task cancellation/join precedes unmapping its input. Detach all borrowed
+    // projection views before releasing the owning projection.
     if (projectionPage_) {
         projectionPage_->releaseProjection();
         setProjectionIndicator(false);
     }
+    projectionOwner_.reset();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

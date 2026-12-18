@@ -57,11 +57,9 @@ QString LoadedModulePath(const wchar_t* moduleName) {
 
 void LogLoadedReconModules() {
     const auto fdk = LoadedModulePath(L"FDKRecon.dll");
-    const auto iterative = LoadedModulePath(L"IterativeRecon.dll");
     const auto cufft = LoadedModulePath(L"cufft64_12.dll");
     qCWarning(reconBackendDiagnostics).noquote()
         << "Loaded FDKRecon.dll:" << (fdk.isEmpty() ? QStringLiteral("<not loaded>") : fdk)
-        << "; IterativeRecon.dll:" << (iterative.isEmpty() ? QStringLiteral("<not loaded>") : iterative)
         << "; cufft64_12.dll:" << (cufft.isEmpty() ? QStringLiteral("<not loaded>") : cufft);
 }
 
@@ -186,9 +184,8 @@ RawVolumePose ReconstructionPose(const ReconParam& submitted) {
 
 ReconController::ReconController(ReconPanel* panel, vg::app::AppProjectionInput::Ptr projection,
                                  ResultCallback installVolume, QObject* parent, StartCallback beforeStart)
-    : QObject(parent), panel_(panel), projection_(std::move(projection)),
-      installVolume_(installVolume ? std::make_shared<ResultCallback>(std::move(installVolume)) : nullptr),
-      beforeStart_(beforeStart ? std::make_shared<StartCallback>(std::move(beforeStart)) : nullptr) {
+    : QObject(parent), panel_(panel), projection_(projection),
+      installVolume_(std::move(installVolume)), beforeStart_(std::move(beforeStart)) {
     pollTimer_ = new QTimer(this);
     pollTimer_->setInterval(50);
     connect(pollTimer_, &QTimer::timeout, this, &ReconController::poll);
@@ -221,20 +218,36 @@ void ReconController::start() {
     // backend policy or bright-field settings are read from widgets after this.
     settings_ = panel_->reconstructionSettings();
     request_ = settings_.parameters;
-    iterativeRequest_ = settings_.algorithm != 0;
-    iterativeOptions_.algorithm = settings_.algorithm == 0 ? ITER_RECON_ALGORITHM_SIRT
-        : static_cast<IterReconAlgorithm>(settings_.algorithm);
-    iterativeOptions_.iterations = settings_.iterations;
-    iterativeOptions_.relaxation = settings_.relaxation;
-    iterativeOptions_.subsetCount = settings_.subsetCount;
     request_.lightImage = nullptr;
     requestedBackend_ = static_cast<ReconBackend>(settings_.backend);
-    if (iterativeRequest_ && requestedBackend_ != RECON_BACKEND_AUTOMATIC &&
-        requestedBackend_ != RECON_BACKEND_CUDA) {
-        fail(QStringLiteral("迭代算法当前仅支持 CUDA 后端，请选择自动或 CUDA。"));
-        return;
-    }
     productLog::event(productLog::Level::Info, "recon.request.begin", requestedBackend_);
+    productLog::event(productLog::Level::Info, "recon.request.output-count-x", request_.Rxn);
+    productLog::event(productLog::Level::Info, "recon.request.output-count-y", request_.Ryn);
+    productLog::event(productLog::Level::Info, "recon.request.output-count-z", request_.Rzn);
+    productLog::event(productLog::Level::Info, "recon.request.output-spacing-x-nanometers",
+                      std::llround(static_cast<double>(request_.RxStep) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.output-spacing-y-nanometers",
+                      std::llround(static_cast<double>(request_.RyStep) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.output-spacing-z-nanometers",
+                      std::llround(static_cast<double>(request_.RzStep) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.axis-offset-h-nanometers",
+                      std::llround(static_cast<double>(request_.AxisOffsetH) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.axis-tilt-x-microdegrees",
+                      std::llround(static_cast<double>(request_.AxisRotateX) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.axis-tilt-y-microdegrees",
+                      std::llround(static_cast<double>(request_.AxisRotateY) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-offset-x-nanometers",
+                      std::llround(static_cast<double>(request_.VoxelxOffset) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-offset-y-nanometers",
+                      std::llround(static_cast<double>(request_.VoxelyOffset) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-offset-z-nanometers",
+                      std::llround(static_cast<double>(request_.VoxelzOffset) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-rotation-x-microdegrees",
+                      std::llround(static_cast<double>(request_.VoxelxRotate) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-rotation-y-microdegrees",
+                      std::llround(static_cast<double>(request_.VoxelyRotate) * 1000000.0));
+    productLog::event(productLog::Level::Info, "recon.request.voxel-rotation-z-microdegrees",
+                      std::llround(static_cast<double>(request_.VoxelzRotate) * 1000000.0));
     auto& brightField = settings_.brightField;
     // The panel clears the path to disable external bright-field correction.
     brightField.path = brightField.path.trimmed();
@@ -272,12 +285,11 @@ void ReconController::start() {
         fail(QStringLiteral("Reconstruction output size exceeds the addressable range."));
         return;
     }
-    if (iterativeRequest_ ? (!installDeviceVolume_ || !allocateSharedOutput_)
-                          : (!installVolume_ && !installDeviceVolume_)) {
+    if (!installVolume_ && !installDeviceVolume_) {
         fail(QStringLiteral("No reconstruction result handler is available."));
         return;
     }
-    if (!iterativeRequest_ && requestedBackend_ == RECON_BACKEND_CUDA && !installDeviceVolume_) {
+    if (requestedBackend_ == RECON_BACKEND_CUDA && !installDeviceVolume_) {
         fail(QStringLiteral("No resident CUDA result handler is available."));
         return;
     }
@@ -287,18 +299,13 @@ void ReconController::start() {
     // The preflight predicts neither residence nor the actual backend of a future
     // handle; do not publish it as an actual selection or force its result.
     ReconBackend probed = RECON_BACKEND_NONE;
-    const auto iterativeProbeCode = iterativeRequest_
-        ? IterRecon_ProbeCuda(request_.deviceId, nullptr, 0) : ITER_RECON_SUCCESS;
-    const auto probeCode = iterativeRequest_
-        ? (iterativeProbeCode == ITER_RECON_SUCCESS ? RECON_SUCCESS : RECON_BACKEND_UNAVAILABLE)
-        : Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
-    if (iterativeRequest_) probed = RECON_BACKEND_CUDA;
+    const auto probeCode = Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
     LogLoadedReconModules();
     // The pointer is thread-local and valid only until the next engine operation.
     // Own the UTF-8 diagnostic now, before reading input or dispatching work.
-    const bool autoCpu = !iterativeRequest_ && requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
+    const bool autoCpu = requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
     const auto probeDiagnostic = probeCode != RECON_SUCCESS || autoCpu
-        ? QString::fromUtf8(iterativeRequest_ ? IterRecon_GetLastError(nullptr) : Recon_GetLastError(nullptr)) : QString{};
+        ? QString::fromUtf8(Recon_GetLastError(nullptr)) : QString{};
     if (probeCode != RECON_SUCCESS) {
         productLog::event(productLog::Level::Error, "error.recon.backend.probe", probeCode);
         fail(QStringLiteral("重建后端预检失败：%1。现有体数据未改变。")
@@ -306,18 +313,16 @@ void ReconController::start() {
         return;
     }
     if (autoCpu) probeCpuReason_ = probeDiagnostic;
-    if (!iterativeRequest_ && probed != RECON_BACKEND_CUDA && request_.DataType == RECON_DATA_UINT16) {
+    if (probed != RECON_BACKEND_CUDA && request_.DataType == RECON_DATA_UINT16) {
         fail(QStringLiteral("UInt16 自动窗输出需要 CUDA 驻留重建，请选择可用的 CUDA 后端。现有体数据未改变。"));
         return;
     }
-    convertResidentOutputToUInt16_ = !iterativeRequest_ && request_.DataType == RECON_DATA_UINT16 &&
-                                     probed == RECON_BACKEND_CUDA;
-    if (iterativeRequest_ ? (!installDeviceVolume_ || !allocateSharedOutput_) :
-        (probed == RECON_BACKEND_CUDA ? !installDeviceVolume_ : !installVolume_)) {
+    convertResidentOutputToUInt16_ = request_.DataType == RECON_DATA_UINT16 && probed == RECON_BACKEND_CUDA;
+    if (probed == RECON_BACKEND_CUDA ? !installDeviceVolume_ : !installVolume_) {
         fail(QStringLiteral("当前后端没有可用的重建结果接收方。现有体数据未改变。"));
         return;
     }
-    prepareAndRun(brightField, iterativeRequest_ || probed == RECON_BACKEND_CUDA);
+    prepareAndRun(brightField, probed == RECON_BACKEND_CUDA);
 }
 
 bool ReconController::runStartGate(StartStage stage) {
@@ -334,7 +339,7 @@ bool ReconController::runStartGate(StartStage stage) {
     cancelStartRequested_ = false;
     QString error;
     try {
-        (*callback)(stage, submitted, backend);
+        callback(stage, submitted, backend);
     } catch (const std::exception& exception) {
         error = QString::fromUtf8(exception.what());
         if (error.isEmpty()) error = QStringLiteral("The application declined to start reconstruction.");
@@ -361,7 +366,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
     pendingStartError_.clear();
     panel_->cancelButton()->setEnabled(false);
     std::vector<uint16_t> lightImage;
-    auto projection = projection_;
+    const auto* projection = projection_;
     const auto pixels = projection ? projection->uint16Pixels() : std::span<const uint16_t>{};
     if (pixels.empty()) {
         fail(QStringLiteral("No valid UInt16 projection storage is available."));
@@ -391,17 +396,15 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
     try {
         productLog::event(productLog::Level::Info, "recon.worker.dispatch");
         qCWarning(reconBackendDiagnostics).noquote()
-            << (iterativeRequest_ ? "Iterative input: ImageWidth=" : "FDK input: ImageWidth=") << request_.ImageWidth
+            << "FDK input: ImageWidth=" << request_.ImageWidth
             << "ImageHeight=" << request_.ImageHeight
             << "ImageQuantity=" << request_.ImageQuantity
             << "Rxn=" << request_.Rxn << "Ryn=" << request_.Ryn << "Rzn=" << request_.Rzn
             << "DataType=" << (request_.DataType == RECON_DATA_FLOAT32 ? "Float32" : "UInt16")
             << "requested=" << BackendName(requestedBackend_);
         ReconParam taskParam = request_;
-        if (!iterativeRequest_) {
-            if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting))
-                throw std::runtime_error("Unable to configure the selected FDK filter.");
-        }
+        if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting))
+            throw std::runtime_error("Unable to configure the selected FDK filter.");
         vg::app::SharedVolumeOutput sharedOutput;
         if (requireSharedOutput) {
             sharedOutput = allocateSharedOutput_(request_, convertResidentOutputToUInt16_);
@@ -410,19 +413,11 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
         }
         if (convertResidentOutputToUInt16_) taskParam.DataType = RECON_DATA_FLOAT32;
         taskParam.lightImage = lightImage.empty() ? nullptr : lightImage.data();
-        started = iterativeRequest_
-            ? task_.StartIterative(taskParam, {std::move(projection), pixels}, requestedBackend_, iterativeOptions_,
-                [](size_t byteCount) {
-                    auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
-                    return ReconTask::WritableOutput{bytes, bytes->data(), byteCount};
-                }, [this, id = requestId_](const ReconTask::BackendSelection& selection) {
-                    QMetaObject::invokeMethod(this, [this, id, selection] { publishActualBackend(id, selection); }, Qt::QueuedConnection);
-                }, std::move(sharedOutput), false)
-            : task_.StartForDisplay(taskParam, {std::move(projection), pixels}, requestedBackend_,
+        started = task_.StartForDisplay(taskParam, {projection, pixels}, requestedBackend_,
             [](size_t byteCount) {
-                auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
+                auto bytes = std::make_unique<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
                 auto* output = bytes->data();
-                return ReconTask::WritableOutput{std::move(bytes), output, byteCount};
+                return ReconTask::WritableOutput{ReconOwnedBuffer::from(std::move(bytes)), output, byteCount};
             }, [this, id = requestId_](const ReconTask::BackendSelection& selection) {
                 QMetaObject::invokeMethod(this, [this, id, selection] {
                     publishActualBackend(id, selection);
@@ -445,7 +440,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
 }
 
 void ReconController::setDeviceResultCallback(DeviceResultCallback installVolume) {
-    installDeviceVolume_ = installVolume ? std::make_shared<DeviceResultCallback>(std::move(installVolume)) : nullptr;
+    installDeviceVolume_ = std::move(installVolume);
 }
 
 void ReconController::setSharedOutputAllocator(SharedOutputAllocator allocateOutput) {
@@ -516,7 +511,7 @@ void ReconController::poll() {
         return;
     }
 
-    qCWarning(reconBackendDiagnostics) << (iterativeRequest_ ? "IterRecon_Run completed in" : "Recon_Run completed in")
+    qCWarning(reconBackendDiagnostics) << "Recon_Run completed in"
                                        << reconTimer_.elapsed() << "ms";
 
     pollTimer_->stop();
@@ -562,7 +557,7 @@ void ReconController::publishActualBackend(std::uint64_t id, const ReconTask::Ba
         }
     }
     qCWarning(reconBackendDiagnostics).noquote()
-        << (iterativeRequest_ ? "Iterative backend selection: requested=" : "FDK backend selection: requested=") << BackendName(selection.requestedBackend)
+        << "FDK backend selection: requested=" << BackendName(selection.requestedBackend)
         << "(" << static_cast<int>(selection.requestedBackend) << ") actual=" << backend
         << "(" << static_cast<int>(selection.selectedBackend) << ")";
     LogLoadedReconModules();
@@ -593,7 +588,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         }
         const QPointer<ReconController> guard(this);
         try {
-            (*callback)(std::move(result.cudaVolume));
+            callback(std::move(result.cudaVolume));
         } catch (const std::exception& exception) {
             if (guard) fail(QStringLiteral("CUDA volume installation failed: %1").arg(QString::fromUtf8(exception.what())));
             return;
@@ -619,12 +614,12 @@ void ReconController::deliverResult(std::uint64_t requestId) {
     const RawScalarType expectedType = isUInt16 ? RawScalarType::UInt16 : RawScalarType::Float32;
     size_t expectedCount = 0;
     qsizetype bytes = 0;
-    auto output = std::static_pointer_cast<QByteArray>(std::move(result.hostOutput));
+    auto* output = static_cast<QByteArray*>(result.hostOutput.get());
     if (result.code != RECON_SUCCESS || result.dataType != request_.DataType || result.scalarType != expectedType ||
         !CheckedElementCount(request_.Rxn, request_.Ryn, request_.Rzn, expectedCount) ||
         !CheckedByteCount(expectedCount, vg::imaging::ScalarTypeSize(expectedType), bytes) ||
         !output || output->size() != bytes || result.hostOutputBytes != static_cast<size_t>(bytes)) {
-        output.reset();
+        result.hostOutput.reset();
         fail(QStringLiteral("Reconstruction result does not match the submitted volume dimensions or data type."));
         return;
     }
@@ -633,6 +628,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
     try {
         RawVolumeData volume;
         volume.bytes = std::move(*output);
+        result.hostOutput.reset();
         volume.width = request_.Rxn;
         volume.height = request_.Ryn;
         volume.depth = request_.Rzn;
@@ -643,7 +639,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         volume.type = expectedType;
         volume.sourcePath = QStringLiteral("reconstruction");
         const auto callback = installVolume_;
-        (*callback)(std::move(volume));
+        callback(std::move(volume));
     } catch (const std::bad_alloc&) {
         if (guard) fail(QStringLiteral("Not enough memory to install reconstruction result."));
         return;
@@ -681,9 +677,10 @@ void ReconController::finish(const QString& status, const QString& error) {
     }
     phase_ = Phase::Idle;
     pendingStartError_.clear();
-    if (beforeStart_) {
-        try { (*beforeStart_)(StartStage::Settled, request_, requestedBackend_); } catch (...) {}
-    }
+    // Settled is an internal lifecycle callback. Let a broken teardown
+    // contract propagate instead of silently claiming that the request ended
+    // normally while an old volume may still be leased.
+    if (beforeStart_) beforeStart_(StartStage::Settled, request_, requestedBackend_);
 }
 
 void ReconController::fail(const QString& message) {

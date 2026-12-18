@@ -73,11 +73,9 @@ public:
         Phase phase = Phase::Begin;
         QPointF previousPosition;
         QPointF position;     // QWindow-local logical pixels, +x right, +y down.
-        QPointF pressUv;      // Display UV fixed at button-down.
-        QPointF previousUv;   // Both UVs use the same current view transform.
-        QPointF uv;           // Display-image UV after pan/zoom: (0,0) top-left,
-                              // (1,1) bottom-right. Not clamped during drag.
-                              // Texture sampling uses (u, 1-v).
+        QPointF pressUv;      // Plane-reference UV mapped from screen UV at button-down.
+        QPointF previousUv;   // Same plane-reference coordinates for both endpoints.
+        QPointF uv;           // Plane-reference UV mapped from screen UV; not clamped.
         QPointF viewportDelta; // Step displacement / whole viewport size, +y down.
         QPointF framebufferPosition;         // Current endpoint, +x right, +y down.
         QPointF previousFramebufferPosition; // Previous endpoint for this event.
@@ -95,8 +93,8 @@ public:
         Phase phase = Phase::Begin;
         QPointF previousPosition;
         QPointF position;   // QWindow-local logical pixels.
-        QPointF previousUv;
-        QPointF uv;         // Display UV, +x right/+y down; not clamped.
+        QPointF previousUv; // Plane-reference UV; not clamped.
+        QPointF uv;         // Plane-reference UV; not clamped.
         QPointF uvDelta;    // uv - previousUv, using the same current view transform.
         Qt::MouseButton button = Qt::NoButton;
     };
@@ -186,7 +184,9 @@ private:
     RightDragHandler rightDragHandler_;
     CenterDragHandler centerDragHandler_;
     Qt::MouseButton centerDragButton_ = Qt::LeftButton;
+    // dragButton_ is the mapped gesture; dragSourceButton_ tracks the Qt event button.
     Qt::MouseButton dragButton_ = Qt::NoButton;
+    Qt::MouseButton dragSourceButton_ = Qt::NoButton;
     bool dragCenter_ = false;
     QPointF dragPosition_;
     QPointF dragPressUv_;

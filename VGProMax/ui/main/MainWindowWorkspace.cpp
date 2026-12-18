@@ -191,7 +191,8 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int
     result.mpr.canvases[0]->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     result.mpr.canvases[1]->setDisplayPlane(MprCanvas::DisplayPlane::XZ);
     result.mpr.canvases[2]->setDisplayPlane(MprCanvas::DisplayPlane::YZ);
-    result.mpr.bottom->addWidget(makeVolume3DView(QStringLiteral("3D 体视图"), QStringLiteral("体渲染"), instance,
+    result.mpr.bottom->addWidget(makeVolume3DView(QStringLiteral("3D 体视图"),
+                                              QStringLiteral("左拖旋转，右拖平移；Ctrl+左键=右键"), instance,
                                               cudaOrdinal, result));
     grid->addWidget(result.mpr.top);
     grid->addWidget(result.mpr.bottom);

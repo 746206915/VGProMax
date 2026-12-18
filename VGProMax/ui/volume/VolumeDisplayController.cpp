@@ -184,7 +184,7 @@ bool VolumeDisplayController::installHostVolume(RawVolumeData candidate, MprWork
                                     QStringLiteral("三向 MPR 共用：从原始体素分段抽样，范围取自样本"));
     mpr.installVolume(std::move(*prepared));
     volumeInfo_.setText(imported
-        ? QStringLiteral("体数据已加载到%1").arg(sliceBackendStatus(sliceSession_.selectedBackend()))
+        ? QStringLiteral("体数据已加载到 %1").arg(sliceBackendStatus(sliceSession_.selectedBackend()))
         : QStringLiteral("体数据已加载到内存"));
     return true;
 }
@@ -235,7 +235,7 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     // The 3D transfer function is independent of the MPR window.
     const auto [displayLow, displayHigh] = displayEndpoints(range);
     installCuda3D(++cudaVolumeRevision_, displayLow, displayHigh, 25);
-    volumeInfo_.setText(QStringLiteral("体数据已加载到CUDA"));
+    volumeInfo_.setText(QStringLiteral("体数据已加载到 CUDA"));
     qCDebug(displayVolumeLifecycle) << "FDK: shared reconstruction volume installed"
                                     << (systemMemory ? "system memory" : "device memory") << device << bytes;
     return true;
@@ -260,7 +260,6 @@ void VolumeDisplayController::installCuda3D(std::uint64_t revision, float low, f
     }
     QString reason;
     switch (result) {
-    case Status::Installed: break;
     case Status::WrongAdapter: reason = QStringLiteral("3D Vulkan 设备不是重建所用的 CUDA 设备"); break;
     case Status::NotReady: reason = QStringLiteral("3D Vulkan 设备未完成初始化"); break;
     case Status::Unsupported: reason = QStringLiteral("当前设备不支持 CUDA/Vulkan 3D 互操作"); break;

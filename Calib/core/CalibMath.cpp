@@ -17,13 +17,6 @@ bool solveSymmetric(const double* matrix,const double* rhs,int count,double* res
     return true;
 }
 
-bool invertSymmetric(const double* matrix,int count,double* inverse) {
-    if(count<=0||count>32)return false;
-    std::vector<double> rhs(count),column(count);
-    for(int col=0;col<count;++col){std::fill(rhs.begin(),rhs.end(),0.0);rhs[col]=1.0;if(!solveSymmetric(matrix,rhs.data(),count,column.data()))return false;for(int row=0;row<count;++row)inverse[row*count+col]=column[row];}
-    return true;
-}
-
 bool solveLeastSquares(const std::vector<double>& matrix,const std::vector<double>& rhs,
                        int rowCount,int columnCount,double* result) {
     if(rowCount<columnCount||columnCount<=0||columnCount>16||

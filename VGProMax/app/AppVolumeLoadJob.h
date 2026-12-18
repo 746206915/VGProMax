@@ -58,7 +58,7 @@ public:
     // Transfers the new volume once, to an empty destination, without copying
     // bytes. Until this or cancel, Ready owns the only job result.
     bool takeResult(Token token, RawVolumeData* emptyDestination, QString* error = nullptr);
-    bool takeProjectionResult(Token token, AppProjectionInput::Ptr* emptyDestination,
+    bool takeProjectionResult(Token token, AppProjectionInput::Owner* emptyDestination,
                               QString* error = nullptr);
 
     // Synchronous barriers: request cancellation, join and discard any result.

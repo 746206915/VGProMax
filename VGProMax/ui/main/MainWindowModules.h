@@ -33,7 +33,6 @@ struct MainWindowShellBundle {
     QPushButton* calibNavigation = nullptr;
     QPushButton* workspaceNavigation = nullptr;
     QToolButton* appearanceNavigation = nullptr;
-    QLabel* importContext = nullptr;
     QProgressBar* importProgress = nullptr;
     QPushButton* importCancel = nullptr;
     QWidget* statusCapsule = nullptr;

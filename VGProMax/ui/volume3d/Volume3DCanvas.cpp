@@ -79,54 +79,12 @@ constexpr VkFormat kVolumeFormat = VK_FORMAT_R32_SFLOAT;
 constexpr VkImageUsageFlags kVolumeUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkImageSubresourceRange kVolumeRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-std::uint16_t floatToHalf(float value) noexcept {
-    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-    const std::uint32_t sign = (bits >> 16) & 0x8000u;
-    const std::uint32_t exponent = (bits >> 23) & 0xffu;
-    const std::uint32_t mantissa = bits & 0x7fffffu;
-
-    if (exponent == 0xffu)
-        return static_cast<std::uint16_t>(sign | 0x7c00u | (mantissa ? 0x0200u : 0u));
-
-    const int halfExponent = static_cast<int>(exponent) - 127 + 15;
-    if (halfExponent >= 31)
-        return static_cast<std::uint16_t>(sign | 0x7c00u);
-    if (halfExponent <= 0) {
-        if (halfExponent < -10)
-            return static_cast<std::uint16_t>(sign);
-        const std::uint32_t significand = mantissa | 0x800000u;
-        const unsigned shift = static_cast<unsigned>(14 - halfExponent);
-        std::uint32_t rounded = significand >> shift;
-        const std::uint32_t remainder = significand & ((std::uint32_t{1} << shift) - 1);
-        const std::uint32_t halfway = std::uint32_t{1} << (shift - 1);
-        if (remainder > halfway || (remainder == halfway && (rounded & 1u)))
-            ++rounded;
-        return static_cast<std::uint16_t>(sign | rounded);
-    }
-
-    std::uint32_t roundedMantissa = mantissa >> 13;
-    const std::uint32_t remainder = mantissa & 0x1fffu;
-    if (remainder > 0x1000u || (remainder == 0x1000u && (roundedMantissa & 1u))) {
-        ++roundedMantissa;
-        if (roundedMantissa == 0x400u) {
-            const std::uint32_t incrementedExponent = static_cast<std::uint32_t>(halfExponent + 1);
-            if (incrementedExponent >= 31)
-                return static_cast<std::uint16_t>(sign | 0x7c00u);
-            return static_cast<std::uint16_t>(sign | (incrementedExponent << 10));
-        }
-    }
-    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(halfExponent) << 10) | roundedMantissa);
-}
-
-VkFormat volumeFormatFor(vg::imaging::ScalarType type) noexcept {
-    if (type == vg::imaging::ScalarType::Float16) return VK_FORMAT_R16_SFLOAT;
-    if (type == vg::imaging::ScalarType::UInt16) return VK_FORMAT_R16_UNORM;
+VkFormat volumeFormatFor(vg::imaging::ScalarType) noexcept {
     return VK_FORMAT_R32_SFLOAT;
 }
 
-std::size_t volumeFormatBytes(VkFormat format) noexcept {
-    return format == VK_FORMAT_R16_SFLOAT || format == VK_FORMAT_R16_UNORM
-        ? sizeof(std::uint16_t) : sizeof(float);
+std::size_t volumeFormatBytes(VkFormat) noexcept {
+    return sizeof(float);
 }
 
 bool checkVk(VkResult result, const char* operation) {
@@ -273,13 +231,13 @@ void writeTexture(const vg::mpr::VolumeView& volume, std::size_t count, void* de
             }
         }
         const double range = high - low;
-        auto* halfDestination = static_cast<std::uint16_t*>(destination);
+        auto* floatDestination = static_cast<float*>(destination);
         for (std::size_t index = 0; index < count; ++index) {
             const double value = read(index);
             const float normalized = !std::isfinite(value) ? 0.0f
                 : range == 0.0 ? (value == 0.0 ? 0.0f : 1.0f)
                                : static_cast<float>((value - low) / range);
-            halfDestination[index] = floatToHalf(normalized);
+            floatDestination[index] = normalized;
         }
         return;
     }
@@ -352,7 +310,7 @@ struct NtHandle {
     ~NtHandle() { if (value) CloseHandle(value); }
 };
 
-struct SharedStorage final {
+struct SharedStorage final : vg::app::VolumeResource {
     QVulkanDeviceFunctions* functions = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -368,8 +326,7 @@ struct SharedStorage final {
     bool systemMemory = false;
     std::atomic_bool readyPending{false};
     void* host = nullptr;
-    std::shared_ptr<std::atomic_bool> deviceAlive;
-    std::shared_ptr<cudaInterop::BufferMapping> mapping;
+    std::unique_ptr<cudaInterop::BufferMapping> mapping;
 
     void destroyVulkanResources() noexcept {
         if (functions) {
@@ -383,18 +340,30 @@ struct SharedStorage final {
         buffer = VK_NULL_HANDLE;
         allocation = VK_NULL_HANDLE;
         address = 0;
+        functions = nullptr;
+        device = VK_NULL_HANDLE;
+    }
+
+    void quarantine() noexcept {
+        (void)mapping.release();
+        host = nullptr;
+        functions = nullptr;
+        device = VK_NULL_HANDLE;
+        buffer = VK_NULL_HANDLE;
+        allocation = VK_NULL_HANDLE;
+        ready = VK_NULL_HANDLE;
+        writable = VK_NULL_HANDLE;
+        address = 0;
     }
 
     ~SharedStorage() {
         if (mapping && !mapping->drain()) {
             qCritical("Volume3DCanvas: shared volume CUDA work could not be drained; quarantining its resources.");
-            (void)new SharedStorage(std::move(*this));
+            quarantine();
             return;
         }
         mapping.reset();
-        if (deviceAlive && deviceAlive->load(std::memory_order_acquire)) {
-            destroyVulkanResources();
-        }
+        destroyVulkanResources();
         if (host)
             _aligned_free(host);
     }
@@ -411,7 +380,7 @@ struct SharedStorage final {
           deviceOrdinal(std::exchange(other.deviceOrdinal, -1)), memoryTypeIndex(std::exchange(other.memoryTypeIndex, 0)),
           allocationBytes(std::exchange(other.allocationBytes, 0)), systemMemory(std::exchange(other.systemMemory, false)),
           readyPending(other.readyPending.load(std::memory_order_acquire)), host(std::exchange(other.host, nullptr)),
-          deviceAlive(std::move(other.deviceAlive)), mapping(std::move(other.mapping)) {}
+          mapping(std::move(other.mapping)) {}
 };
 
 struct VulkanOutputExceptionCleanup final {
@@ -706,8 +675,8 @@ private:
     VkBuffer sharedBuffer_ = VK_NULL_HANDLE;
     VkDeviceAddress sharedAddress_ = 0;
     VkDeviceSize sharedBytes_ = 0;
-    vg::app::CudaVolume sharedSource_;
-    std::shared_ptr<SharedStorage> sharedStorage_;
+    vg::app::CudaVolumeRef sharedSource_;
+    SharedStorage* sharedStorageBorrowed_ = nullptr;
     bool sharedSystemMemory_ = false;
     bool sharedNeedsReadyWait_ = false;
     VkSemaphore sharedReadySemaphore_ = VK_NULL_HANDLE;
@@ -723,7 +692,6 @@ private:
     bool textureReady_ = false;
     bool volumeBusy_ = false;
     bool deviceLost_ = false;
-    std::shared_ptr<std::atomic_bool> deviceAlive_ = std::make_shared<std::atomic_bool>(true);
     VkFormat volumeFormat_ = VK_FORMAT_UNDEFINED;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     std::unique_ptr<VulkanUpload> interopUpload_;
@@ -734,7 +702,6 @@ private:
 
 void Volume3DCanvasRenderer::initResources() {
     deviceLost_ = false;
-    deviceAlive_ = std::make_shared<std::atomic_bool>(true);
     device_ = window_.device();
     QVulkanInstance* instance = window_.vulkanInstance();
     functions_ = instance->deviceFunctions(device_);
@@ -900,9 +867,8 @@ bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceSta
     if (!cudaInterop::deviceId(source->deviceOrdinal, id) ||
         !sameAdapter(window_.vulkanInstance(), window_.physicalDevice(), id))
         return false;
-    auto storage = std::static_pointer_cast<SharedStorage>(source->sharedStorage);
-    if (!storage || !storage->deviceAlive || !storage->deviceAlive->load(std::memory_order_acquire) ||
-        storage->device != device_ || storage->buffer == VK_NULL_HANDLE || storage->address != source->vulkanDeviceAddress ||
+    auto* storage = static_cast<SharedStorage*>(source->sharedStorage);
+    if (!storage || storage->device != device_ || storage->buffer == VK_NULL_HANDLE || storage->address != source->vulkanDeviceAddress ||
         storage->bytes != source->byteLength || storage->deviceOrdinal != source->deviceOrdinal)
         return false;
     if (stop.stop_requested()) return false;
@@ -917,7 +883,6 @@ bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceSta
             if (result == BarrierResult::Uncertain) {
                 deviceLost_ = true;
                 interopQuarantined_ = true;
-                (void)new std::shared_ptr<SharedStorage>(storage);
             } else {
                 storage->readyPending.store(true, std::memory_order_release);
             }
@@ -931,7 +896,6 @@ bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceSta
             if (result == BarrierResult::Uncertain) {
                 deviceLost_ = true;
                 interopQuarantined_ = true;
-                (void)new std::shared_ptr<SharedStorage>(storage);
             } else {
                 storage->readyPending.store(true, std::memory_order_release);
             }
@@ -943,7 +907,7 @@ bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceSta
         : std::array<float, 4>{state.displayLow, state.displayHigh - state.displayLow, 1.0f, 0.0f};
     setVolumeAddress(frame.camera, *source);
     sharedBuffer_ = storage->buffer;
-    sharedStorage_ = storage;
+    sharedStorageBorrowed_ = storage;
     sharedReadySemaphore_ = storage->ready;
     sharedAddress_ = storage->address;
     sharedBytes_ = storage->barrierBytes;
@@ -1021,7 +985,7 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
         return memoryProperties_.memoryTypeCount;
     };
 
-    auto fillOutput = [&](const std::shared_ptr<SharedStorage>& storage, const HANDLE writableHandle,
+    auto fillOutput = [&](std::unique_ptr<SharedStorage> storage, const HANDLE writableHandle,
                           const HANDLE readyHandle) {
         vg::app::SharedVolumeOutput output;
         output.devicePointer = storage->mapping->devicePointer();
@@ -1034,13 +998,14 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
         output.cudaReleaseSemaphoreHandle = writableHandle;
         output.cudaReadySemaphoreHandle = readyHandle;
         output.systemMemory = storage->systemMemory;
-        output.waitWritable = [mapping = storage->mapping] { return mapping && mapping->waitWritable(); };
-        output.signalReady = [storage] {
-            if (!storage->mapping || !storage->mapping->signalReady()) return false;
-            storage->readyPending.store(true, std::memory_order_release);
+        output.waitWritable = [mapping = storage->mapping.get()] { return mapping && mapping->waitWritable(); };
+        auto* storagePtr = storage.get();
+        output.signalReady = [storagePtr] {
+            if (!storagePtr->mapping || !storagePtr->mapping->signalReady()) return false;
+            storagePtr->readyPending.store(true, std::memory_order_release);
             return true;
         };
-        output.owner = storage;
+        output.owner = std::move(storage);
         return output;
     };
 
@@ -1102,7 +1067,7 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
                             auto mapping = cudaInterop::importBuffer(window_.cudaDeviceOrdinal_, memoryHandle.value,
                                 requirements.size, writableHandle.value, readyHandle.value);
                             if (mapping) {
-                                auto storage = std::make_shared<SharedStorage>();
+                                auto storage = std::make_unique<SharedStorage>();
                                 deviceResourcesOwned = true;
                                 storage->device = device_;
                                 storage->functions = functions_;
@@ -1116,20 +1081,18 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
                                 storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
                                 storage->memoryTypeIndex = typeIndex;
                                 storage->allocationBytes = requirements.size;
-                                storage->deviceAlive = deviceAlive_;
                                 storage->mapping = std::move(mapping);
                                 const auto barrier = submitBufferBarrier(buffer, bufferBytes,
                                     window_.graphicsQueueFamilyIndex(), VK_QUEUE_FAMILY_EXTERNAL,
                                     VK_NULL_HANDLE, writable, 0, 0);
                                 if (barrier == BarrierResult::Uncertain) {
                                     deviceLost_ = true;
-                                    deviceAlive_->store(false, std::memory_order_release);
-                                    (void)new std::shared_ptr<SharedStorage>(std::move(storage));
+                                    (void)storage.release();
                                     return {};
                                 } else if (barrier == BarrierResult::Failed) {
                                     storage.reset();
                                 } else {
-                                    return fillOutput(storage, writableHandle.value, readyHandle.value);
+                                    return fillOutput(std::move(storage), writableHandle.value, readyHandle.value);
                                 }
                             }
                         }
@@ -1281,7 +1244,7 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
         functions_->vkDestroyBuffer(device_, buffer, nullptr);
         return {};
     }
-    auto storage = std::make_shared<SharedStorage>();
+    auto storage = std::make_unique<SharedStorage>();
     storage->host = host.release();
     hostResourcesOwned = true;
     storage->device = device_;
@@ -1295,19 +1258,17 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
     storage->barrierBytes = bufferBytes;
     storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
     storage->systemMemory = true;
-    storage->deviceAlive = deviceAlive_;
     storage->mapping = std::move(mapping);
     const auto barrier = submitBufferBarrier(buffer, bufferBytes, VK_QUEUE_FAMILY_IGNORED,
         VK_QUEUE_FAMILY_IGNORED, VK_NULL_HANDLE, writable, 0, 0, true);
     if (barrier != BarrierResult::Complete) {
         if (barrier == BarrierResult::Uncertain) {
-            deviceAlive_->store(false, std::memory_order_release);
             deviceLost_ = true;
-            (void)new SharedStorage(std::move(*storage));
+            (void)storage.release();
         }
         return {};
     }
-    return fillOutput(storage, writableHandle.value, readyHandle.value);
+    return fillOutput(std::move(storage), writableHandle.value, readyHandle.value);
 #else
     Q_UNUSED(byteLength);
     return {};
@@ -1401,7 +1362,6 @@ void Volume3DCanvasRenderer::releaseSwapChainResources() {
 }
 
 void Volume3DCanvasRenderer::releaseResources() {
-    deviceAlive_->store(false, std::memory_order_release);
     if (functions_) {
         releaseSwapChainResources();
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
@@ -1420,14 +1380,15 @@ void Volume3DCanvasRenderer::releaseResources() {
             interopUpload_.reset();
             interopQuarantined_ = true;
         }
-        if (sharedStorage_ && sharedStorage_->mapping && !sharedStorage_->mapping->drain()) {
+        if (sharedStorageBorrowed_ && sharedStorageBorrowed_->mapping && !sharedStorageBorrowed_->mapping->drain()) {
             qCritical("Volume3DCanvas: CUDA did not drain before Vulkan teardown; quarantining shared storage.");
-            (void)new std::shared_ptr<SharedStorage>(std::move(sharedStorage_));
-        } else if (sharedStorage_) {
+            sharedStorageBorrowed_->quarantine();
+            interopQuarantined_ = true;
+        } else if (sharedStorageBorrowed_) {
             // Other application-side volume tokens may outlive this Vulkan
             // device. Destroy its objects here while the device is still valid;
             // keep only their CUDA mapping and host allocation alive.
-            sharedStorage_->destroyVulkanResources();
+            sharedStorageBorrowed_->destroyVulkanResources();
         }
 #endif
         destroyTexture();
@@ -1637,11 +1598,9 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
         return;
 
     const auto volume = state.snapshot.view();
-    // Host integer volumes keep the existing min/max normalization into R32.
-    // CUDA resident UInt16 volumes use R16_UNORM without an intermediate copy.
     const std::size_t sourceBytesPerVoxel = vg::imaging::ScalarTypeSize(volume.scalarType);
     const std::size_t count = volume.byteLength / sourceBytesPerVoxel;
-    if (count > std::numeric_limits<std::size_t>::max() / sourceBytesPerVoxel) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
         qWarning("Volume3DCanvas: host volume byte count exceeds addressable memory.");
         return;
     }
@@ -1650,7 +1609,7 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
         return;
     }
 
-    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sourceBytesPerVoxel;
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sizeof(float);
     if (bytes > std::numeric_limits<VkDeviceSize>::max() - 3) {
         qWarning("Volume3DCanvas: host volume render buffer size overflows Vulkan limits.");
         return;
@@ -1663,7 +1622,7 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     if (!checkVk(functions_->vkMapMemory(device_, renderMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
                  "map host volume render buffer"))
         return;
-    std::memcpy(mapped, volume.data, static_cast<std::size_t>(bytes));
+    writeTexture(volume, count, mapped);
     if (bufferBytes > bytes)
         std::memset(static_cast<std::uint8_t*>(mapped) + bytes, 0,
                     static_cast<std::size_t>(bufferBytes - bytes));
@@ -1674,8 +1633,7 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     functions_->vkUnmapMemory(device_, renderMemory_);
     if (status != VK_SUCCESS) return;
     volumeFrame_.camera.volumeInfo = {static_cast<std::uint32_t>(volume.sizeX),
-        static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ),
-        volume.scalarType == vg::mpr::ScalarType::UInt16 ? 1u : 0u};
+        static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ), 0u};
     volumeFrame_.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
         static_cast<std::uint32_t>(renderAddress_ >> 32)};
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -1706,11 +1664,12 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     fitted.projection[1] = fitted.projection[0] / aspect;
     fitted.projection[2] = projectedHalfSpan(fitted, 2) + 1e-4f;
     fitted.projection[3] = 2.0f * fitted.projection[2];
-    if (display.showReconstructionRoi && display.pose && display.pose->halfLengthsMm) {
+    const auto& roiPose = display.roiPose ? display.roiPose : display.pose;
+    if (display.showReconstructionRoi && roiPose && roiPose->halfLengthsMm) {
         const std::array halfLengths{
-            (*display.pose->halfLengthsMm)[0] / volumeFrame_.unitMm,
-            (*display.pose->halfLengthsMm)[1] / volumeFrame_.unitMm,
-            (*display.pose->halfLengthsMm)[2] / volumeFrame_.unitMm};
+            (*roiPose->halfLengthsMm)[0] / volumeFrame_.unitMm,
+            (*roiPose->halfLengthsMm)[1] / volumeFrame_.unitMm,
+            (*roiPose->halfLengthsMm)[2] / volumeFrame_.unitMm};
         const auto projectedRoiHalfSpan = [&](std::size_t component) {
             return std::abs(fitted.axisX[component]) * halfLengths[0] +
                    std::abs(fitted.axisY[component]) * halfLengths[1] +
@@ -1737,7 +1696,7 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     }
-    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, display.pose, width, height);
+    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, roiPose, width, height);
 }
 
 void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
@@ -1783,17 +1742,16 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     // Qt handles recovery; do not upload again on this logical device.
     if (result == VK_ERROR_DEVICE_LOST)
         deviceLost_ = true;
-    if (sharedStorage_ && sharedBuffer_ && result == VK_SUCCESS) {
-        const bool systemMemory = sharedStorage_->systemMemory;
+    if (sharedStorageBorrowed_ && sharedBuffer_ && result == VK_SUCCESS) {
+        const bool systemMemory = sharedStorageBorrowed_->systemMemory;
         const auto barrier = submitBufferBarrier(sharedBuffer_, sharedBytes_, window_.graphicsQueueFamilyIndex(),
             systemMemory ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_EXTERNAL,
-            VK_NULL_HANDLE, sharedStorage_->writable, VK_ACCESS_SHADER_READ_BIT,
+            VK_NULL_HANDLE, sharedStorageBorrowed_->writable, VK_ACCESS_SHADER_READ_BIT,
             0, systemMemory);
         if (barrier != BarrierResult::Complete) {
             if (barrier == BarrierResult::Uncertain) {
                 deviceLost_ = true;
                 interopQuarantined_ = true;
-                (void)new std::shared_ptr<SharedStorage>(sharedStorage_);
             }
             return false;
         }
@@ -1845,12 +1803,13 @@ void Volume3DCanvasRenderer::destroyTexture() {
 void Volume3DCanvasRenderer::destroySharedBuffer() {
     if (!functions_)
         return;
-    sharedStorage_.reset();
+    sharedStorageBorrowed_ = nullptr;
     sharedReadySemaphore_ = VK_NULL_HANDLE;
     sharedBuffer_ = VK_NULL_HANDLE;
     sharedAddress_ = 0;
     sharedBytes_ = 0;
     sharedSource_.reset();
+    sharedStorageBorrowed_ = nullptr;
     sharedSystemMemory_ = false;
     sharedNeedsReadyWait_ = false;
     textureReady_ = false;
@@ -1860,7 +1819,6 @@ void Volume3DCanvasRenderer::destroySharedBuffer() {
 Volume3DSnapshot& Volume3DSnapshot::operator=(Volume3DSnapshot other) noexcept {
     bytes_.swap(other.bytes_);
     std::swap(metadata_, other.metadata_);
-    readLease_.swap(other.readLease_);
     return *this;
 }
 
@@ -1961,7 +1919,19 @@ void Volume3DCanvas::setDisplayPose(std::optional<roi::VolumePose> pose, bool sh
     if (pose && (!roi::validPose(*pose) || !pose->halfLengthsMm)) return;
     {
         QMutexLocker locker(&volumeMutex_);
-        display_ = {std::move(pose), showReconstructionRoi};
+        display_.pose = pose;
+        display_.roiPose = std::move(pose);
+        display_.showReconstructionRoi = showReconstructionRoi;
+    }
+    queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setReconstructionRoi(std::optional<roi::VolumePose> pose, bool showReconstructionRoi) {
+    if (pose && (!roi::validPose(*pose) || !pose->halfLengthsMm)) return;
+    {
+        QMutexLocker locker(&volumeMutex_);
+        display_.roiPose = std::move(pose);
+        display_.showReconstructionRoi = showReconstructionRoi;
     }
     queueCanvasUpdate(this);
 }
@@ -2074,18 +2044,16 @@ bool Volume3DCanvas::updateInteractionDrag(QPointF position) {
     if (!previous || !current)
         return true;
 
-    const auto delta = interaction::VolumeTrackballRotationDegrees(*previous, *current);
-    if (!delta)
-        return true;
-
     bool changed = false;
     {
         QMutexLocker locker(&volumeMutex_);
         if (volume_.snapshot.hasVolume() || volume_.device.source) {
-            const auto viewUp = interaction::detail::Rotation::about({0.0, -1.0, 0.0}, delta->x);
-            const auto viewRight = interaction::detail::Rotation::about({1.0, 0.0, 0.0}, delta->y);
-            interactionRotation_ = viewRight * viewUp * interactionRotation_;
-            changed = true;
+            interaction::Geometry geometry;
+            geometry.setMode(interaction::Mode::RotateVolume);
+            if (const auto delta = geometry.trackballRotationBetween(interaction::Plane::XY, *previous, *current)) {
+                interactionRotation_ = *delta * interactionRotation_;
+                changed = true;
+            }
         }
     }
     if (changed && isExposed())
@@ -2200,7 +2168,7 @@ vg::app::SharedVolumeOutput Volume3DCanvas::createSharedOutput(std::uint64_t byt
 #endif
 }
 
-Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(const vg::app::CudaVolume& source,
+Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(vg::app::CudaVolumeRef source,
         float displayLow, float displayHigh, std::stop_token stop) {
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (QThread::currentThread() != thread() || !renderer_ || !isValid())
@@ -2215,8 +2183,7 @@ Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(const vg::app
     std::uint64_t revision = 0;
     {
         QMutexLocker locker(&volumeMutex_);
-        if (volumeChangeInProgress_ || volume_.snapshot.hasVolume() || volume_.device.source ||
-            snapshotLease_.use_count() != 1)
+        if (volumeChangeInProgress_ || volume_.snapshot.hasVolume() || volume_.device.source)
             return DeviceVolumeStatus::Busy;
         volumeChangeInProgress_ = true;
         revision = volume_.revision + 1;
@@ -2292,7 +2259,7 @@ bool Volume3DCanvas::retireVolume() {
 
     {
         QMutexLocker locker(&volumeMutex_);
-        if (volumeChangeInProgress_ || snapshotLease_.use_count() != 1)
+        if (volumeChangeInProgress_)
             return false;
         volumeChangeInProgress_ = true;
     }
@@ -2349,7 +2316,6 @@ Volume3DSnapshot Volume3DCanvas::volumeSnapshot() const {
     if (volumeChangeInProgress_ || !volume_.snapshot.hasVolume())
         return {};
     auto snapshot = volume_.snapshot;
-    snapshot.readLease_ = snapshotLease_;
     return snapshot;
 }
 

@@ -40,12 +40,13 @@ private:
     void setProjectionIndicator(bool loaded);
     void connectImportWorkflow(QStatusBar& footer);
     bool canBeginImport() const noexcept;
-    bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error);
+    bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection, QString& error);
     void updateVolumeActions();
     bool retireDisplayedVolume(QString& error);
     void stopVolumeOperations();
 
     QVulkanInstance vulkanInstance_;
+    vg::app::AppProjectionInput::Owner projectionOwner_;
     ReconPanel* reconPanel_ = nullptr;
     QLabel* projectionInfo_ = nullptr;
     QTabWidget* dataTabs_ = nullptr;

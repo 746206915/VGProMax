@@ -133,6 +133,7 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
 
     canvas_ = new MprCanvas(QColor(QStringLiteral("#67a9f5")), instance);
     canvas_->setObjectName(QStringLiteral("projectionCanvas"));
+    canvas_->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     canvas_->setWheelZoomEnabled(true);
     canvas_->setTitle(QStringLiteral("投影预览"));
     auto* surface = QWidget::createWindowContainer(canvas_, this);
@@ -165,7 +166,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
         return false;
     }
 
-    projection_ = std::move(projection);
+    projection_ = projection;
     const auto depth = projection_->depth();
     {
         const QSignalBlocker blocker(frame_);
@@ -193,7 +194,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
 }
 
 void ProjectionPreviewPage::releaseProjection() {
-    projection_.reset();
+    projection_ = nullptr;
     {
         const QSignalBlocker frameBlocker(frame_);
         frame_->setRange(1, 1);

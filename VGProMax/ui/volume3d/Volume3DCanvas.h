@@ -15,7 +15,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -44,9 +43,6 @@ public:
 private:
     friend class Volume3DCanvas;
 
-    struct ReadLease {};
-    // The lease outlives bytes_, including when a snapshot is reassigned.
-    std::shared_ptr<const ReadLease> readLease_;
     QByteArray bytes_;
     vg::mpr::VolumeView metadata_{};
 };
@@ -91,7 +87,7 @@ public:
     // volume retired. On success the sampled image is ready; the borrowed source
     // token is also kept for recreation of this window's Vulkan resources.
     // Mismatch/unsupported never copies to Host or another device.
-    [[nodiscard]] DeviceVolumeStatus setDeviceVolume(const vg::app::CudaVolume& volume,
+    [[nodiscard]] DeviceVolumeStatus setDeviceVolume(vg::app::CudaVolumeRef volume,
         float displayLow, float displayHigh, std::stop_token stop = {});
 
     // Allocate the canonical reconstruction buffer before starting FDK.
@@ -100,11 +96,13 @@ public:
     [[nodiscard]] vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
 
     void setDisplayPose(std::optional<vg::reconstruction_roi::VolumePose> pose, bool showReconstructionRoi = false);
+    void setReconstructionRoi(std::optional<vg::reconstruction_roi::VolumePose> pose,
+                              bool showReconstructionRoi);
 
     // GUI thread only. Stop old volume producers before calling. True means all
     // canvas references and Vulkan allocations for the old volume are released
-    // on return, even when hidden. Wrong-thread/reentrant calls, live snapshots,
-    // or an unsuccessful GPU wait return false. The caller releases its other
+    // on return, even when hidden. Wrong-thread/reentrant calls or an unsuccessful
+    // GPU wait return false. The caller releases its other
     // old-volume owners before loading. Setters cannot publish during retirement.
     [[nodiscard]] bool retireVolume();
     void setVulkanFailureHandler(std::function<void(const QString&)> handler);
@@ -114,8 +112,8 @@ public:
     bool hasVolume() const;
 
     // Returns a consistent snapshot that shares the CPU storage and can outlive
-    // the window. CUDA volumes have no Host snapshot. Release snapshots before
-    // retiring a volume. No new snapshots are issued during retirement.
+    // the window. CUDA volumes have no Host snapshot. No new snapshots are
+    // issued during retirement.
     Volume3DSnapshot volumeSnapshot() const;
 
     QColor backgroundColor() const { return background_; }
@@ -124,7 +122,7 @@ private:
     friend class Volume3DCanvasRenderer;
 
     struct DeviceState {
-        vg::app::CudaVolume source;
+        vg::app::CudaVolumeRef source;
         float displayLow = 0.0f;
         float displayHigh = 1.0f;
     };
@@ -135,6 +133,7 @@ private:
     };
     struct DisplayState {
         std::optional<vg::reconstruction_roi::VolumePose> pose;
+        std::optional<vg::reconstruction_roi::VolumePose> roiPose;
         bool showReconstructionRoi = false;
     };
     struct InteractionState {
@@ -158,8 +157,6 @@ private:
 
     QColor background_;
     mutable QMutex volumeMutex_;
-    const std::shared_ptr<const Volume3DSnapshot::ReadLease> snapshotLease_ =
-        std::make_shared<const Volume3DSnapshot::ReadLease>();
     VolumeState volume_;
     DisplayState display_;
     vg::mpr::interaction::detail::Rotation interactionRotation_{};

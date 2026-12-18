@@ -20,6 +20,7 @@ public:
     ProjectionPreviewPage(QVulkanInstance* instance, QStatusBar& statusBar, QWidget* parent = nullptr);
     ~ProjectionPreviewPage() override;
 
+    // Borrows a MainWindow-owned stack until releaseProjection or replacement.
     bool setProjection(app::AppProjectionInput::Ptr projection, QString& error);
     void releaseProjection();
 
@@ -40,7 +41,7 @@ private:
     QLabel* info_ = nullptr;
     QLabel* error_ = nullptr;
     MprCanvas* canvas_ = nullptr;
-    app::AppProjectionInput::Ptr projection_;
+    app::AppProjectionInput::Ptr projection_ = nullptr;
 };
 
 } // namespace vg::ui

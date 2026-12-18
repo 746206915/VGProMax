@@ -34,6 +34,8 @@ void appendMprDiagnostic(const QString& line);
 
 interaction::Vec3 mprVector(const std::array<double, 3>& values);
 interaction::VolumeGrid mprGrid(const vg::app::VolumeGeometry& geometry);
+std::array<MprRaster, 3> fixedGridRasters(const interaction::VolumeGrid& grid,
+                                         const interaction::Geometry& orientation);
 std::array<double, 3> mprBodyFrameSupportExtents(
     const vg::app::VolumeGeometry& geometry, interaction::Vec3 bodyCenter,
     const std::array<interaction::Vec3, 3>& frameCenters);

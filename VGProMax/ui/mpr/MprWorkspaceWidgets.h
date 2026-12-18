@@ -50,7 +50,9 @@ struct MprWorkspaceInputWidgets {
     std::array<ParameterDoubleSpinBox*, 3> sliceRotationAngles{};
     QPushButton* applySliceAngles = nullptr;
     QWidget* bodyControls = nullptr;
+    QWidget* outputPoseControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
+    std::array<ParameterDoubleSpinBox*, 3> outputPoseOffsets{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
     QPushButton* applyBody = nullptr;
     QLabel* sliceIndexLabel = nullptr;

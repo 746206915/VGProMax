@@ -11,7 +11,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 
 class QTimer;
 
@@ -23,7 +22,7 @@ public:
     using DeviceResultCallback = std::function<void(vg::app::CudaVolume)>;
     using SharedOutputAllocator = std::function<vg::app::SharedVolumeOutput(const ReconParam&, bool)>;
 
-    // Observes the panel and retains the same immutable projection as preview.
+    // Observes the panel and borrows the MainWindow-owned immutable projection.
     ReconController(ReconPanel* panel, vg::app::AppProjectionInput::Ptr projection,
                     ResultCallback installVolume, QObject* parent = nullptr,
                     StartCallback beforeStart = {});
@@ -51,11 +50,11 @@ private:
     void fail(const QString& message);
 
     QPointer<ReconPanel> panel_;
-    vg::app::AppProjectionInput::Ptr projection_;
-    std::shared_ptr<ResultCallback> installVolume_;
-    std::shared_ptr<DeviceResultCallback> installDeviceVolume_;
+    vg::app::AppProjectionInput::Ptr projection_ = nullptr;
+    ResultCallback installVolume_;
+    DeviceResultCallback installDeviceVolume_;
     SharedOutputAllocator allocateSharedOutput_;
-    std::shared_ptr<StartCallback> beforeStart_;
+    StartCallback beforeStart_;
     ReconTask task_;
     QTimer* pollTimer_ = nullptr;
     Phase phase_ = Phase::Idle;
@@ -66,8 +65,6 @@ private:
     ReconPanel::ReconstructionSettings settings_{};
     ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;
     bool convertResidentOutputToUInt16_ = false;
-    bool iterativeRequest_ = false;
-    IterReconOptions iterativeOptions_{};
     QString probeCpuReason_;
     QString pendingStartError_;
     QElapsedTimer reconTimer_;

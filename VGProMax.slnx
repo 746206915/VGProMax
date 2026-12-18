@@ -1,8 +1,8 @@
 <Solution>
   <Configurations><Platform Name="x64" /></Configurations>
   <Project Path="FDKRecon/FDKRecon.vcxproj" Id="7473d278-8e3f-4384-a716-2a43d882fa46" />
-  <Project Path="IterativeRecon/IterativeRecon.vcxproj" Id="4b04e5c5-4df1-4b95-ad5e-ed4cbb5d9d11" />
   <Project Path="Calib/Calib.vcxproj" Id="5a7b2ce1-c48c-4930-a42d-6d30a9d1bb38" />
+  <Project Path="BallDetection/BallDetection.vcxproj" Id="6cb31575-b62f-49cb-ae9b-1ceeb3b2c498" />
   <Project Path="VGProMax/VGProMax.vcxproj" Id="32e4ae8b-64e2-42e9-b4b7-b02be1c4ed29" />
   <Project Path="VolumeSlice/VolumeSlice.vcxproj" Id="71488d0a-af8e-4203-8f39-d49d2105489b" />
   <Project Path="AutoSliceLocator/AutoSliceLocator.vcxproj" Id="91e8d493-7c9f-4d70-ab65-2bca4c2a92d5" />

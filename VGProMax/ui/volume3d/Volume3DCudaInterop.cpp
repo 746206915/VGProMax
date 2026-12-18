@@ -230,7 +230,7 @@ private:
 
 class ImageTransfer final : public Transfer {
 public:
-    explicit ImageTransfer(const app::CudaVolume& source) : owner_(source) {}
+    explicit ImageTransfer(app::CudaVolumeRef source) : owner_(source) {}
 
     ~ImageTransfer() override {
         // The renderer must not destroy a transfer that couldn't prove drain.
@@ -360,7 +360,7 @@ private:
         return false;
     }
 
-    app::CudaVolume owner_;
+    app::CudaVolumeRef owner_;
     CUexternalMemory memory_ = nullptr;
     CUexternalSemaphore released_ = nullptr;
     CUexternalSemaphore ready_ = nullptr;
@@ -384,24 +384,24 @@ bool deviceId(int ordinal, DeviceId& id) noexcept {
     return id.nodeMask != 0 && (id.nodeMask & (id.nodeMask - 1)) == 0;
 }
 
-std::shared_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
+std::unique_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
                                             void* writableSemaphoreHandle, void* readySemaphoreHandle) {
-    auto mapping = std::make_shared<BufferImportMapping>(nullptr, false);
+    auto mapping = std::make_unique<BufferImportMapping>(nullptr, false);
     if (!mapping->importDevice(ordinal, memoryHandle, allocationBytes, writableSemaphoreHandle, readySemaphoreHandle))
         return {};
     return mapping;
 }
 
-std::shared_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
+std::unique_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
                                                   void* writableSemaphoreHandle, void* readySemaphoreHandle) {
-    auto mapping = std::make_shared<BufferImportMapping>(nullptr, false);
+    auto mapping = std::make_unique<BufferImportMapping>(nullptr, false);
     if (!mapping->registerHost(ordinal, hostPointer, byteLength,
                                writableSemaphoreHandle, readySemaphoreHandle))
         return {};
     return mapping;
 }
 
-std::unique_ptr<Transfer> importImage(const app::CudaVolume& volume, void* memory, void* released,
+std::unique_ptr<Transfer> importImage(app::CudaVolumeRef volume, void* memory, void* released,
                                       void* ready, std::uint64_t allocationBytes) {
     auto transfer = std::make_unique<ImageTransfer>(volume);
     if (!transfer->open(memory, released, ready, allocationBytes))

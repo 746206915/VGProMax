@@ -27,11 +27,13 @@ if (-not (Test-Path -LiteralPath $ninja -PathType Leaf)) {
 
 $output = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).TrimEnd('\')
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath.TrimEnd('\')
-if ($output -ieq $repo -or $output.StartsWith("$repo\", [StringComparison]::OrdinalIgnoreCase) -or
-    (Test-Path -LiteralPath $output) -or -not (Test-Path -LiteralPath (Split-Path -Parent $output) -PathType Container)) {
-    throw "Use a new output directory outside the repository with an existing parent: '$output'."
+$validationRoot = [IO.Path]::GetFullPath((Join-Path $repo 'validation')).TrimEnd('\')
+if (-not $output.StartsWith("$validationRoot\", [StringComparison]::OrdinalIgnoreCase) -or
+    (Test-Path -LiteralPath $output)) {
+    throw "Use a new output directory under the repository's ignored validation directory: '$output'."
 }
 
+$null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $output)
 $null = New-Item -ItemType Directory -Path $output
 $source = Join-Path $output 'qtbase'
 $build = Join-Path $output 'build'

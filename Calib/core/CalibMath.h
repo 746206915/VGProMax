@@ -83,7 +83,6 @@ inline Mat3 rodrigues(Vec3 w) {
 }
 
 bool solveSymmetric(const double* matrix, const double* rhs, int count, double* result);
-bool invertSymmetric(const double* matrix, int count, double* inverse);
 bool solveLeastSquares(const std::vector<double>& matrix, const std::vector<double>& rhs,
                        int rowCount, int columnCount, double* result);
 struct LmOptions {

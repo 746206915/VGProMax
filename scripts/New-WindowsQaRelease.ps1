@@ -10,12 +10,13 @@ param(
     [ValidatePattern('^v[0-9]+$')][string]$PlatformToolset = 'v145',
     [string]$CudaToolkitRoot = (Join-Path $env:ProgramW6432 'NVIDIA GPU Computing Toolkit\CUDA\v13.5'),
     [string]$DependenciesRoot = $env:VGProMax_DEPS,
-    [string]$QtPresentRuntime
+    [string]$QtPresentRuntime,
+    [string]$BallDetectionDirectory
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'Run the packager in 64-bit PowerShell.' }
-if (-not $DependenciesRoot) { $DependenciesRoot = Join-Path $env:LOCALAPPDATA 'VGProMax\external' }
+if (-not $DependenciesRoot) { $DependenciesRoot = Join-Path $PSScriptRoot '..\external' }
 
 function Get-Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 
@@ -48,13 +49,23 @@ function New-QtPresentFileSbom([string]$PackageName, [object[]]$Files) {
 }
 
 $build = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
+if (-not $BallDetectionDirectory) {
+    $BallDetectionDirectory = if ($build -match '^(?<BinaryRoot>.+\\bin)\\VGProMax\\(?<OutputSuffix>.+)$') {
+        Join-Path $Matches.BinaryRoot (Join-Path 'BallDetection' $Matches.OutputSuffix)
+    } else {
+        $build
+    }
+}
+$ballDetectionBuild = (Resolve-Path -LiteralPath $BallDetectionDirectory).ProviderPath
 $qtBin = (Resolve-Path -LiteralPath $QtToolsPath).ProviderPath
 $qtRoot = Split-Path -Parent $qtBin
 $redist = (Resolve-Path -LiteralPath $VCRedistRoot).ProviderPath
 $crt = Join-Path $redist ("x64\Microsoft.VC{0}.CRT" -f $PlatformToolset.Substring(1))
 $dumpbin = (Get-Item -LiteralPath $DumpbinPath).FullName
 $repo = Split-Path -Parent $PSScriptRoot
-$releaseRoot = (Resolve-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'VGProMax\releases')).ProviderPath
+$releaseRoot = Join-Path $repo 'releases'
+$null = New-Item -ItemType Directory -Force -Path $releaseRoot
+$releaseRoot = (Resolve-Path -LiteralPath $releaseRoot).ProviderPath
 $output = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)).TrimEnd('\')
 if (-not $output.StartsWith("$releaseRoot\", [StringComparison]::OrdinalIgnoreCase) -or
     (Test-Path -LiteralPath $output)) {
@@ -95,7 +106,7 @@ if ($QtPresentRuntime) {
     $expectedQtRuntimeHashes['platforms\qwindows.dll'] = Get-Sha256 (Join-Path $qtRoot 'plugins\platforms\qwindows.dll')
 }
 
-$productFiles = 'VGProMax.exe', 'FDKRecon.dll', 'IterativeRecon.dll', 'VolumeSlice.dll'
+$productFiles = 'VGProMax.exe', 'FDKRecon.dll', 'VolumeSlice.dll', 'BallDetection.dll', 'opencv_world4120.dll'
 $calibrationDll = Join-Path $build 'Calib.dll'
 if (Test-Path -LiteralPath $calibrationDll -PathType Leaf) {
     $productFiles += 'Calib.dll'
@@ -105,6 +116,8 @@ $payload = Join-Path $output 'VGProMax'
 $audit = Join-Path $output 'audit'
 $inputs = @{}
 foreach ($name in $productFiles) { $inputs[$name] = Join-Path $build $name }
+$inputs['BallDetection.dll'] = Join-Path $ballDetectionBuild 'BallDetection.dll'
+$inputs['opencv_world4120.dll'] = Join-Path $ballDetectionBuild 'opencv_world4120.dll'
 $fdkDependencies = @(& $dumpbin /nologo /dependents $inputs['FDKRecon.dll'])
 if ($LASTEXITCODE -ne 0) { throw "Could not inspect FDK imports with '$dumpbin'." }
 if ($fdkDependencies -match '^\s+cufft64_12\.dll\s*$') {
@@ -299,6 +312,10 @@ $imports = @(foreach ($file in $files | Where-Object Extension -In '.exe', '.dll
         } else { continue }
         if ($dependency -ieq 'Qt6Network.dll') {
             throw "Forbidden Qt network dependency: '$relative' -> '$dependency' ($dependencyKind)."
+        }
+        if ($dependency -like 'opencv*.dll' -and $relative -in $productFiles -and
+            $relative -ine 'BallDetection.dll' -and $relative -notlike 'opencv*.dll') {
+            throw "OpenCV must be imported through BallDetection.dll: '$relative' -> '$dependency' ($dependencyKind)."
         }
         $resolution = if ($dependency -in $localDlls) { 'app-local' }
             elseif ($dependency -match '^(api|ext)-ms-win-.*\.dll$') { 'Windows API set' }

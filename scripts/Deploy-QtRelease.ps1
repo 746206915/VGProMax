@@ -81,10 +81,6 @@ $fdkDll = Join-Path $out 'FDKRecon.dll'
 if (-not (Test-Path -LiteralPath $fdkDll -PathType Leaf)) {
     throw "The application deployment directory is missing its FDK dependency: '$fdkDll'."
 }
-$iterativeDll = Join-Path $out 'IterativeRecon.dll'
-if (-not (Test-Path -LiteralPath $iterativeDll -PathType Leaf)) {
-    throw "The application deployment directory is missing its iterative reconstruction dependency: '$iterativeDll'."
-}
 $dumpbin = Resolve-Dumpbin
 $fdkDependencies = @(& $dumpbin /nologo /dependents $fdkDll)
 if ($LASTEXITCODE -ne 0) { throw "Could not inspect FDK imports with '$dumpbin'." }

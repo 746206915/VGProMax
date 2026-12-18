@@ -10,7 +10,6 @@
 namespace calib {
 
 struct Sample {
-    uint32_t frame=0;
     uint32_t frameIndex=0;
     uint32_t ball=0;
     double u=0.0;
@@ -20,7 +19,10 @@ struct Sample {
 struct Problem {
     CalibConfig config{};
     uint32_t ballCount=2;
-    std::array<Vec3,2> phantom{};
+    std::vector<Vec3> phantom = std::vector<Vec3>(2);
+    bool distanceBased=false;
+    double distanceRmsMm=0.0;
+    double distanceMaxAbsMm=0.0;
     std::vector<double> angles;
     std::vector<Sample> samples;
 };
@@ -48,6 +50,8 @@ struct FitResult {
     int shapeMirror=1;
 };
 
+enum class ProblemBuildError { None, InvalidArgument, NotEnoughSamples };
+
 struct GeometryResult {
     double SDD=0.0;
     double SOD=0.0;
@@ -59,15 +63,22 @@ struct GeometryResult {
 };
 
 bool buildProblem(const CalibConfig& config,const CalibCenterSample* samples,size_t sampleCount,
-                  Problem& out,std::string& error);
+                  Problem& out,std::string& error,
+                  ProblemBuildError* status=nullptr);
 bool buildTwoBallShape(Problem& problem,double distanceMm,std::string& error);
+bool buildMultiProblem(const CalibConfig& config,uint32_t ballCount,
+                       const CalibCenterSample* samples,size_t sampleCount,
+                       Problem& out,std::string& error,
+                       ProblemBuildError* status=nullptr);
+bool buildMultiShape(Problem& problem,const CalibTargetPoint* targets,std::string& error);
+bool buildDistanceShape(Problem& problem,const double* distances,double toleranceMm,std::string& error);
 bool estimateInitialGeometry(const Problem& problem,InitialEstimate& out,std::string& error);
 Unpacked unpack(const double* parameters);
-Vec3 projectWorldPoint(const Problem& problem,Vec3 worldPoint,double& depth);
 void residuals(const Problem& problem,const double* parameters,double* outResiduals);
 ResidualFunction makeResidual(const Problem& problem);
 bool fitGeometry(const Problem& problem,const InitialEstimate& initial,int startCount,FitResult& out,std::string& error);
-bool convertToReconGeometry(const Problem& problem,const FitResult& fit,GeometryResult& out,std::string& error);
+bool convertToReconGeometry(const FitResult& fit,GeometryResult& out,std::string& error);
 void calculateQuality(const Problem& problem,const FitResult& fit,CalibResult& out);
+void calculateMultiQuality(const Problem& problem,const FitResult& fit,CalibMultiResult& out);
 
 } // namespace calib

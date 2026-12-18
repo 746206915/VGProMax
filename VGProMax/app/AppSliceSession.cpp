@@ -123,7 +123,6 @@ AppSliceSession& AppSliceSession::operator=(AppSliceSession&& other) noexcept {
 
 void AppSliceSession::clear() noexcept {
     if (handle_) Slice_Destroy(std::exchange(handle_, nullptr));
-    cudaVolume_.reset();
     sharedHostData_ = nullptr;
     QByteArray{}.swap(bytes_);
     hostInfo_ = {};
@@ -133,7 +132,6 @@ void AppSliceSession::clear() noexcept {
 
 void AppSliceSession::swap(AppSliceSession& other) noexcept {
     bytes_.swap(other.bytes_);
-    std::swap(cudaVolume_, other.cudaVolume_);
     std::swap(sharedHostData_, other.sharedHostData_);
     std::swap(handle_, other.handle_);
     std::swap(hostInfo_, other.hostInfo_);
@@ -215,7 +213,7 @@ void AppSliceSession::switchBackend(SliceBackend next, SliceStatus reason) const
     qCInfo(sliceBackendLog).noquote() << "Host slice backend fallback" << detail;
 }
 
-bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
+bool AppSliceSession::install(CudaVolumeRef volume, QString* error) {
     const auto* source = volume.view();
     if (!source || !source->deviceAddress || !source->context || source->deviceOrdinal < 0 ||
         (source->scalarType != vg::imaging::ScalarType::Float32 &&
@@ -230,9 +228,7 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
             return Fail(error, QStringLiteral("Invalid or overflowing CUDA volume dimensions."));
         required *= size;
     }
-    if (source->byteLength != required ||
-        source->deviceAddress > (std::numeric_limits<std::uintptr_t>::max)() ||
-        source->deviceAddress % scalarBytes != 0)
+    if (source->byteLength != required || source->deviceAddress % scalarBytes != 0)
         return Fail(error, QStringLiteral("Invalid CUDA volume byte range."));
 
     SliceCreateInfo info{};
@@ -261,7 +257,6 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
                                source->byteLength, source->deviceOrdinal};
     info.source.cuda = &cuda;
     AppSliceSession candidate;
-    candidate.cudaVolume_ = volume;
     candidate.backend_ = SLICE_BACKEND_CUDA;
     const SliceStatus status = Slice_Create(SLICE_BACKEND_CUDA, &info, &candidate.handle_);
     if (status != SLICE_STATUS_OK)
@@ -273,7 +268,7 @@ bool AppSliceSession::install(const CudaVolume& volume, QString* error) {
     return true;
 }
 
-bool AppSliceSession::installSharedHost(const CudaVolume& volume, QString* error) {
+bool AppSliceSession::installSharedHost(CudaVolumeRef volume, QString* error) {
     const auto* source = volume.view();
     if (!source || !source->systemMemory || !source->hostAddress || !source->sharedStorage ||
         source->deviceOrdinal < 0 ||
@@ -289,8 +284,7 @@ bool AppSliceSession::installSharedHost(const CudaVolume& volume, QString* error
             return Fail(error, QStringLiteral("Invalid or overflowing shared volume dimensions."));
         required *= size;
     }
-    if (source->byteLength != required || source->hostAddress > (std::numeric_limits<std::uintptr_t>::max)() ||
-        source->hostAddress % scalarBytes != 0)
+    if (source->byteLength != required || source->hostAddress % scalarBytes != 0)
         return Fail(error, QStringLiteral("Invalid shared system-memory volume byte range."));
 
     SliceCreateInfo info{};
@@ -307,7 +301,6 @@ bool AppSliceSession::installSharedHost(const CudaVolume& volume, QString* error
         return Fail(error, QStringLiteral("Invalid or out-of-range shared volume geometry."));
 
     AppSliceSession candidate;
-    candidate.cudaVolume_ = volume;
     candidate.sharedHostData_ = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(source->hostAddress));
     candidate.hostInfo_ = info;
     candidate.hostInfo_.source.host = {candidate.sharedHostData_, source->byteLength};

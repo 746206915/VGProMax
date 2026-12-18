@@ -20,7 +20,7 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
                               const MainWindowInspectorBundle& panels) {
     workspace.splitter->addWidget(panels.inspector);
     workspace.splitter->setStretchFactor(0, 1);
-    workspace.splitter->setSizes({1180, 320});
+    workspace.splitter->setSizes({1100, 400});
     auto* workspacePage = new QWidget;
     workspacePage->setProperty("vgFluentRole", QStringLiteral("page"));
     auto* workspaceLayout = new QVBoxLayout(workspacePage);
@@ -28,6 +28,7 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
     workspaceLayout->setSpacing(0);
     workspaceLayout->addWidget(workspace.splitter);
     shell.workspacePages->addWidget(workspacePage);
+    panels.calibPage->setProperty("vgFluentRole", QStringLiteral("page"));
     shell.workspacePages->addWidget(panels.calibPage);
     window.setCentralWidget(shell.central);
 
@@ -42,6 +43,8 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
                           panels.mpr.sliceRotationAngles[1], panels.mpr.sliceRotationAngles[2],
                           panels.mpr.applySliceAngles, panels.mpr.rotateVolume, panels.mpr.bodyAngles[0],
                           panels.mpr.bodyAngles[1], panels.mpr.bodyAngles[2],
+                          panels.mpr.outputPoseOffsets[0], panels.mpr.outputPoseOffsets[1],
+                          panels.mpr.outputPoseOffsets[2],
                           panels.mpr.bodyRoiCounts[0], panels.mpr.bodyRoiCounts[1], panels.mpr.bodyRoiCounts[2],
                           panels.mpr.applyBody, panels.mpr.centerSliders[0], panels.mpr.centers[0],
                           panels.mpr.centerSliders[1], panels.mpr.centers[1], panels.mpr.centerSliders[2],
