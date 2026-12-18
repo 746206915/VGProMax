@@ -116,6 +116,7 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     result.side = new QStackedWidget;
     result.side->setObjectName(QStringLiteral("workspaceInspectorPages"));
     result.mpr.inspectorPages = result.side;
+    result.mpr.rotationModes = new QButtonGroup(result.side);
     inspectorLayout->addWidget(result.side, 1);
 
     auto* sliceParams = fluentRole(new QWidget, "page");
