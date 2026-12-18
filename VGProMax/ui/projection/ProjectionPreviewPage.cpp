@@ -166,7 +166,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
         return false;
     }
 
-    projection_ = std::move(projection);
+    projection_ = projection;
     const auto depth = projection_->depth();
     {
         const QSignalBlocker blocker(frame_);
@@ -194,7 +194,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
 }
 
 void ProjectionPreviewPage::releaseProjection() {
-    projection_.reset();
+    projection_ = nullptr;
     {
         const QSignalBlocker frameBlocker(frame_);
         frame_->setRange(1, 1);

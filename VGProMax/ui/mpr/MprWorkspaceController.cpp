@@ -66,6 +66,26 @@ QPointF displayDirection(const mpr::planner::MprRaster& raster, mprInput::Vec2 d
     return {direction.x / raster.width, -direction.y / raster.height};
 }
 
+std::array<mprInput::Vec3, 3> centerOffsetAxes(const mprInput::VolumeGrid& grid) {
+    return grid.axes;
+}
+
+std::array<double, 3> localComponents(mprInput::Vec3 world,
+        const std::array<mprInput::Vec3, 3>& axes) {
+    return {mprInput::Dot(world, axes[0]), mprInput::Dot(world, axes[1]),
+            mprInput::Dot(world, axes[2])};
+}
+
+mprInput::Vec3 worldVector(const std::array<double, 3>& local,
+        const std::array<mprInput::Vec3, 3>& axes) {
+    return axes[0] * local[0] + axes[1] * local[1] + axes[2] * local[2];
+}
+
+double centerSliderExtent(const mprInput::VolumeGrid& grid, std::size_t axis) {
+    return axis < grid.sizeXYZ.size()
+        ? 0.5 * (grid.sizeXYZ[axis] - 1) * grid.spacingMm[axis] : 0.0;
+}
+
 } // namespace
 
 MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& footer, QTabWidget& tabs,
@@ -76,10 +96,6 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
       reconPanel_(reconPanel), volume3DCanvas_(volume3DCanvas), grayWindow_(grayWindow),
       currentGeometry_(std::move(currentGeometry)), canEdit_(std::move(canEdit)),
       defaultSaveDirectory_(std::move(defaultSaveDirectory)) {
-    if (volume3DCanvas_)
-        volume3DCanvas_->setMprGestureHandler([this](const auto& gesture) {
-            return applyVolume3DGesture(gesture.rotation, gesture.rotationDelta, gesture.translationMm);
-        });
     view_.orientation.setMode(mprInput::Mode::RotateCrosshair);
     crosshairView_.orientation.setMode(mprInput::Mode::RotateCrosshair);
     bodyView_.orientation.setMode(mprInput::Mode::RotateVolume);
@@ -185,39 +201,12 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
 
 MprWorkspaceController::~MprWorkspaceController() {
     endDrag();
-    if (volume3DCanvas_) volume3DCanvas_->setMprGestureHandler({});
     reconPanel_.setOutputPosePreview({});
     for (auto* canvas : views_.canvases) {
         canvas->removeEventFilter(this);
         canvas->setRightDragHandler({});
         canvas->setCenterDragHandler({});
     }
-}
-
-bool MprWorkspaceController::applyVolume3DGesture(bool rotation,
-        mpr::interaction::detail::Rotation rotationDelta, Vec3 translationMm) {
-    if (!volume3DCanvas_)
-        return false;
-    if (view_.orientation.mode() != mprInput::Mode::RotateVolume)
-        return true;
-    if (!canEdit_() || !view_.pivot || !sliceSession_.hasVolume()) return false;
-    const auto geometry = currentGeometry_();
-    if (!geometry) return false;
-    endDrag();
-    if (rotation) {
-        auto candidate = view_.orientation;
-        candidate.setMode(mprInput::Mode::RotateVolume);
-        candidate.setObjectRotation(rotationDelta * candidate.objectRotation());
-        return applyOrientation(candidate, 0);
-    }
-    if (!mprInput::detail::finite(translationMm)) return false;
-    const auto deltaSquared = mprInput::Dot(translationMm, translationMm);
-    if (!(deltaSquared > 1e-24) || !std::isfinite(deltaSquared)) return false;
-    const auto shift = view_.orientation.translateSourceShift(view_.sourceShift, translationMm);
-    const bool committed = commitMpr(*geometry, view_.orientation, *view_.pivot, shift, view_.locatorOffset,
-        view_.centers, allMprViews, true, BodyEdit::Translate, true);
-    if (committed) syncOffsetFields();
-    return committed;
 }
 
 QColor mprPlaneColor(mprInput::Plane plane) {
@@ -391,20 +380,7 @@ void MprWorkspaceController::refreshReconstructionRoi() {
     namespace roi = vg::reconstruction_roi;
     const auto geometry = currentGeometry_();
     const bool bodyMode = view_.orientation.mode() == mprInput::Mode::RotateVolume;
-    const bool hasReconstruction = bodyMode && geometry && view_.pivot && view_.reconstructedGridRotation;
-    std::optional<roi::VolumePose> anatomyPose;
-    if (bodyMode && geometry) {
-        auto anatomyGrid = mprGrid(*geometry);
-        if (view_.pivot) {
-            anatomyGrid.center = mprBodyCenter(*geometry, view_.orientation, *view_.pivot, view_.sourceShift);
-            for (auto& axis : anatomyGrid.axes) axis = view_.orientation.objectRotation().apply(axis);
-        }
-        const roi::VolumePose candidate{anatomyGrid.center, anatomyGrid.axes, std::array<double, 3>{
-            0.5 * anatomyGrid.sizeXYZ[0] * anatomyGrid.spacingMm[0],
-            0.5 * anatomyGrid.sizeXYZ[1] * anatomyGrid.spacingMm[1],
-            0.5 * anatomyGrid.sizeXYZ[2] * anatomyGrid.spacingMm[2]}};
-        if (roi::validPose(candidate)) anatomyPose = candidate;
-    }
+    const bool hasReconstruction = geometry && view_.pivot && bodyView_.reconstructedGridRotation;
     views_.showReconstructionRoi->setVisible(hasReconstruction && tabs_.currentWidget() == views_.page);
     for (auto* count : inputs_.bodyRoiCounts) count->setVisible(bodyMode);
     const bool visible = hasReconstruction && views_.showReconstructionRoi->isChecked();
@@ -420,11 +396,12 @@ void MprWorkspaceController::refreshReconstructionRoi() {
                                                  : std::array<double, 2>{};
             views_.canvases[index]->setReferenceFrameSizeMm(frameSize[0], frameSize[1]);
         }
-        if (volume3DCanvas_) volume3DCanvas_->setDisplayGeometry(anatomyPose, std::nullopt, false);
+        if (volume3DCanvas_) volume3DCanvas_->setReconstructionRoi(std::nullopt, false);
         return;
     }
 
-    const auto outputGrid = view_.fixedRoiGrid.value_or(mprGrid(*geometry));
+    const auto outputGrid = bodyView_.reconstructedGridRotation && bodyView_.fixedRoiGrid
+        ? *bodyView_.fixedRoiGrid : view_.fixedRoiGrid.value_or(mprGrid(*geometry));
     unsigned geometryFailureMask = 0;
     const bool validGridAxes = roi::validPose({outputGrid.center, outputGrid.axes});
     if (!validGridAxes) geometryFailureMask |= 1u;
@@ -459,15 +436,15 @@ void MprWorkspaceController::refreshReconstructionRoi() {
         productLog::event(productLog::Level::Error, "error.roi.geometry.update", geometryFailureMask);
     view_.roiGeometryFailureLogged = !validGeometry;
     if (volume3DCanvas_) {
-        volume3DCanvas_->setDisplayGeometry(anatomyPose, validGeometry ? std::optional<roi::VolumePose>{pose}
-                                                                       : std::nullopt,
-                                            validGeometry && visible);
+        volume3DCanvas_->setReconstructionRoi(validGeometry ? std::optional<roi::VolumePose>{pose}
+                                                              : std::nullopt,
+                                               validGeometry && visible);
     }
     for (std::size_t index = 0; index < views_.canvases.size(); ++index) {
         const auto& raster = view_.rasters[index];
         const auto reference = view_.orientation.frame(mprInput::Planes[index]).reference;
         const auto frameSize = view_.displayFrameSizesMm[index];
-        const auto frameCenter = view_.displayFrameInitialized[index]
+        const auto frameCenter = bodyMode && view_.displayFrameInitialized[index]
             ? view_.displayFrameCenters[index] : view_.centers[index];
         const auto outline = validGeometry && visible ? roi::makeSliceOutline(outputGrid, {
             frameCenter - outputGrid.center, reference.u, reference.v, raster.width, raster.height,
@@ -495,8 +472,13 @@ void MprWorkspaceController::showSlices(Slices& slices, bool resetFit) {
         canvas->setProperty("mprDisplayFrameHeightMm", frameSize[1]);
         refreshCrosshairOverlay(index);
     }
-    inputs_.sliceIndexLabel->setText(QStringLiteral("交点 XYZ = (%1, %2, %3) mm")
-        .arg(view_.pivot->x, 0, 'f', 2).arg(view_.pivot->y, 0, 'f', 2).arg(view_.pivot->z, 0, 'f', 2));
+    if (const auto geometry = currentGeometry_(); geometry && view_.pivot) {
+        const auto grid = mprGrid(*geometry);
+        const auto intersectionOffset = localComponents(view_.locatorOffset, grid.axes);
+        inputs_.sliceIndexLabel->setText(QStringLiteral("交点中心偏移 XYZ = (%1, %2, %3) mm")
+            .arg(intersectionOffset[0], 0, 'f', 2).arg(intersectionOffset[1], 0, 'f', 2)
+            .arg(intersectionOffset[2], 0, 'f', 2));
+    }
     const float spacing = slices.rasters[0].spacing;
     inputs_.outputSpacing->setText(spacing == slices.rasters[1].spacing && spacing == slices.rasters[2].spacing
         ? QStringLiteral("输出像素间距 %1 mm").arg(spacing, 0, 'g', 6)
@@ -590,8 +572,10 @@ bool MprWorkspaceController::commitMpr(const app::VolumeGeometry& geometry, cons
     view_.centers = imageCenters;
     if (bodyEdit == BodyEdit::Translate) {
         const auto center = xyz(mprBodyCenter(geometry, orientation, pivot, sourceShift) - mprVector(geometry.centerMm));
+        const auto axes = centerOffsetAxes(mprGrid(geometry));
+        const auto localCenter = localComponents(mprVector(center), axes);
         for (std::size_t axis = 0; axis < inputs_.centers.size(); ++axis)
-            writeNumber(inputs_.centers[axis], center[axis]);
+            writeNumber(inputs_.centers[axis], localCenter[axis]);
     }
     if (orientation.mode() == mprInput::Mode::RotateVolume && !preserveRasterSpacing) {
         const auto bodyCenter = mprBodyCenter(geometry, orientation, pivot, sourceShift);
@@ -825,12 +809,15 @@ void MprWorkspaceController::syncOffsetFields(bool discardDrafts, std::optional<
     } else {
         bodyCenterDrafts_ = view_.centerDrafts;
     }
-    inputs_.centerTitle->setText(body ? QStringLiteral("体中心偏移（mm）")
-                                      : QStringLiteral("交点中心偏移（mm，不含层位）"));
-    inputs_.centerTitle->setToolTip(body ? QStringLiteral("当前体中心相对原体中心的世界 XYZ 位移。编辑后立即同步到重建参数。")
-                                       : QStringLiteral("三条滑块和数值框共同定位切片交点的世界 XYZ 偏移。"));
+    inputs_.centerTitle->setText(body ? QStringLiteral("体中心局部偏移（mm）")
+                                      : QStringLiteral("交点局部偏移（mm，不含层位）"));
+    inputs_.centerTitle->setToolTip(body ? QStringLiteral("当前体中心相对重建网格中心的局部 XYZ 偏移。编辑后立即同步到重建参数。")
+                                       : QStringLiteral("三条滑块和数值框沿体素网格局部 XYZ 轴定位切片交点。"));
     const auto geometry = currentGeometry_();
-    const auto values = xyz(body && geometry && view_.pivot ? bodyOffset(*geometry) : view_.locatorOffset);
+    const auto values = geometry
+        ? localComponents(body && view_.pivot ? bodyOffset(*geometry) : view_.locatorOffset,
+                          centerOffsetAxes(mprGrid(*geometry)))
+        : std::array<double, 3>{};
     for (std::size_t index = 0; index < inputs_.centers.size(); ++index) {
         auto* field = inputs_.centers[index];
         field->setAccessibleName(QStringLiteral("%1 %2 偏移（mm）")
@@ -847,16 +834,12 @@ void MprWorkspaceController::syncCenterSliders() {
     const auto geometry = currentGeometry_();
     if (!geometry) return;
     const auto grid = mprGrid(*geometry);
-    const auto offset = view_.orientation.mode() == mprInput::Mode::RotateVolume
-        ? bodyOffset(*geometry) : view_.locatorOffset;
-    const std::array components{Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
-    const std::array values{offset.x, offset.y, offset.z};
+    const bool body = view_.orientation.mode() == mprInput::Mode::RotateVolume;
+    const auto offset = body ? bodyOffset(*geometry) : view_.locatorOffset;
+    const auto axes = centerOffsetAxes(grid);
+    const auto values = localComponents(offset, axes);
     for (std::size_t axis = 0; axis < inputs_.centerSliders.size(); ++axis) {
-        double extent = 0.0;
-        for (std::size_t volumeAxis = 0; volumeAxis < grid.sizeXYZ.size(); ++volumeAxis) {
-            extent += std::abs(mprInput::Dot(grid.axes[volumeAxis], components[axis])) *
-                0.5 * (grid.sizeXYZ[volumeAxis] - 1) * grid.spacingMm[volumeAxis];
-        }
+        const double extent = centerSliderExtent(grid, axis);
         auto* slider = inputs_.centerSliders[axis];
         const QSignalBlocker blocker(slider);
         slider->setRange(0, 1000);
@@ -870,19 +853,16 @@ void MprWorkspaceController::setCenterFromSlider(std::size_t axis, int position)
     const auto geometry = currentGeometry_();
     if (!geometry || !canEdit_()) return;
     const auto grid = mprGrid(*geometry);
-    const std::array components{Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}};
-    double extent = 0.0;
-    for (std::size_t volumeAxis = 0; volumeAxis < grid.sizeXYZ.size(); ++volumeAxis) {
-        extent += std::abs(mprInput::Dot(grid.axes[volumeAxis], components[axis])) *
-            0.5 * (grid.sizeXYZ[volumeAxis] - 1) * grid.spacingMm[volumeAxis];
-    }
+    const double extent = centerSliderExtent(grid, axis);
     const double value = (static_cast<double>(position) / 1000.0 * 2.0 - 1.0) * extent;
+    const auto axes = centerOffsetAxes(grid);
     if (view_.orientation.mode() == mprInput::Mode::RotateVolume) {
         if (!view_.pivot) return;
-        auto offset = xyz(bodyOffset(*geometry));
-        const auto previous = mprVector(offset);
+        auto offset = localComponents(bodyOffset(*geometry), axes);
+        const auto previous = worldVector(offset, axes);
         offset[axis] = value;
-        const auto delta = mprVector(offset) - previous;
+        const auto next = worldVector(offset, axes);
+        const auto delta = next - previous;
         if (mprInput::Dot(delta, delta) == 0.0 || commitMpr(*geometry, view_.orientation, *view_.pivot,
             view_.orientation.translateSourceShift(view_.sourceShift, delta), view_.locatorOffset,
             view_.centers, allMprViews, true, BodyEdit::Translate)) {
@@ -890,9 +870,9 @@ void MprWorkspaceController::setCenterFromSlider(std::size_t axis, int position)
         }
         return;
     }
-    auto offset = xyz(view_.locatorOffset);
+    auto offset = localComponents(view_.locatorOffset, axes);
     offset[axis] = value;
-    if (moveLocator(*geometry, mprVector(offset), view_.layer)) syncOffsetFields(true);
+    if (moveLocator(*geometry, worldVector(offset, axes), view_.layer)) syncOffsetFields(true);
 }
 
 void MprWorkspaceController::syncBodyAngles(const Orientation& orientation, bool discardDrafts) {
@@ -938,7 +918,25 @@ void MprWorkspaceController::syncBodyRoiGrid() {
         const QSignalBlocker blocker(inputs_.bodyRoiCounts[axis]);
         inputs_.bodyRoiCounts[axis]->setValue(static_cast<int>(counts[axis]));
     }
-    if (!bodyView_.fixedRoiGrid || !bodyView_.reconstructedGridRotation) return;
+    if (!bodyView_.fixedRoiGrid || !bodyView_.reconstructedGridRotation || !crosshairView_.fixedRoiGrid) return;
+    const auto spacing = reconPanel_.outputGridSpacing();
+    bodyView_.fixedRoiGrid->sizeXYZ = counts;
+    bodyView_.fixedRoiGrid->spacingMm = spacing;
+    crosshairView_.fixedRoiGrid->sizeXYZ = counts;
+    crosshairView_.fixedRoiGrid->spacingMm = spacing;
+    initializeDisplayFrameSizes(bodyView_);
+    initializeDisplayFrameSizes(crosshairView_);
+    if (view_.orientation.mode() == mprInput::Mode::RotateVolume) {
+        view_.fixedRoiGrid = bodyView_.fixedRoiGrid;
+        view_.displayFrameSizesMm = bodyView_.displayFrameSizesMm;
+        view_.displayFrameCenters = bodyView_.displayFrameCenters;
+        view_.displayFrameInitialized = bodyView_.displayFrameInitialized;
+    } else {
+        view_.fixedRoiGrid = crosshairView_.fixedRoiGrid;
+        view_.displayFrameSizesMm = crosshairView_.displayFrameSizesMm;
+        view_.displayFrameCenters = crosshairView_.displayFrameCenters;
+        view_.displayFrameInitialized = crosshairView_.displayFrameInitialized;
+    }
     refreshReconstructionRoi();
 }
 
@@ -962,14 +960,16 @@ void MprWorkspaceController::changeCenter(std::size_t index, double value) {
     const auto geometry = currentGeometry_();
     if (geometry && view_.pivot && canEdit_()) {
         if (view_.orientation.mode() == mprInput::Mode::RotateCrosshair) {
-            auto offset = xyz(view_.locatorOffset);
+            const auto axes = centerOffsetAxes(mprGrid(*geometry));
+            auto offset = localComponents(view_.locatorOffset, axes);
             offset[index] = value;
-            moveLocator(*geometry, mprVector(offset), view_.layer);
+            moveLocator(*geometry, worldVector(offset, axes), view_.layer);
         } else {
-            auto offset = xyz(bodyOffset(*geometry));
-            const auto previous = mprVector(offset);
+            const auto axes = centerOffsetAxes(mprGrid(*geometry));
+            auto offset = localComponents(bodyOffset(*geometry), axes);
+            const auto previous = worldVector(offset, axes);
             offset[index] = value;
-            const auto delta = mprVector(offset) - previous;
+            const auto delta = worldVector(offset, axes) - previous;
             if (mprInput::Dot(delta, delta) != 0.0)
                 commitMpr(*geometry, view_.orientation, *view_.pivot,
                     view_.orientation.translateSourceShift(view_.sourceShift, delta), view_.locatorOffset,

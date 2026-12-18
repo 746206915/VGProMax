@@ -46,7 +46,8 @@ Geometry::Geometry(const ReconParam& p,bool enableParkerWeighting){
     for(float x:values)if(!std::isfinite(x))throw std::invalid_argument("non-finite parameter");
     if(p.ImageWidth<2||p.ImageHeight<2||p.ImageWidth!=p.ImageFullWidth||p.ImageHeight!=p.ImageFullHeight)
         throw std::invalid_argument("full detector dimensions required; projection ROI is unsupported");
-    if(!p.ImageQuantity||!p.Rxn||!p.Ryn||!p.Rzn||p.RotateDirection<0||p.RotateDirection>1||p.DataType<0||p.DataType>2)
+    if(!p.ImageQuantity||!p.Rxn||!p.Ryn||!p.Rzn||p.RotateDirection<0||p.RotateDirection>1||
+       (p.DataType != RECON_DATA_FLOAT32 && p.DataType != RECON_DATA_UINT16))
         throw std::invalid_argument("invalid count, rotation direction or output type");
     if(!(p.SDD>p.SOD&&p.SOD>0&&p.PxSize>0&&p.PySize>0&&p.AngleExtent>0&&p.RxStep>0&&p.RyStep>0&&p.RzStep>0))
         throw std::invalid_argument("distances, angle extent and voxel/pixel steps must be positive; SDD > SOD");

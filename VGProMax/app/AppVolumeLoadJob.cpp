@@ -45,7 +45,7 @@ bool AgreesWithProbe(const RawVolumeData& volume, const RawVolumeMetadata& metad
 static_assert(std::is_nothrow_move_assignable_v<RawVolumeData>);
 
 #ifdef Q_OS_WIN
-struct ReadOnlyRawMapping {
+struct ReadOnlyRawMapping final : AppProjectionInput::Mapping {
     HANDLE file = INVALID_HANDLE_VALUE;
     void* base = nullptr;
 
@@ -124,7 +124,7 @@ struct AppVolumeLoadJob::State {
     Snapshot view;
     Token lastToken = 0;
     RawVolumeData result;
-    AppProjectionInput::Ptr projectionResult;
+    AppProjectionInput::Owner projectionResult;
     std::jthread worker;
 
     void stopAndJoin() noexcept {
@@ -167,11 +167,11 @@ struct AppVolumeLoadJob::State {
         RawVolumeReadControl control;
         control.isCancelled = [stop]() noexcept { return stop.stop_requested(); };
 #ifdef Q_OS_WIN
-        std::shared_ptr<ReadOnlyRawMapping> mapping;
+        std::unique_ptr<ReadOnlyRawMapping> mapping;
         if (request.target == Target::Projection && !tiff && layout.type == RawScalarType::UInt16 &&
             std::endian::native == std::endian::little && !layout.sourceBigEndian && !layout.frameOffset &&
             layout.headerOffset % alignof(std::uint16_t) == 0) {
-            mapping = std::make_shared<ReadOnlyRawMapping>();
+            mapping = std::make_unique<ReadOnlyRawMapping>();
             if (!mapping->open(request.path, error)) {
                 finishWithoutVolume(stop, RawVolumeReadStatus::Error, std::move(error));
                 return;
@@ -242,7 +242,7 @@ struct AppVolumeLoadJob::State {
             geometry.spacingX = request.spacingX;
             geometry.spacingY = request.spacingY;
             geometry.spacingZ = request.spacingZ;
-            auto prepared = AppProjectionInput::Ptr(new AppProjectionInput(std::move(geometry), std::move(mapping),
+            auto prepared = AppProjectionInput::Owner(new AppProjectionInput(std::move(geometry), std::move(mapping),
                                                                             mapped, {low, high}));
             std::lock_guard lock(mutex);
             if (stop.stop_requested()) {
@@ -287,7 +287,7 @@ struct AppVolumeLoadJob::State {
         volume.spacingY = request.spacingY;
         volume.spacingZ = request.spacingZ;
 
-        AppProjectionInput::Ptr projection;
+        AppProjectionInput::Owner projection;
         if (request.target == Target::Projection) {
             projection = AppProjectionInput::fromOwned(std::move(volume), &error);
             if (!projection) {
@@ -392,7 +392,7 @@ bool AppVolumeLoadJob::takeResult(Token token, RawVolumeData* emptyDestination, 
     return true;
 }
 
-bool AppVolumeLoadJob::takeProjectionResult(Token token, AppProjectionInput::Ptr* emptyDestination,
+bool AppVolumeLoadJob::takeProjectionResult(Token token, AppProjectionInput::Owner* emptyDestination,
                                            QString* error) {
     if (!emptyDestination || *emptyDestination)
         return Fail(error, QStringLiteral("A loaded projection requires an empty destination."));

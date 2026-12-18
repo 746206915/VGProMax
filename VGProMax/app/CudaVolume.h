@@ -12,6 +12,13 @@ class ReconTask;
 
 namespace vg::app {
 
+// A single owner destroys a resource after every GPU/CPU borrower has stopped.
+// This base only erases its concrete CUDA/Vulkan cleanup type; it never counts
+// or shares ownership.
+struct VolumeResource {
+    virtual ~VolumeResource() = default;
+};
+
 struct VolumeGeometry {
     std::array<std::uint32_t, 3> sizeXYZ{};
     std::array<double, 3> spacingMm{};
@@ -32,7 +39,7 @@ struct CudaVolumeView {
     int deviceOrdinal = -1;
     bool systemMemory = false;
     void* context = nullptr; // The actual allocation's borrowed CUcontext.
-    std::shared_ptr<void> sharedStorage;
+    VolumeResource* sharedStorage = nullptr; // Borrowed from the owning resident volume.
 };
 
 struct SharedVolumeOutput {
@@ -48,28 +55,50 @@ struct SharedVolumeOutput {
     bool systemMemory = false;
     std::function<bool()> waitWritable;
     std::function<bool()> signalReady;
-    std::shared_ptr<void> owner;
+    std::unique_ptr<VolumeResource> owner;
 
     explicit operator bool() const noexcept { return devicePointer && owner; }
     void reset() noexcept { *this = {}; }
 };
 
-// An ownership token, not a host volume. Successful publication means the
-// producer stream has completed. A consumer must keep a token until after its
-// last GPU read completes AND its SliceHandle / interop borrow is destroyed.
-// Neither the device address nor context may be freed, reset, or used alone.
+struct ResidentVolume : VolumeResource {
+    CudaVolumeView view;
+    std::unique_ptr<VolumeResource> storage;
+};
+
+class CudaVolumeRef;
+
+// Move-only ownership, transferred from the worker result to VolumeDisplay.
+// Its consumers borrow CudaVolumeRef and are drained before reset/destruction.
 class CudaVolume final {
 public:
     CudaVolume() noexcept = default;
-    explicit operator bool() const noexcept { return view_ != nullptr; }
-    const CudaVolumeView* view() const & noexcept { return view_.get(); }
+    CudaVolume(CudaVolume&&) noexcept = default;
+    CudaVolume& operator=(CudaVolume&&) noexcept = default;
+    CudaVolume(const CudaVolume&) = delete;
+    CudaVolume& operator=(const CudaVolume&) = delete;
+    explicit operator bool() const noexcept { return owner_ != nullptr; }
+    const CudaVolumeView* view() const & noexcept { return owner_ ? &owner_->view : nullptr; }
     const CudaVolumeView* view() const && = delete;
-    void reset() noexcept { view_.reset(); }
+    void reset() noexcept { owner_.reset(); }
 
 private:
     friend class ::ReconTask;
-    explicit CudaVolume(std::shared_ptr<const CudaVolumeView> view) noexcept : view_(std::move(view)) {}
-    std::shared_ptr<const CudaVolumeView> view_;
+    explicit CudaVolume(std::unique_ptr<ResidentVolume> owner) noexcept : owner_(std::move(owner)) {}
+    std::unique_ptr<ResidentVolume> owner_;
+};
+
+// Explicitly non-owning. The display coordinator owns the allocation and must
+// retire Slice sessions and the renderer before releasing that owner.
+class CudaVolumeRef final {
+public:
+    CudaVolumeRef() noexcept = default;
+    CudaVolumeRef(const CudaVolume& volume) noexcept : view_(volume.view()) {}
+    explicit operator bool() const noexcept { return view_ != nullptr; }
+    const CudaVolumeView* view() const noexcept { return view_; }
+    void reset() noexcept { view_ = nullptr; }
+private:
+    const CudaVolumeView* view_ = nullptr;
 };
 
 } // namespace vg::app

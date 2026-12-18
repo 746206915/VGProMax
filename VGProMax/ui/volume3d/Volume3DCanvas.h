@@ -45,9 +45,6 @@ public:
 private:
     friend class Volume3DCanvas;
 
-    struct ReadLease {};
-    // The lease outlives bytes_, including when a snapshot is reassigned.
-    std::shared_ptr<const ReadLease> readLease_;
     QByteArray bytes_;
     vg::mpr::VolumeView metadata_{};
 };
@@ -55,12 +52,6 @@ private:
 class Volume3DCanvas final : public QVulkanWindow {
 public:
     friend class Volume3DCanvasRenderer;
-    struct MprGesture {
-        bool rotation = false;
-        vg::mpr::interaction::detail::Rotation rotationDelta{};
-        vg::mpr::interaction::Vec3 translationMm{};
-    };
-    using MprGestureHandler = std::function<bool(const MprGesture&)>;
     enum class DeviceVolumeStatus {
         Installed, WrongAdapter, NotReady, Unsupported, InvalidVolume,
         Busy, OutOfMemory, Cancelled, TransferFailed
@@ -98,7 +89,7 @@ public:
     // volume retired. On success the sampled image is ready; the borrowed source
     // token is also kept for recreation of this window's Vulkan resources.
     // Mismatch/unsupported never copies to Host or another device.
-    [[nodiscard]] DeviceVolumeStatus setDeviceVolume(const vg::app::CudaVolume& volume,
+    [[nodiscard]] DeviceVolumeStatus setDeviceVolume(vg::app::CudaVolumeRef volume,
         float displayLow, float displayHigh, std::stop_token stop = {});
 
     // Allocate the canonical reconstruction buffer before starting FDK.
@@ -106,11 +97,8 @@ public:
     // attempted only when Vulkan/CUDA cannot share a device-local allocation.
     [[nodiscard]] vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
 
-    void setDisplayPose(std::optional<vg::reconstruction_roi::VolumePose> pose, bool showReconstructionRoi = false);
-    void setDisplayGeometry(std::optional<vg::reconstruction_roi::VolumePose> anatomyPose,
-                            std::optional<vg::reconstruction_roi::VolumePose> roiPose,
-                            bool showReconstructionRoi);
-    void setMprGestureHandler(MprGestureHandler handler);
+    void setReconstructionRoi(std::optional<vg::reconstruction_roi::VolumePose> roiPose,
+                              bool showReconstructionRoi);
 
     // GUI thread only. Stop old volume producers before calling. True means all
     // canvas references and Vulkan allocations for the old volume are released
@@ -135,7 +123,7 @@ private:
     friend class Volume3DCanvasRenderer;
 
     struct DeviceState {
-        vg::app::CudaVolume source;
+        vg::app::CudaVolumeRef source;
         float displayLow = 0.0f;
         float displayHigh = 1.0f;
     };
@@ -145,7 +133,6 @@ private:
         std::uint64_t revision = 0;
     };
     struct DisplayState {
-        std::optional<vg::reconstruction_roi::VolumePose> pose;
         std::optional<vg::reconstruction_roi::VolumePose> roiPose;
         bool showReconstructionRoi = false;
     };
@@ -177,8 +164,6 @@ private:
 
     QColor background_;
     mutable QMutex volumeMutex_;
-    const std::shared_ptr<const Volume3DSnapshot::ReadLease> snapshotLease_ =
-        std::make_shared<const Volume3DSnapshot::ReadLease>();
     VolumeState volume_;
     DisplayState display_;
     vg::mpr::interaction::detail::Rotation interactionRotation_{};
@@ -188,7 +173,6 @@ private:
     vg::mpr::interaction::Vec2 interactionBaseCameraCenter_{};
     vg::mpr::interaction::Vec2 interactionProjectedHalfSpan_{};
     double interactionTrackballRadiusUnits_ = 0.0;
-    double interactionUnitMm_ = 0.0;
     bool interactionViewValid_ = false;
     bool interactionActive_ = false;
     bool interactionDragging_ = false;
@@ -222,10 +206,8 @@ private:
     vg::mpr::interaction::Vec2 interactionDragBaseCameraCenter_{};
     vg::mpr::interaction::Vec2 interactionDragProjectedHalfSpan_{};
     vg::mpr::interaction::detail::Rotation interactionDragPressedRotation_{};
-    double interactionDragUnitMm_ = 0.0;
     std::uint64_t interactionDragVolumeRevision_ = 0;
     std::uint64_t interactionDragViewGeneration_ = 0;
     bool interactionMouseGrabbed_ = false;
     QTimer* interactionQualityTimer_ = nullptr;
-    MprGestureHandler mprGestureHandler_;
 };

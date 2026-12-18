@@ -423,7 +423,7 @@ private:
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0, sizeof(push), &push);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
-        if (outline) drawRoi(commandBuffer, framebuffer, referenceImage, *outline);
+        if (outline) drawRoi(commandBuffer, framebuffer, fixedReferenceFrame ? referenceImage : image, *outline);
     }
 
     void drawRoi(VkCommandBuffer commandBuffer, const VkRect2D& framebuffer, const ImageRect& image,

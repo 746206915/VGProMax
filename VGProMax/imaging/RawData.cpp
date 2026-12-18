@@ -10,10 +10,6 @@
 #include <new>
 #include <utility>
 
-uint32_t RawScalarSize(RawScalarType type) {
-    return static_cast<uint32_t>(vg::imaging::ScalarTypeSize(type));
-}
-
 namespace {
 
 using Status = RawVolumeReadStatus;
@@ -47,7 +43,7 @@ struct RawFileInfo {
 Status InspectRawFile(QFile& file, const RawVolumeLayout& layout, RawFileInfo& info, QString* error) {
     if (!layout.width || !layout.height || !layout.depth)
         return Fail(error, QStringLiteral("数据尺寸必须为正数。"));
-    const uint64_t voxelBytes = RawScalarSize(layout.type);
+    const uint64_t voxelBytes = vg::imaging::ScalarTypeSize(layout.type);
     if (!voxelBytes) return Fail(error, QStringLiteral("不支持的数据类型。"));
     if (!IsSupportedImportScalarType(layout.type))
         return Fail(error, QStringLiteral("RAW 导入不支持 UInt32 或 Int32。32 位数据仅支持 Float32。"));
@@ -160,7 +156,7 @@ Status InspectTiffPage(TIFF* handle, TiffPageInfo& page, QString* error) {
     else if (sampleFormat == SAMPLEFORMAT_IEEEFP && bits == 32) page.type = RawScalarType::Float32;
     else return Fail(error, QStringLiteral("TIFF 仅支持 8/16 位整数和 16/32 位 IEEE 浮点灰度数据。"));
 
-    page.rowBytes = static_cast<uint64_t>(page.width) * RawScalarSize(page.type);
+    page.rowBytes = static_cast<uint64_t>(page.width) * vg::imaging::ScalarTypeSize(page.type);
     if (page.rowBytes > static_cast<uint64_t>(std::numeric_limits<tmsize_t>::max()) ||
         page.height > kMaxPayloadBytes / page.rowBytes || TIFFScanlineSize64(handle) != page.rowBytes)
         return Fail(error, QStringLiteral("TIFF 页面尺寸无效或超出当前进程可寻址范围。"));
@@ -251,7 +247,7 @@ RawVolumeReadStatus ReadRawVolume(const QString& path, const RawVolumeLayout& la
     if (!AllocatePayload(total, candidate))
         return Fail(errorMessage, QStringLiteral("无法分配 RAW 体数据缓冲区。"));
     char* const destination = candidate.bytes.data();
-    const auto voxelBytes = RawScalarSize(info.metadata.type);
+    const auto voxelBytes = vg::imaging::ScalarTypeSize(info.metadata.type);
     uint64_t done = 0;
     for (uint32_t frame = 0; frame < info.metadata.depth; ++frame) {
         uint64_t remaining = info.frameBytes;

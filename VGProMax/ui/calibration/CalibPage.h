@@ -36,6 +36,8 @@ class CalibPage final : public QWidget {
 public:
     explicit CalibPage(QWidget* parent = nullptr);
     ~CalibPage() override;
+    // Borrows the MainWindow-owned projection. Any active worker is joined
+    // before this pointer is replaced.
     void setProjection(vg::app::AppProjectionInput::Ptr projection);
 
 Q_SIGNALS:
@@ -46,10 +48,9 @@ private:
 
     void updateFrame();
     void startInference(std::uint32_t frame);
-    void finishInference(QThread* worker, const std::shared_ptr<BallInferenceResult>& result);
+    void finishInference(QThread* worker);
     void clearDetectionCache();
     void updateDetectionOptions();
-    void exportCandidates();
     void updateCalibrationSamples();
     void loadCalibrationTarget();
     void updateCalibrationMode();
@@ -57,12 +58,12 @@ private:
     void toggleSequenceDetection();
     void stopSequenceDetection();
     void updateSequenceControls();
+    void updatePrimaryAction();
     void runCalibration();
-    void finishCalibration(QThread* worker,
-                           const std::shared_ptr<CalibrationComputationResult>& result);
+    void finishCalibration(QThread* worker);
     void applyCalibrationResult();
 
-    vg::app::AppProjectionInput::Ptr projection_;
+    vg::app::AppProjectionInput::Ptr projection_ = nullptr;
     std::vector<BallDetectionCandidate> candidates_;
     std::vector<CalibCenterSample> calibrationSamples_;
     vg::calibration::CalibrationTargetConfig calibrationTarget_;
@@ -72,15 +73,16 @@ private:
     std::optional<std::size_t> sequenceStoppedFrame_;
     std::vector<std::vector<BallDetectionCandidate>> frameCandidates_;
     std::vector<bool> frameEvaluated_;
-    vg::app::AppProjectionInput::Ptr frameCacheProjection_;
+    vg::app::AppProjectionInput::Ptr frameCacheProjection_ = nullptr;
     BallDetectionOptions detectionOptions_{};
     std::uint64_t detectionOptionsRevision_ = 0;
     std::uint64_t frameOptionsRevision_ = 0;
     std::uint64_t calibrationInputRevision_ = 0;
     std::uint64_t activeCalibrationRevision_ = 0;
     QImage displayImage_;
-    std::shared_ptr<BallInferenceResult> inferenceResult_;
-    std::shared_ptr<CalibrationComputationResult> calibrationComputation_;
+    std::unique_ptr<BallInferenceResult> inferenceResult_;
+    std::unique_ptr<CalibrationComputationResult> calibrationComputation_;
+    std::uint64_t inferenceGeneration_ = 0;
     std::uint32_t displayFrame_ = 0;
     std::uint32_t displayWidth_ = 0;
     std::uint32_t displayHeight_ = 0;
@@ -94,7 +96,6 @@ private:
     QSlider* frameSlider_ = nullptr;
     QLabel* frameCount_ = nullptr;
     QLabel* status_ = nullptr;
-    QPushButton* exportCandidates_ = nullptr;
     QDoubleSpinBox* minimumRadius_ = nullptr;
     QDoubleSpinBox* maximumRadius_ = nullptr;
     QDoubleSpinBox* maximumEdgeRms_ = nullptr;
@@ -103,8 +104,11 @@ private:
     QSpinBox* roiTop_ = nullptr;
     QSpinBox* roiWidth_ = nullptr;
     QSpinBox* roiHeight_ = nullptr;
-    QPushButton* detectSequence_ = nullptr;
+    QPushButton* selectRoi_ = nullptr;
     bool detectingSequence_ = false;
+    bool runCalibrationAfterSequence_ = false;
+    bool calibrationReady_ = false;
+    bool detectionOptionsDirty_ = false;
     QComboBox* calibrationMode_ = nullptr;
     QPushButton* loadTarget_ = nullptr;
     QLabel* targetSummary_ = nullptr;

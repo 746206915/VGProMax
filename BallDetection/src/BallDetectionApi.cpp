@@ -72,7 +72,6 @@ BallDetectionStatus BALL_DETECTION_CALL BallDetection_DetectUInt16(
         static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height ||
         static_cast<size_t>(width) * height > pixelCount ||
         reinterpret_cast<std::uintptr_t>(pixels) % alignof(uint16_t) != 0 ||
-        outputCapacity > std::numeric_limits<size_t>::max() / sizeof(BallDetectionCandidate) ||
         (outputCapacity && !outputCandidates) || (!errorMessage && errorCapacity)) {
         writeMessage(errorMessage, errorCapacity, "Frame dimensions, pixels, result count, or output buffer are invalid.");
         return BALL_DETECTION_INVALID_ARGUMENT;

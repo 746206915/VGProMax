@@ -7,6 +7,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +137,16 @@ bool isValidBackend(ReconBackend backend) {
            backend == RECON_BACKEND_CUDA ||
            backend == RECON_BACKEND_VULKAN_COMPUTE ||
            backend == RECON_BACKEND_CPU;
+}
+
+// Options arrive through the C ABI and are shared by both creation entry
+// points. Keep this validation in one place so the two wrappers cannot drift.
+void validateOptions(const ReconOptions* options) {
+    if (options && (options->enableParkerWeighting < 0 || options->enableParkerWeighting > 1))
+        throw std::invalid_argument("Parker weighting must be 0 or 1");
+    const int filterType = options ? options->filterType : RECON_FILTER_RAMP;
+    if (filterType != RECON_FILTER_RAMP && filterType != RECON_FILTER_HANN_RAM_LAK)
+        throw std::invalid_argument("invalid FDK filter type");
 }
 
 struct NvidiaInventory {
@@ -353,7 +364,10 @@ struct ReconContext {
         param(p),geom(p,options&&options->enableParkerWeighting==1),fft(geom.fftLength),
         kernel(recon::buildFilter(fft,p.PxSize,static_cast<ReconFilterType>(options?options->filterType:RECON_FILTER_RAMP))),
         requestedBackend(backend) {
-        if (!isValidBackend(backend)) throw std::invalid_argument("invalid reconstruction backend");
+        // Both public creation wrappers validate the backend before entering
+        // this constructor. Keep the invariant visible in debug builds while
+        // leaving the C ABI checks as the sole release boundary.
+        assert(isValidBackend(backend));
         if (backend == RECON_BACKEND_CPU) {
             if(sharedOutputBuffer)
                 throw BackendUnavailable("shared reconstruction output requires CUDA");
@@ -701,11 +715,6 @@ ReconResult runCuda(ReconContext& c,const uint16_t* input,uint32_t slab){
     const bool uint16Resident=c.deviceOutputRequired&&p.DataType==RECON_DATA_UINT16;
     const uint32_t capacity=c.cuda.batchCapacity(c.session);
     if(!capacity)return fail(c,RECON_CUDA_ERROR,"invalid CUDA projection batch capacity",true);
-    if(uint16Resident){
-        char enableMessage[512]={};
-        if(c.cuda.enableUInt16Output(c.session,enableMessage,sizeof(enableMessage)))
-            return fail(c,RECON_CUDA_ERROR,enableMessage,true);
-    }
 
     // Float32 resident mode has one full-volume accumulator. UInt16 resident
     // mode estimates one global automatic window on the first replay pass,
@@ -798,10 +807,18 @@ ReconResult run(ReconContext& c,const uint16_t* input){
         c.deviceOutputNeedsReinitialize=false;
     }
     const uint32_t slab=plannedSlabDepth(c);
-    auto state=checkDeviceOutputPlan(c,slab);if(state!=RECON_SUCCESS)return state;
-    state=checkState(c);if(state!=RECON_SUCCESS)return state;
-    if(!slab)return fail(c,RECON_CUDA_ERROR,"invalid CUDA slab plan",true);
-    state=c.selectedBackend==RECON_BACKEND_CUDA?runCuda(c,input,slab):push(c,input,c.param.ImageQuantity);
+    ReconResult state;
+    if (c.selectedBackend == RECON_BACKEND_CUDA) {
+        // push() performs the same preflight for incremental CPU/Vulkan work;
+        // keep this check on the CUDA branch so a full Run does not validate
+        // the device plan twice.
+        state=checkDeviceOutputPlan(c,slab);if(state!=RECON_SUCCESS)return state;
+        state=checkState(c);if(state!=RECON_SUCCESS)return state;
+        if(!slab)return fail(c,RECON_CUDA_ERROR,"invalid CUDA slab plan",true);
+        state=runCuda(c,input,slab);
+    } else {
+        state=push(c,input,c.param.ImageQuantity);
+    }
     if(state!=RECON_SUCCESS)return state;
     c.progressPercent=100;
     return RECON_SUCCESS;
@@ -881,11 +898,7 @@ ReconResult RECON_CALL Recon_CreateWithOptions(const ReconParam* p,ReconBackend 
     if(!p||!out){createError="param/outHandle is null";return RECON_INVALID_ARGUMENT;}
     if (!isValidBackend(backend)) { createError="invalid reconstruction backend"; return RECON_INVALID_ARGUMENT; }
     try{
-        if(options&&(options->enableParkerWeighting<0||options->enableParkerWeighting>1))
-            throw std::invalid_argument("Parker weighting must be 0 or 1");
-        const int filterType=options?options->filterType:RECON_FILTER_RAMP;
-        if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK)
-            throw std::invalid_argument("invalid FDK filter type");
+        validateOptions(options);
         *out=new ReconContext(*p,backend,options);
         return RECON_SUCCESS;
     }
@@ -913,11 +926,7 @@ ReconResult RECON_CALL Recon_CreateSharedWithOptions(const ReconParam* p,ReconBa
         return RECON_INVALID_ARGUMENT;
     }
     try{
-        if(options&&(options->enableParkerWeighting<0||options->enableParkerWeighting>1))
-            throw std::invalid_argument("Parker weighting must be 0 or 1");
-        const int filterType=options?options->filterType:RECON_FILTER_RAMP;
-        if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK)
-            throw std::invalid_argument("invalid FDK filter type");
+        validateOptions(options);
         *out=new ReconContext(*p,backend,options,output,hostAddress,byteLength,hostMapped);
         return RECON_SUCCESS;
     }
@@ -972,7 +981,13 @@ ReconResult RECON_CALL Recon_RequireDeviceOutput(ReconHandle c){
         if(context.executionStarted)
             return fail(context,RECON_INVALID_ARGUMENT,"require device output before the first Recon_Run or Recon_PushProjections");
         context.deviceOutputRequired=true;
-        return checkDeviceOutputPlan(context,plannedSlabDepth(context));
+        const auto result=checkDeviceOutputPlan(context,plannedSlabDepth(context));
+        if(result!=RECON_SUCCESS)
+            // A failed request must not leave a CPU handle marked as
+            // device-only; otherwise a later Run would dereference the
+            // uninitialized CUDA function table.
+            context.deviceOutputRequired=false;
+        return result;
     });
 }
 ReconResult RECON_CALL Recon_RequireSharedDeviceOutput(ReconHandle c,void* output,size_t byteLength){

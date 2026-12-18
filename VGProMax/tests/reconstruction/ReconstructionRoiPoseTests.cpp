@@ -209,6 +209,7 @@ void testReconstructedBodyRotationRoundTripsThroughOutputPose() {
     parameters.VoxelyOffset = 3.130468f;
     parameters.VoxelzOffset = -1.425343f;
     const auto baseGrid = vg::recon_geometry::outputGridRotation(parameters);
+    const auto originalCenter = vg::recon_geometry::outputCenter(parameters);
     Geometry orientation;
     orientation.setMode(Mode::RotateVolume);
     orientation.setReferenceRotation(baseGrid);
@@ -220,7 +221,8 @@ void testReconstructedBodyRotationRoundTripsThroughOutputPose() {
     for (const Vec3 axis : {Vec3{1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, 0, 1}})
         require(Dot(movedGrid.apply(axis), expectedMovedGrid.apply(axis)) > 1.0 - 1e-12,
             "rotated reconstruction grid must match the displayed sampling orientation");
-    const Vec3 movedCenter = vg::recon_geometry::outputCenter(parameters);
+    const Vec3 pivot{-3.0, 4.0, 2.0};
+    const auto movedCenter = orientation.sourcePoint(originalCenter, pivot);
     const auto pose = vg::recon_geometry::poseForGrid(movedCenter, movedGrid, parameters);
     parameters.VoxelxOffset = static_cast<float>(pose.offsetMm.x);
     parameters.VoxelyOffset = static_cast<float>(pose.offsetMm.y);
@@ -240,7 +242,7 @@ void testReconstructedBodyRotationRoundTripsThroughOutputPose() {
             std::abs(restoredCenter.x - movedCenter.x) < 1e-6 &&
             std::abs(restoredCenter.y - movedCenter.y) < 1e-6 &&
             std::abs(restoredCenter.z - movedCenter.z) < 1e-6,
-            "saved reconstruction output pose must match the displayed body rotation and center");
+            "saved reconstruction output pose must match the displayed sampling map");
     std::cout << "PASS: reconstructed body pose matches its rotated slice sampling\n";
 }
 
@@ -284,31 +286,79 @@ void testOutputPoseRoundTripPreservesNonZeroScanTilt() {
 }
 
 void testDisplayedSamplingBakesIntoTheNextReconstructionGrid() {
-    const auto baseGrid = Rotation::fromEulerDegrees({31.0, -17.0, 8.0});
+    for (const Plane activePlane : {Plane::XY, Plane::XZ, Plane::YZ}) {
+    ReconParam parameters{};
+    parameters.AxisRotateX = 8.5f;
+    parameters.AxisRotateY = -4.25f;
+    parameters.AxisOffsetH = 1.2f;
+    parameters.VoxelxRotate = 31.0f;
+    parameters.VoxelyRotate = -17.0f;
+    parameters.VoxelzRotate = 8.0f;
+    parameters.VoxelxOffset = 3.4f;
+    parameters.VoxelyOffset = -2.2f;
+    parameters.VoxelzOffset = 6.7f;
+    const auto baseGrid = vg::recon_geometry::outputGridRotation(parameters);
     Geometry orientation;
     orientation.setMode(Mode::RotateVolume);
     orientation.setReferenceRotation(baseGrid);
-    orientation.setObjectRotation(Rotation::fromEulerDegrees({0.0, 0.0, 30.0}));
+    require(orientation.rotateObjectInPlane(activePlane, 30.0),
+            "a 30-degree body rotation must be accepted");
 
     const Vec3 pivot{-6.0, 4.0, 2.5};
-    const Vec3 oldCenter{3.0, -2.0, 7.0};
-    const Vec3 sourceShift{1.25, -0.75, 0.5};
+    const auto oldCenter = vg::recon_geometry::outputCenter(parameters);
+    const auto tangent = orientation.frame(activePlane).reference.u * 1.75 -
+        orientation.frame(activePlane).reference.v * 0.8;
+    const auto sourceShift = orientation.translateSourceShift({}, tangent);
     const auto newGrid = vg::recon_geometry::gridRotationForDisplayedBody(
         orientation.objectRotation(), baseGrid);
     const auto newCenter = orientation.sourcePoint(oldCenter, pivot) + sourceShift;
+    const auto pose = vg::recon_geometry::poseForGrid(newCenter, newGrid, parameters);
+    parameters.VoxelxOffset = static_cast<float>(pose.offsetMm.x);
+    parameters.VoxelyOffset = static_cast<float>(pose.offsetMm.y);
+    parameters.VoxelzOffset = static_cast<float>(pose.offsetMm.z);
+    parameters.VoxelxRotate = static_cast<float>(pose.rotationDegrees.x);
+    parameters.VoxelyRotate = static_cast<float>(pose.rotationDegrees.y);
+    parameters.VoxelzRotate = static_cast<float>(pose.rotationDegrees.z);
+    const auto reconstructedGrid = vg::recon_geometry::outputGridRotation(parameters);
+    const auto actualCenter = vg::recon_geometry::outputCenter(parameters);
+    const auto close = [](Vec3 actual, Vec3 expected) {
+        return std::abs(actual.x - expected.x) < 1e-6 &&
+               std::abs(actual.y - expected.y) < 1e-6 &&
+               std::abs(actual.z - expected.z) < 1e-6;
+    };
+    require(close(actualCenter, newCenter),
+            "exported reconstruction offset must encode the inverse-mapped center");
     const auto oldPoint = [&](Vec3 local) {
         return oldCenter + baseGrid.apply(local);
     };
     const auto newPoint = [&](Vec3 local) {
-        return newCenter + newGrid.apply(local);
+        return actualCenter + reconstructedGrid.apply(local);
     };
-    for (const Vec3 local : {Vec3{0.25, -0.5, 0.75}, Vec3{-1.0, 0.2, 0.1}}) {
-        const auto displayed = orientation.sourcePoint(oldPoint(local), pivot) + sourceShift;
-        const auto baked = newPoint(local);
-        require(std::abs(displayed.x - baked.x) < 1e-12 &&
-                std::abs(displayed.y - baked.y) < 1e-12 &&
-                std::abs(displayed.z - baked.z) < 1e-12,
-                "the next reconstruction grid must reproduce displayed MPR sampling");
+    Geometry preview;
+    preview.setMode(Mode::RotateVolume);
+    preview.setReferenceRotation(baseGrid);
+    preview.setObjectRotation(vg::recon_geometry::objectRotationForGrid(parameters, baseGrid));
+    const auto previewShift = actualCenter - preview.sourcePoint(oldCenter, pivot);
+    const std::array<std::array<Vec3, 2>, 3> planeSamples{{
+        {{{0.25, -0.5, 0.0}, {-1.0, 0.2, 0.0}}},
+        {{{0.25, 0.0, 0.75}, {-1.0, 0.0, 0.1}}},
+        {{{0.0, -0.5, 0.75}, {0.0, 0.2, 0.1}}},
+    }};
+    for (const auto& plane : planeSamples) {
+        for (const Vec3 local : plane) {
+            const auto displayed = orientation.sourcePoint(oldPoint(local), pivot) + sourceShift;
+            const auto baked = newPoint(local);
+            const auto previewed = preview.sourcePoint(oldPoint(local), pivot) + previewShift;
+            require(std::abs(displayed.x - baked.x) < 2e-5 &&
+                    std::abs(displayed.y - baked.y) < 2e-5 &&
+                    std::abs(displayed.z - baked.z) < 2e-5,
+                    "the next reconstruction grid must reproduce displayed MPR sampling");
+            require(std::abs(previewed.x - baked.x) < 2e-5 &&
+                    std::abs(previewed.y - baked.y) < 2e-5 &&
+                    std::abs(previewed.z - baked.z) < 2e-5,
+                    "output-pose preview must reproduce the next reconstruction grid");
+        }
+    }
     }
     std::cout << "PASS: displayed sampling maps to the next reconstruction grid\n";
 }

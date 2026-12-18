@@ -2,6 +2,7 @@
 #include "../../ui/reconstruction/ReconPanel.h"
 
 #include <QApplication>
+#include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
@@ -38,6 +39,8 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 struct CalibPageDetectionSmokeAccess {
@@ -52,8 +55,12 @@ struct CalibPageDetectionSmokeAccess {
     static std::size_t evaluatedCount(const CalibPage& page) {
         return static_cast<std::size_t>(std::count(page.frameEvaluated_.begin(), page.frameEvaluated_.end(), true));
     }
+    static std::size_t evaluatedCount(const CalibPage* page) {
+        return static_cast<std::size_t>(std::count(page->frameEvaluated_.begin(), page->frameEvaluated_.end(), true));
+    }
 
     static bool idle(const CalibPage& page) { return page.inferenceWorker_ == nullptr; }
+    static bool idle(const CalibPage* page) { return page->inferenceWorker_ == nullptr; }
     static bool inferenceRunning(const CalibPage& page) {
         return page.inferenceWorker_ && page.inferenceWorker_->isRunning();
     }
@@ -61,9 +68,15 @@ struct CalibPageDetectionSmokeAccess {
         return page.frameEvaluated_.at(frame);
     }
     static QThread* calibrationWorker(const CalibPage& page) { return page.calibrationWorker_; }
+    static QThread* calibrationWorker(const CalibPage* page) { return page->calibrationWorker_; }
     static std::uint64_t calibrationRevision(const CalibPage& page) { return page.calibrationInputRevision_; }
     static bool hasCalibrationResult(const CalibPage& page) { return page.hasCalibrationResult_; }
     static bool detectingSequence(const CalibPage& page) { return page.detectingSequence_; }
+    static bool detectingSequence(const CalibPage* page) { return page->detectingSequence_; }
+    static bool calibrationReady(const CalibPage& page) { return page.calibrationReady_; }
+    static bool calibrationReady(const CalibPage* page) { return page->calibrationReady_; }
+    static bool autoCalibrationPending(const CalibPage& page) { return page.runCalibrationAfterSequence_; }
+    static bool detectionOptionsDirty(const CalibPage& page) { return page.detectionOptionsDirty_; }
     static std::uint64_t optionsRevision(const CalibPage& page) { return page.detectionOptionsRevision_; }
     static const vg::calibration::CalibrationTargetConfig& target(const CalibPage& page) {
         return page.calibrationTarget_;
@@ -73,6 +86,11 @@ struct CalibPageDetectionSmokeAccess {
         page.updateCalibrationSamples();
     }
     static void setMode(CalibPage& page, int mode) { page.calibrationMode_->setCurrentIndex(mode); }
+    static void applyDetectionOptions(CalibPage& page) { page.updateDetectionOptions(); }
+    static void applyDetectionOptions(CalibPage* page) { page->updateDetectionOptions(); }
+    static void toggleSequence(CalibPage& page) { page.toggleSequenceDetection(); }
+    static void toggleSequence(CalibPage* page) { page->toggleSequenceDetection(); }
+    static void runCalibration(CalibPage& page) { page.runCalibration(); }
     static std::optional<std::size_t> sequenceStoppedFrame(const CalibPage& page) {
         return page.sequenceStoppedFrame_;
     }
@@ -113,7 +131,46 @@ public:
     int failures = 0;
 };
 
-vg::app::AppProjectionInput::Ptr makeProjection(double horizontalOffset = 0.0) {
+using ProjectionOwner = vg::app::AppProjectionInput::Owner;
+
+// The page borrows its projection. Keep the fixture owner alive for the page's
+// lifetime, and replace it only after setProjection has joined the old worker.
+std::unordered_map<CalibPage*, ProjectionOwner> projectionOwners;
+
+void installProjection(CalibPage& page, ProjectionOwner projection) {
+    if (!projection) throw std::runtime_error("projection fixture allocation failed");
+    const auto found = projectionOwners.find(&page);
+    if (found == projectionOwners.end()) {
+        auto [position, inserted] = projectionOwners.try_emplace(&page, std::move(projection));
+        if (inserted) {
+            QObject::connect(&page, &QObject::destroyed, [](QObject* object) {
+                projectionOwners.erase(static_cast<CalibPage*>(object));
+            });
+        }
+        page.setProjection(position->second.get());
+        return;
+    }
+
+    auto incoming = std::move(projection);
+    const auto* borrowed = incoming.get();
+    const auto* previous = found->second.get();
+    try {
+        // Keep the previous owner in the map until setProjection has joined
+        // every worker that may still borrow it.
+        page.setProjection(borrowed);
+    } catch (...) {
+        // The incoming owner remains alive while restoring the old borrow.
+        page.setProjection(previous);
+        throw;
+    }
+    found->second = std::move(incoming);
+}
+
+void installProjection(CalibPage* page, ProjectionOwner projection) {
+    installProjection(*page, std::move(projection));
+}
+
+ProjectionOwner makeProjection(double horizontalOffset = 0.0) {
     RawVolumeData data;
     data.width = 320;
     data.height = 320;
@@ -148,9 +205,9 @@ const std::array<SyntheticBall, 5> separatedBalls{{
     {680.35, 800.65, 64.3}, {300.35, 1020.65, 64.3}
 }};
 
-vg::app::AppProjectionInput::Ptr makeMultiBallProjection(const SyntheticFrames& frames,
-                                                       std::uint32_t width = 1000,
-                                                       std::uint32_t height = 1160) {
+ProjectionOwner makeMultiBallProjection(const SyntheticFrames& frames,
+                                        std::uint32_t width = 1000,
+                                        std::uint32_t height = 1160) {
     RawVolumeData data;
     data.width = width;
     data.height = height;
@@ -182,7 +239,7 @@ vg::app::AppProjectionInput::Ptr makeMultiBallProjection(const SyntheticFrames& 
     return vg::app::AppProjectionInput::fromOwned(std::move(data));
 }
 
-vg::app::AppProjectionInput::Ptr makeCalibrationProjection(bool addUnderDetectedFrame = false) {
+ProjectionOwner makeCalibrationProjection(bool addUnderDetectedFrame = false) {
     constexpr double pi = 3.14159265358979323846;
     constexpr std::uint32_t completeFrameCount = 9;
     const auto totalFrameCount = completeFrameCount + (addUnderDetectedFrame ? 1u : 0u);
@@ -236,17 +293,18 @@ public:
         roiTop = page.findChild<QSpinBox*>(QStringLiteral("ballDetectionRoiTop"));
         roiWidth = page.findChild<QSpinBox*>(QStringLiteral("ballDetectionRoiWidth"));
         roiHeight = page.findChild<QSpinBox*>(QStringLiteral("ballDetectionRoiHeight"));
+        selectRoi = page.findChild<QPushButton*>(QStringLiteral("selectBallDetectionRoi"));
         resetRoi = page.findChild<QPushButton*>(QStringLiteral("resetBallDetectionRoi"));
-        sequence = page.findChild<QPushButton*>(QStringLiteral("detectCalibrationSequence"));
-        apply = page.findChild<QPushButton*>(QStringLiteral("applyBallDetectionOptions"));
-        calibrate = page.findChild<QPushButton*>(QStringLiteral("runCalibration"));
+        primaryAction = page.findChild<QPushButton*>(QStringLiteral("runDetectionAndCalibration"));
         calibrationResult = page.findChild<QLabel*>(QStringLiteral("calibrationResult"));
         calibrationProgress = page.findChild<QProgressBar*>(QStringLiteral("calibrationSolverProgress"));
         pixelSizeX = page.findChild<QDoubleSpinBox*>(QStringLiteral("calibrationPixelSizeX"));
+        pixelSizeY = page.findChild<QDoubleSpinBox*>(QStringLiteral("calibrationPixelSizeY"));
+        angleExtent = page.findChild<QDoubleSpinBox*>(QStringLiteral("calibrationAngleExtent"));
+        rotationDirection = page.findChild<QComboBox*>(QStringLiteral("calibrationRotationDirection"));
         applyCalibration = page.findChild<QPushButton*>(QStringLiteral("applyCalibrationGeometry"));
         status = page.findChild<QLabel*>(QStringLiteral("calibrationDetectionStatus"));
         progress = page.findChild<QProgressBar*>(QStringLiteral("ballDetectionProgress"));
-        exportButton = page.findChild<QPushButton*>(QStringLiteral("exportDetectedCentersCsv"));
         previous = page.findChild<QPushButton*>(QStringLiteral("previousProjectionFrame"));
         next = page.findChild<QPushButton*>(QStringLiteral("nextProjectionFrame"));
         zoomLevel = page.findChild<QLabel*>(QStringLiteral("calibrationZoomLevel"));
@@ -255,9 +313,10 @@ public:
     bool valid() const {
         return canvas && frame && slider && frameCount && minRadius && maxRadius && maxRms &&
             maxCandidates && optionsPanel && optionsScroll && mode && loadTarget && targetSummary &&
-            sampleSummary && ballDistance && roiLeft && roiTop && roiWidth && roiHeight && resetRoi &&
-            sequence && apply && calibrate && calibrationResult && calibrationProgress && pixelSizeX &&
-            applyCalibration && status && progress && exportButton &&
+            sampleSummary && ballDistance && roiLeft && roiTop && roiWidth && roiHeight &&
+            selectRoi && resetRoi &&
+            primaryAction && calibrationResult && calibrationProgress && pixelSizeX &&
+            pixelSizeY && angleExtent && rotationDirection && applyCalibration && status && progress &&
             previous && next && zoomLevel;
     }
 
@@ -303,17 +362,18 @@ public:
     QSpinBox* roiTop = nullptr;
     QSpinBox* roiWidth = nullptr;
     QSpinBox* roiHeight = nullptr;
+    QPushButton* selectRoi = nullptr;
     QPushButton* resetRoi = nullptr;
-    QPushButton* sequence = nullptr;
-    QPushButton* apply = nullptr;
-    QPushButton* calibrate = nullptr;
+    QPushButton* primaryAction = nullptr;
     QLabel* calibrationResult = nullptr;
     QProgressBar* calibrationProgress = nullptr;
     QDoubleSpinBox* pixelSizeX = nullptr;
+    QDoubleSpinBox* pixelSizeY = nullptr;
+    QDoubleSpinBox* angleExtent = nullptr;
+    QComboBox* rotationDirection = nullptr;
     QPushButton* applyCalibration = nullptr;
     QLabel* status = nullptr;
     QProgressBar* progress = nullptr;
-    QPushButton* exportButton = nullptr;
     QPushButton* previous = nullptr;
     QPushButton* next = nullptr;
     QLabel* zoomLevel = nullptr;
@@ -327,40 +387,15 @@ bool hasPreviewDialog(const QWidget& parent) {
     });
 }
 
-QByteArray exportCurrentFrame(QPushButton* button, const QString& path) {
-    if (!button->isEnabled()) return {};
-    QTimer dialogResponder;
-    dialogResponder.setInterval(10);
-    QObject::connect(&dialogResponder, &QTimer::timeout, [&dialogResponder, path] {
-        auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
-        if (!dialog) return;
-        auto* fileName = dialog->findChild<QLineEdit*>(QStringLiteral("fileNameEdit"));
-        if (!fileName) return;
-        dialog->setDirectory(QFileInfo(path).absolutePath());
-        dialog->selectFile(path);
-        fileName->setText(QFileInfo(path).absoluteFilePath());
-        dialogResponder.stop();
-        QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
-    });
-    dialogResponder.start();
-    QTimer::singleShot(5000, &dialogResponder, [] {
-        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) dialog->reject();
-    });
-    button->click();
-    dialogResponder.stop();
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
-}
-
 bool loadTargetJson(QPushButton* button, CalibPage& page, const QString& path) {
     QTimer dialogResponder;
     dialogResponder.setInterval(50);
-    auto diagnostics = std::make_shared<QString>();
-    QObject::connect(&dialogResponder, &QTimer::timeout, [path, &page, diagnostics] {
+    QString diagnostics;
+    QObject::connect(&dialogResponder, &QTimer::timeout, [path, &page, &diagnostics] {
         if (CalibPageDetectionSmokeAccess::target(page).ballCount() > 0) return;
         auto* dialog = page.findChild<QFileDialog*>(QStringLiteral("calibrationTargetFileDialog"));
         if (!dialog) {
-            *diagnostics = QStringLiteral("no child QFileDialog, activeModal=%1 topLevels=%2")
+            diagnostics = QStringLiteral("no child QFileDialog, activeModal=%1 topLevels=%2")
                 .arg(QApplication::activeModalWidget() ? QApplication::activeModalWidget()->metaObject()->className() : "none")
                 .arg(QApplication::topLevelWidgets().size());
             return;
@@ -369,7 +404,7 @@ bool loadTargetJson(QPushButton* button, CalibPage& page, const QString& path) {
         dialog->setDirectory(QFileInfo(path).absolutePath());
         dialog->selectFile(path);
         if (fileName) fileName->setText(path);
-        *diagnostics = QStringLiteral("dialog visible=%1 modal=%2 selected=%3 current=%4 edit=%5 exists=%6")
+        diagnostics = QStringLiteral("dialog visible=%1 modal=%2 selected=%3 current=%4 edit=%5 exists=%6")
             .arg(dialog->isVisible()).arg(dialog->isModal())
             .arg(dialog->selectedFiles().join('|'), dialog->directory().absolutePath(),
                  fileName ? fileName->text() : QStringLiteral("none"))
@@ -383,32 +418,8 @@ bool loadTargetJson(QPushButton* button, CalibPage& page, const QString& path) {
     button->click();
     dialogResponder.stop();
     if (CalibPageDetectionSmokeAccess::target(page).ballCount() == 0)
-        std::cerr << "DIALOG_DIAGNOSTIC " << diagnostics->toStdString() << '\n';
+        std::cerr << "DIALOG_DIAGNOSTIC " << diagnostics.toStdString() << '\n';
     return CalibPageDetectionSmokeAccess::target(page).ballCount() > 0;
-}
-
-bool matchesCircleCsv(const QByteArray& csv, int expectedFrame, double expectedX) {
-    auto lines = csv.split('\n');
-    lines.removeAll(QByteArray{});
-    if (lines.size() != 2 || lines[0] != QByteArray(
-            "frame,x_px,y_px,radius_px,frame_edge_fit_rms_px,frame_edge_coverage,confidence_uncalibrated"))
-        return false;
-    const auto fields = lines[1].split(',');
-    if (fields.size() != 7) return false;
-    std::array<bool, 7> parsed{};
-    const int frame = fields[0].toInt(&parsed[0]);
-    const double x = fields[1].toDouble(&parsed[1]);
-    const double y = fields[2].toDouble(&parsed[2]);
-    const double radius = fields[3].toDouble(&parsed[3]);
-    const double rms = fields[4].toDouble(&parsed[4]);
-    const double coverage = fields[5].toDouble(&parsed[5]);
-    const double confidence = fields[6].toDouble(&parsed[6]);
-    return std::all_of(parsed.begin(), parsed.end(), [](bool value) { return value; }) &&
-        frame == expectedFrame && std::isfinite(x) && std::isfinite(y) &&
-        std::isfinite(radius) && std::isfinite(rms) && std::isfinite(coverage) &&
-        std::isfinite(confidence) && std::abs(x - expectedX) < 1.0 &&
-        std::abs(y - 160.0) < 1.0 && std::abs(radius - 86.0) < 1.0 &&
-        rms >= 0.0 && coverage > 0.0 && coverage <= 1.0;
 }
 
 QImage renderCanvas(QWidget& canvas) {
@@ -473,6 +484,14 @@ void wheelZoom(QWidget& canvas) {
     QApplication::sendEvent(&canvas, &event);
 }
 
+void sendWheel(QWidget& widget, int delta) {
+    const QPointF local(widget.width() * 0.5, widget.height() * 0.5);
+    const QPointF global = widget.mapToGlobal(local.toPoint());
+    QWheelEvent event(local, global, QPoint(), QPoint(0, delta), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(&widget, &event);
+}
+
 void dragCanvas(QWidget& canvas, const QPointF& delta) {
     const QPointF start(canvas.width() * 0.5, canvas.height() * 0.5);
     const QPointF end = start + delta;
@@ -485,6 +504,19 @@ void dragCanvas(QWidget& canvas, const QPointF& delta) {
     QMouseEvent released(QEvent::MouseButtonRelease, end, canvas.mapToGlobal(end.toPoint()),
                          Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
     QApplication::sendEvent(&canvas, &released);
+}
+
+void drawRoi(QWidget& canvas, const QPointF& start, const QPointF& end) {
+    QMouseEvent pressed(QEvent::MouseButtonPress, start, canvas.mapToGlobal(start.toPoint()),
+                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &pressed);
+    QMouseEvent moved(QEvent::MouseMove, end, canvas.mapToGlobal(end.toPoint()),
+                      Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &moved);
+    QMouseEvent released(QEvent::MouseButtonRelease, end, canvas.mapToGlobal(end.toPoint()),
+                         Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &released);
+    QApplication::processEvents();
 }
 
 QPointer<QThread> completedWorker(CalibPage& page, QPushButton& apply) {
@@ -578,11 +610,152 @@ void testCalibrationParametersReachReconstruction(Checks& checks) {
                    "calibration cannot update reconstruction geometry while reconstruction is running");
 }
 
+void testInputEditorsIgnoreWheel(Checks& checks, CalibPage& page) {
+    const auto editors = page.findChildren<QAbstractSpinBox*>();
+    const auto comboBoxes = page.findChildren<QComboBox*>();
+    bool valuesUnchanged = editors.size() == 13 && comboBoxes.size() == 2;
+    for (auto* editor : editors) {
+        const QString editorName = editor->objectName();
+        const auto initialValue = editor->property("value");
+        for (const int delta : {120, -120}) {
+            editor->clearFocus();
+            sendWheel(*editor, delta);
+            valuesUnchanged = valuesUnchanged && editor->property("value") == initialValue;
+            editor->setFocus(Qt::OtherFocusReason);
+            sendWheel(*editor, delta);
+            valuesUnchanged = valuesUnchanged && editor->property("value") == initialValue;
+            if (auto* lineEdit = editor->findChild<QLineEdit*>()) {
+                sendWheel(*lineEdit, delta);
+                valuesUnchanged = valuesUnchanged && editor->property("value") == initialValue;
+            } else {
+                valuesUnchanged = false;
+            }
+        }
+        if (!valuesUnchanged)
+            std::cerr << "WHEEL_CHANGED_SPINBOX " << editorName.toStdString() << '\n';
+    }
+
+    bool selectionsUnchanged = true;
+    for (auto* comboBox : comboBoxes) {
+        const int initialIndex = comboBox->currentIndex();
+        for (const int delta : {120, -120}) {
+            comboBox->clearFocus();
+            sendWheel(*comboBox, delta);
+            selectionsUnchanged = selectionsUnchanged && comboBox->currentIndex() == initialIndex;
+            comboBox->setFocus(Qt::OtherFocusReason);
+            sendWheel(*comboBox, delta);
+            selectionsUnchanged = selectionsUnchanged && comboBox->currentIndex() == initialIndex;
+        }
+    }
+
+    auto* frameSlider = page.findChild<QSlider*>(QStringLiteral("calibrationFrameSlider"));
+    bool sliderUnchanged = frameSlider != nullptr;
+    if (frameSlider) {
+        const int initialFrame = frameSlider->value();
+        sendWheel(*frameSlider, 120);
+        sendWheel(*frameSlider, -120);
+        sliderUnchanged = frameSlider->value() == initialFrame;
+    }
+    checks.require(valuesUnchanged && selectionsUnchanged && sliderUnchanged,
+                   "all numeric editors, dropdowns and the frame slider ignore positive and negative wheel steps");
+}
+
+QPointF sourceToCanvas(QWidget& canvas, const QPoint& sourcePosition) {
+    const QRect imageRect = canvas.property("sourceImageRect").toRect();
+    return {imageRect.left() + (static_cast<double>(sourcePosition.x()) + 0.25) * imageRect.width() / 1000.0,
+            imageRect.top() + (static_cast<double>(sourcePosition.y()) + 0.25) * imageRect.height() / 1160.0};
+}
+
+void testRoiDrawing(Checks& checks, CalibPage& page, Harness& controls) {
+    const std::vector<SyntheticBall> fourBalls(separatedBalls.begin(), separatedBalls.begin() + 4);
+    installProjection(page, makeMultiBallProjection({fourBalls, fourBalls}));
+    checks.require(controls.waitForFrame(1, 4),
+                   "ROI drawing fixture displays the full-resolution multi-ball projection");
+    if (auto* resetZoom = page.findChild<QPushButton*>(QStringLiteral("resetCalibrationPreviewZoom")))
+        resetZoom->click();
+    QApplication::processEvents();
+
+    const auto initialRevision = CalibPageDetectionSmokeAccess::optionsRevision(page);
+    controls.selectRoi->click();
+    QApplication::processEvents();
+    controls.canvas->repaint();
+    const QRect displayedImage = controls.canvas->property("sourceImageRect").toRect();
+    checks.require(controls.selectRoi->isChecked() && !displayedImage.isEmpty(),
+                   "ROI selection mode activates on the projection canvas");
+
+    const QPointF start = sourceToCanvas(*controls.canvas, QPoint(600, 200));
+    const QPointF end = sourceToCanvas(*controls.canvas, QPoint(899, 499));
+    drawRoi(*controls.canvas, end, start);
+    const bool reverseSelection = !controls.selectRoi->isChecked() &&
+        controls.roiLeft->value() == 600 && controls.roiTop->value() == 200 &&
+        controls.roiWidth->value() == 300 && controls.roiHeight->value() == 300 &&
+        CalibPageDetectionSmokeAccess::optionsRevision(page) > initialRevision;
+    if (!reverseSelection)
+        std::cerr << "ROI_REVERSE_DIAGNOSTIC frame=" << controls.frame->value()
+                  << " roi=" << controls.roiLeft->value() << ',' << controls.roiTop->value()
+                  << ',' << controls.roiWidth->value() << ',' << controls.roiHeight->value()
+                  << " checked=" << controls.selectRoi->isChecked()
+                  << " revision=" << CalibPageDetectionSmokeAccess::optionsRevision(page)
+                  << " initial=" << initialRevision << '\n';
+    checks.require(reverseSelection,
+                   "reverse-direction drawing maps the selected ROI to native image pixels and applies it");
+    checks.require(controls.waitForFrame(1, 1),
+                   "a drawn ROI immediately reruns detection and excludes balls outside the selected region");
+
+    const auto preservedRoi = std::array<int, 4>{controls.roiLeft->value(), controls.roiTop->value(),
+        controls.roiWidth->value(), controls.roiHeight->value()};
+    controls.selectRoi->click();
+    QApplication::processEvents();
+    controls.canvas->repaint();
+    const QPointF undersizedStart = sourceToCanvas(*controls.canvas, QPoint(150, 150));
+    const QPointF undersizedEnd = sourceToCanvas(*controls.canvas, QPoint(151, 151));
+    drawRoi(*controls.canvas, undersizedStart, undersizedEnd);
+    checks.require(!controls.selectRoi->isChecked() &&
+                       controls.roiLeft->value() == preservedRoi[0] &&
+                       controls.roiTop->value() == preservedRoi[1] &&
+                       controls.roiWidth->value() == preservedRoi[2] &&
+                       controls.roiHeight->value() == preservedRoi[3],
+                   "a drawn region smaller than the detector minimum is rejected without changing the current ROI");
+
+    controls.resetRoi->click();
+    checks.require(controls.waitForFrame(1, 4), "restoring the ROI before boundary drawing restores all candidates");
+    wheelZoom(*controls.canvas);
+    const QPointF viewDrag(35.0, 22.0);
+    dragCanvas(*controls.canvas, viewDrag);
+    controls.canvas->repaint();
+    controls.selectRoi->click();
+    QApplication::processEvents();
+    controls.canvas->repaint();
+    const QPointF zoomedStart = sourceToCanvas(*controls.canvas, QPoint(610, 250));
+    const QPointF zoomedEnd = sourceToCanvas(*controls.canvas, QPoint(829, 469));
+    drawRoi(*controls.canvas, zoomedStart, zoomedEnd);
+    checks.require(controls.roiLeft->value() == 610 && controls.roiTop->value() == 250 &&
+                       controls.roiWidth->value() == 220 && controls.roiHeight->value() == 220,
+                   "ROI source-pixel mapping remains accurate after preview zoom and pan");
+    checks.require(controls.waitForFrame(1, 1), "zoomed and panned ROI still detects its enclosed ball");
+
+    if (auto* resetZoom = page.findChild<QPushButton*>(QStringLiteral("resetCalibrationPreviewZoom")))
+        resetZoom->click();
+    controls.resetRoi->click();
+    checks.require(controls.waitForFrame(1, 4), "the full-frame boundary fixture is restored before clipping");
+    controls.selectRoi->click();
+    QApplication::processEvents();
+    controls.canvas->repaint();
+    const QPointF boundaryStart = sourceToCanvas(*controls.canvas, QPoint(500, 200));
+    const QPointF outsideEnd = sourceToCanvas(*controls.canvas, QPoint(1100, 1300));
+    drawRoi(*controls.canvas, boundaryStart, outsideEnd);
+    checks.require(!controls.selectRoi->isChecked() && controls.roiLeft->value() == 500 &&
+                       controls.roiTop->value() == 200 && controls.roiWidth->value() == 500 &&
+                       controls.roiHeight->value() == 960,
+                   "dragging past the image bounds clips the ROI to the UInt16 image extent");
+    checks.require(controls.waitForFrame(1, 2), "the clipped ROI is passed to the detector");
+}
+
 void testRoiAndAutomaticSamples(Checks& checks, CalibPage& page, Harness& controls,
                                 const QTemporaryDir& output) {
     const std::vector<SyntheticBall> fourBalls(separatedBalls.begin(), separatedBalls.begin() + 4);
     const std::vector<SyntheticBall> fiveBalls(separatedBalls.begin(), separatedBalls.end());
-    page.setProjection(makeMultiBallProjection({fourBalls, fourBalls, fiveBalls,
+    installProjection(page, makeMultiBallProjection({fourBalls, fourBalls, fiveBalls,
                                                 {separatedBalls[0]},
                                                 {separatedBalls[0], separatedBalls[3]}}));
     checks.require(controls.waitForFrame(1, 4), "synthetic four-ball frame is detected through the projection entry point");
@@ -609,7 +782,7 @@ void testRoiAndAutomaticSamples(Checks& checks, CalibPage& page, Harness& contro
     controls.roiTop->setValue(200);
     controls.roiWidth->setValue(430);
     controls.roiHeight->setValue(320);
-    controls.apply->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(page);
     checks.require(controls.waitForFrame(1, 1), "ROI search excludes all circles outside its selected image region");
     const auto& roiCandidates = CalibPageDetectionSmokeAccess::candidates(page, 0);
     checks.require(roiCandidates.size() == 1 &&
@@ -730,7 +903,8 @@ void testRoiAndAutomaticSamples(Checks& checks, CalibPage& page, Harness& contro
     const auto frameZeroSamples = samplesForFrame(0);
     const auto frameOneSamples = samplesForFrame(1);
     const auto frameTwoSamples = samplesForFrame(2);
-    bool ordered = frameZeroSamples.size() == 4 && frameOneSamples.size() == 4 && frameTwoSamples.size() == 4;
+    bool ordered = multiSamples.size() == 12 && frameZeroSamples.size() == 4 &&
+        frameOneSamples.size() == 4 && frameTwoSamples.size() == 4;
     for (std::size_t ballIndex = 0; ballIndex < fourBalls.size() && ordered; ++ballIndex) {
         ordered = sampleMatches(frameZeroSamples[ballIndex], 0, static_cast<std::uint32_t>(ballIndex),
                                 separatedBalls[ballIndex]) &&
@@ -804,16 +978,20 @@ void testSequenceDetection(Checks& checks, CalibPage& page, Harness& controls) {
     frames[4][1].radius = 42.0;
     CalibPageDetectionSmokeAccess::setMode(page, 0);
     controls.minRadius->setValue(55.0);
-    page.setProjection(makeMultiBallProjection(frames));
-    checks.require(controls.waitForFrame(1, 2) && controls.sequence->isEnabled() &&
+    installProjection(page, makeMultiBallProjection(frames));
+    checks.require(controls.waitForFrame(1, 2) && controls.primaryAction->isEnabled() &&
                        CalibPageDetectionSmokeAccess::evaluatedCount(page) == 1,
                    "sequence detection starts with only the previewed frame cached");
-    controls.sequence->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(page);
+    checks.require(controls.waitForFrame(1, 2),
+                   "applying unchanged detector parameters refreshes the selected frame before a sequence scan");
+    controls.primaryAction->click();
     checks.require(CalibPageDetectionSmokeAccess::detectingSequence(page) &&
-                       controls.sequence->text() == QStringLiteral("停止序列检测") &&
+                       CalibPageDetectionSmokeAccess::autoCalibrationPending(page) &&
+                       controls.primaryAction->text() == QStringLiteral("停止检测") &&
                        !controls.frame->isEnabled() && !controls.slider->isEnabled() &&
-                       !controls.previous->isEnabled() && !controls.next->isEnabled() && !controls.calibrate->isEnabled(),
-                   "running sequence detection offers Stop and locks navigation and calibration solve");
+                       !controls.previous->isEnabled() && !controls.next->isEnabled() && controls.primaryAction->isEnabled(),
+                   "running sequence detection exposes Stop on the primary action and locks navigation");
     QImage retainedFramePreview(controls.canvas->size(), QImage::Format_ARGB32_Premultiplied);
     retainedFramePreview.fill(Qt::transparent);
     controls.canvas->render(&retainedFramePreview);
@@ -825,13 +1003,34 @@ void testSequenceDetection(Checks& checks, CalibPage& page, Harness& controls) {
                            static_cast<int>(QImage::Format_Grayscale16) &&
                        overlayPixelCount(retainedFramePreview, retainedFramePreview.rect()) > 100,
                    "sequence detection retains the completed UInt16 frame and circle markers while the next frame is pending");
-    controls.sequence->click();
+    const auto runningOptionsRevision = CalibPageDetectionSmokeAccess::optionsRevision(page);
+    controls.maxCandidates->setValue(controls.maxCandidates->value() + 1);
+    checks.require(CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+                       controls.primaryAction->text() == QStringLiteral("停止检测") &&
+                       CalibPageDetectionSmokeAccess::detectionOptionsDirty(page) &&
+                       !CalibPageDetectionSmokeAccess::autoCalibrationPending(page) &&
+                       CalibPageDetectionSmokeAccess::optionsRevision(page) == runningOptionsRevision &&
+                       !controls.applyCalibration->isEnabled(),
+                   "editing detector parameters during detection keeps Stop active and cancels the pending automatic solve");
+    controls.primaryAction->click();
     checks.require(!CalibPageDetectionSmokeAccess::detectingSequence(page) && controls.frame->isEnabled() &&
-                       controls.slider->isEnabled() && controls.sequence->text() == QStringLiteral("检测整个序列"),
-                   "stopping the sequence immediately restores normal navigation controls");
+                       controls.slider->isEnabled() &&
+                       CalibPageDetectionSmokeAccess::detectionOptionsDirty(page) &&
+                       CalibPageDetectionSmokeAccess::optionsRevision(page) == runningOptionsRevision &&
+                       controls.primaryAction->text() == QStringLiteral("应用参数、检测全序列并运行标定"),
+                   "clicking Stop with edited parameters stops detection without applying parameters or restarting");
     checks.require(waitUntil([&page] { return CalibPageDetectionSmokeAccess::idle(page); }) &&
                        CalibPageDetectionSmokeAccess::evaluatedCount(page) == 2,
                    "sequence Stop finishes its active frame and retains exactly the completed frame cache");
+    QElapsedTimer stoppedCallbacks;
+    stoppedCallbacks.start();
+    checks.require(waitUntil([&stoppedCallbacks] { return stoppedCallbacks.elapsed() >= 250; }, 1000) &&
+                       !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+                       CalibPageDetectionSmokeAccess::idle(page) &&
+                       CalibPageDetectionSmokeAccess::evaluatedCount(page) == 2 &&
+                       !CalibPageDetectionSmokeAccess::autoCalibrationPending(page) &&
+                       !CalibPageDetectionSmokeAccess::calibrationWorker(page),
+                   "queued completion callbacks cannot restart a stopped dirty sequence or launch its automatic solve");
     class CompletedFramePaintObserver final : public QObject {
     public:
         CompletedFramePaintObserver(CalibPage& observedPage, Harness& observedControls)
@@ -861,18 +1060,19 @@ void testSequenceDetection(Checks& checks, CalibPage& page, Harness& controls) {
         Harness& controls;
     } completedFramePaint(page, controls);
     controls.canvas->installEventFilter(&completedFramePaint);
-    controls.sequence->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(page);
+    CalibPageDetectionSmokeAccess::toggleSequence(page);
     checks.require(waitUntil([&page] { return CalibPageDetectionSmokeAccess::idle(page); }) &&
                        !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
                        CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page) == 4 &&
                        controls.frame->value() == 5 && CalibPageDetectionSmokeAccess::evaluatedCount(page) == 5 &&
-                       !controls.calibrate->isEnabled() &&
+                       controls.primaryAction->text() == QStringLiteral("检测全序列并运行标定") &&
                        controls.canvas->property("sourcePixelDepth").toInt() == 16,
                    "sequence pauses on an under-detected frame and disables calibration");
     controls.canvas->removeEventFilter(&completedFramePaint);
     checks.require(completedFramePaint.thirdFramePainted && completedFramePaint.fourthFramePainted,
                    "sequence completion paints each finished frame before navigating to the next frame");
-    controls.sequence->click();
+    CalibPageDetectionSmokeAccess::toggleSequence(page);
     checks.require(waitUntil([&page] {
                        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
                            CalibPageDetectionSmokeAccess::idle(page) &&
@@ -880,29 +1080,30 @@ void testSequenceDetection(Checks& checks, CalibPage& page, Harness& controls) {
                    }) && controls.frame->value() == 5 && CalibPageDetectionSmokeAccess::evaluatedCount(page) == 5,
                    "resuming unchanged settings retries the under-detected frame without skipping ahead");
     controls.minRadius->setValue(32.0);
-    controls.apply->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(page);
     checks.require(CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page) == std::nullopt,
-                   "applying revised detector parameters clears the under-detected-frame retry latch");
-    controls.sequence->click();
+                   "the primary action applies revised detector parameters and clears the under-detected-frame retry latch");
+    CalibPageDetectionSmokeAccess::toggleSequence(page);
     const bool sequenceCompletedAfterRetry = waitUntil([&page] {
                        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
                            CalibPageDetectionSmokeAccess::idle(page) &&
                            CalibPageDetectionSmokeAccess::evaluatedCount(page) == 9;
                    }, 60000);
-    if (!sequenceCompletedAfterRetry || CalibPageDetectionSmokeAccess::samples(page).size() < 18 ||
-        !controls.calibrate->isEnabled()) {
+    if (!sequenceCompletedAfterRetry || CalibPageDetectionSmokeAccess::samples(page).size() != 18 ||
+        !CalibPageDetectionSmokeAccess::calibrationReady(page)) {
         std::cerr << "SEQUENCE_RETRY_DIAGNOSTIC completed=" << sequenceCompletedAfterRetry
                   << " evaluated=" << CalibPageDetectionSmokeAccess::evaluatedCount(page)
                   << " samples=" << CalibPageDetectionSmokeAccess::samples(page).size()
-                  << " calibrate=" << controls.calibrate->isEnabled()
+                  << " calibrationReady=" << CalibPageDetectionSmokeAccess::calibrationReady(page)
                   << " stopped=" << (CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page).has_value()
                         ? static_cast<int>(*CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page)) : -1)
                   << " frame=" << controls.frame->value()
                   << " summary=" << controls.sampleSummary->text().toStdString()
                   << " status=" << controls.status->text().toStdString() << '\n';
     }
-    checks.require(sequenceCompletedAfterRetry && CalibPageDetectionSmokeAccess::samples(page).size() >= 18 &&
-                       controls.calibrate->isEnabled(),
+    checks.require(sequenceCompletedAfterRetry && CalibPageDetectionSmokeAccess::samples(page).size() == 18 &&
+                       CalibPageDetectionSmokeAccess::calibrationReady(page) &&
+                       controls.primaryAction->text() == QStringLiteral("运行几何标定"),
                    "lowering minimum radius resumes through the under-detected frame and accepts complete over-count frames");
     const auto& sequenceSamples = CalibPageDetectionSmokeAccess::samples(page);
     const auto overDetectedSequenceSamples = std::count_if(sequenceSamples.begin(), sequenceSamples.end(),
@@ -921,34 +1122,76 @@ void testSequenceDetection(Checks& checks, CalibPage& page, Harness& controls) {
                        controls.sampleSummary->text().contains(QStringLiteral("仍参与标定")),
                    "sequence sample summary confirms an over-count frame contributes its double-ball Y extremes");
     const auto completedCount = CalibPageDetectionSmokeAccess::evaluatedCount(page);
-    controls.sequence->click();
+    CalibPageDetectionSmokeAccess::toggleSequence(page);
     checks.require(!CalibPageDetectionSmokeAccess::detectingSequence(page) &&
                        CalibPageDetectionSmokeAccess::evaluatedCount(page) == completedCount &&
                        CalibPageDetectionSmokeAccess::idle(page),
                    "requesting an already completed sequence preserves its cached detections");
     const auto previousRevision = CalibPageDetectionSmokeAccess::optionsRevision(page);
     controls.minRadius->setValue(70.0);
-    controls.apply->click();
+    controls.primaryAction->click();
     checks.require(CalibPageDetectionSmokeAccess::optionsRevision(page) > previousRevision &&
-                       CalibPageDetectionSmokeAccess::samples(page).empty() && !controls.calibrate->isEnabled() &&
-                       !controls.applyCalibration->isEnabled() && !controls.exportButton->isEnabled(),
+                       CalibPageDetectionSmokeAccess::samples(page).empty() &&
+                       !CalibPageDetectionSmokeAccess::calibrationReady(page) &&
+                       !controls.applyCalibration->isEnabled(),
                    "changing detection parameters invalidates cached calibration samples and stale actions immediately");
-    checks.require(controls.waitForFrame(9, 0) && CalibPageDetectionSmokeAccess::evaluatedCount(page) == 1,
-                   "parameter changes rerun only the selected frame under the new radius limits");
-    controls.minRadius->setValue(55.0);
-    controls.apply->click();
-    checks.require(controls.waitForFrame(9, 2), "restoring radius parameters recovers the selected frame's fitted circles");
-    controls.sequence->click();
-    controls.maxRms->setValue(2.5);
-    controls.apply->click();
-    checks.require(!CalibPageDetectionSmokeAccess::detectingSequence(page) && controls.frame->isEnabled() &&
-                       controls.sequence->text() == QStringLiteral("检测整个序列"),
-                   "applying parameters during a sequence stops the old sequence before redetection");
+    const bool stricterParametersCompleted = waitUntil([&page] {
+        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+            CalibPageDetectionSmokeAccess::idle(page) &&
+            CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page) == 0;
+    }, 60000);
+    if (!stricterParametersCompleted || CalibPageDetectionSmokeAccess::evaluatedCount(page) != 1)
+        std::cerr << "STRICT_SEQUENCE_DIAGNOSTIC stopped="
+                  << (CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page).has_value()
+                          ? static_cast<int>(*CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page)) : -1)
+                  << " evaluated=" << CalibPageDetectionSmokeAccess::evaluatedCount(page)
+                  << " frame=" << controls.frame->value()
+                  << " status=" << controls.status->text().toStdString()
+                  << " primary=" << controls.primaryAction->text().toStdString() << '\n';
+    checks.require(stricterParametersCompleted && CalibPageDetectionSmokeAccess::samples(page).empty() &&
+                       !CalibPageDetectionSmokeAccess::calibrationReady(page) &&
+                       CalibPageDetectionSmokeAccess::evaluatedCount(page) == 1,
+                   "the primary action reapplies stricter parameters across the full sequence without calibrating incomplete frames");
+    checks.require(controls.status->text().contains(QStringLiteral("少检")) && controls.frame->value() == 1,
+                   "stricter parameters pause the unified workflow at the first under-detected frame");
+
+    controls.minRadius->setValue(32.0);
+    controls.primaryAction->click();
+    const bool restoredSequenceCompleted = waitUntil([&page] {
+        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+            CalibPageDetectionSmokeAccess::idle(page) &&
+            CalibPageDetectionSmokeAccess::evaluatedCount(page) == 9;
+    }, 60000);
+    if (!restoredSequenceCompleted)
+        std::cerr << "RESTORED_SEQUENCE_DIAGNOSTIC stopped="
+                  << (CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page).has_value()
+                          ? static_cast<int>(*CalibPageDetectionSmokeAccess::sequenceStoppedFrame(page)) : -1)
+                  << " evaluated=" << CalibPageDetectionSmokeAccess::evaluatedCount(page)
+                  << " frame=" << controls.frame->value()
+                  << " status=" << controls.status->text().toStdString()
+                  << " primary=" << controls.primaryAction->text().toStdString() << '\n';
+    checks.require(restoredSequenceCompleted && CalibPageDetectionSmokeAccess::samples(page).size() == 18 &&
+                       CalibPageDetectionSmokeAccess::calibrationReady(page),
+                   "restored detector parameters resume sequence detection and prepare geometry calibration");
     checks.require(waitUntil([&page] {
-                       return CalibPageDetectionSmokeAccess::idle(page) &&
-                           CalibPageDetectionSmokeAccess::evaluatedCount(page) == 1;
-                   }) && CalibPageDetectionSmokeAccess::samples(page).size() == 2,
-                   "superseded sequence callbacks cannot repopulate the new parameter cache");
+                       return !CalibPageDetectionSmokeAccess::calibrationWorker(page);
+                   }, 20000),
+                   "the restored-parameter workflow finishes its automatic solve before the next parameter edit");
+    const auto restoredOptionsRevision = CalibPageDetectionSmokeAccess::optionsRevision(page);
+    controls.maxRms->setValue(2.5);
+    controls.primaryAction->click();
+    checks.require(CalibPageDetectionSmokeAccess::optionsRevision(page) > restoredOptionsRevision &&
+                       !CalibPageDetectionSmokeAccess::detectionOptionsDirty(page) &&
+                       CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+                       controls.primaryAction->text() == QStringLiteral("停止检测"),
+                   "the idle primary action applies the next detector edit and starts a fresh full-sequence run");
+    checks.require(waitUntil([&page] {
+                       return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+                           CalibPageDetectionSmokeAccess::idle(page) &&
+                           CalibPageDetectionSmokeAccess::evaluatedCount(page) == 9 &&
+                           !CalibPageDetectionSmokeAccess::calibrationWorker(page);
+                   }, 60000) && CalibPageDetectionSmokeAccess::samples(page).size() == 18,
+                   "the revised full sequence and its automatic solve finish before lifecycle regressions continue");
 }
 
 void testCachedUnderDetectedSequence(Checks& checks) {
@@ -964,7 +1207,7 @@ void testCachedUnderDetectedSequence(Checks& checks) {
     frames[1] = {separatedBalls[0], separatedBalls[1], separatedBalls[3]};
     frames[3] = {separatedBalls[0]};
     frames[6] = {separatedBalls[3]};
-    page->setProjection(makeMultiBallProjection(frames));
+    installProjection(page, makeMultiBallProjection(frames));
     checks.require(controls.waitForFrame(1, 2), "cached-under fixture starts with an exact pair on frame 0");
     controls.frame->setValue(7);
     checks.require(controls.waitForFrame(7, 1), "cached-under fixture previews the later under-count on frame 6");
@@ -983,9 +1226,9 @@ void testCachedUnderDetectedSequence(Checks& checks) {
                 CalibPageDetectionSmokeAccess::detectingSequence(*page) ||
                 CalibPageDetectionSmokeAccess::idle(*page)) return;
             retriedPreviewWorker = true;
-            controls.sequence->click();
+            CalibPageDetectionSmokeAccess::toggleSequence(page);
         });
-    controls.sequence->click();
+    controls.primaryAction->click();
     const bool pausedOnCachedUnderCount = waitUntil([page] {
         return !CalibPageDetectionSmokeAccess::detectingSequence(*page) &&
             CalibPageDetectionSmokeAccess::idle(*page) &&
@@ -1001,8 +1244,8 @@ void testCachedUnderDetectedSequence(Checks& checks) {
                    "sequence discovers the preceding over-count and complete frame through normal detection");
     checks.require(retriedPreviewWorker && CalibPageDetectionSmokeAccess::candidates(*page, 3).size() == 1,
                    "retrying while a cached frame preview worker is pending performs a fresh candidate detection");
-    checks.require(CalibPageDetectionSmokeAccess::samples(*page).size() >= 6 &&
-                       !controls.calibrate->isEnabled() && !controls.applyCalibration->isEnabled(),
+    checks.require(CalibPageDetectionSmokeAccess::samples(*page).size() == 6 &&
+                       !CalibPageDetectionSmokeAccess::calibrationReady(page) && !controls.applyCalibration->isEnabled(),
                    "under-count pause keeps completed samples and disables calibration actions");
     checks.require(controls.canvas->property("sourcePixelDepth").toInt() == 16 &&
                        controls.canvas->property("sourceImageFormat").toInt() ==
@@ -1013,13 +1256,13 @@ void testCachedUnderDetectedSequence(Checks& checks) {
                        summary.contains(QStringLiteral("仍参与标定")),
                    "sequence summary reports under-count pauses and included over-count frames");
 
-    page->setProjection(makeMultiBallProjection(SyntheticFrames(9, exactPair)));
+    installProjection(page, makeMultiBallProjection(SyntheticFrames(9, exactPair)));
     const bool firstFrameReady = controls.waitForFrame(1, 2);
     controls.frame->setValue(7);
     const bool laterFrameReady = controls.waitForFrame(7, 2);
     const bool earlierGapPresent = CalibPageDetectionSmokeAccess::evaluatedCount(*page) == 2;
     CalibPageDetectionSmokeAccess::simulateRecoverableFrameFailure(*page, 6);
-    controls.sequence->click();
+    CalibPageDetectionSmokeAccess::toggleSequence(*page);
     const bool recoveredSequence = waitUntil([page] {
         return !CalibPageDetectionSmokeAccess::detectingSequence(*page) &&
             CalibPageDetectionSmokeAccess::idle(*page);
@@ -1048,7 +1291,7 @@ void testLivePreviewDuringDetection(Checks& checks) {
         ball.x += 800.0;
         ball.y += 1000.0;
     }
-    page->setProjection(makeMultiBallProjection({firstBalls, secondBalls}, imageWidth, imageHeight));
+    installProjection(page, makeMultiBallProjection({firstBalls, secondBalls}, imageWidth, imageHeight));
     checks.require(controls.waitForFrame(1, 5),
                    "live-preview fixture first detects five circles on a large UInt16 frame");
     checks.require(CalibPageDetectionSmokeAccess::evaluatedCount(*page) == 1 &&
@@ -1148,27 +1391,29 @@ void testBackgroundCalibration(Checks& checks) {
     auto* pixelSizeY = page->findChild<QDoubleSpinBox*>(QStringLiteral("calibrationPixelSizeY"));
     pixelSizeY->setValue(0.2);
     controls.ballDistance->setValue(40.0);
-    page->setProjection(makeCalibrationProjection(true));
+    installProjection(page, makeCalibrationProjection());
     checks.require(controls.waitForFrame(1, 2),
                    "physical nine-frame calibration fixture detects its first exact pair");
-    bool completeCalibrationFrames = true;
-    for (int frame = 2; frame <= 9; ++frame) {
-        controls.frame->setValue(frame);
-        completeCalibrationFrames = controls.waitForFrame(frame, 2) && completeCalibrationFrames;
-    }
-    checks.require(completeCalibrationFrames && controls.calibrate->isEnabled() &&
-                       CalibPageDetectionSmokeAccess::samples(*page).size() == 18,
-                   "physical calibration fixture provides nine complete double-ball observations before the final frame");
-    if (!completeCalibrationFrames || !controls.calibrate->isEnabled()) return;
-
-    const auto sampleSnapshot = CalibPageDetectionSmokeAccess::samples(*page);
     QElapsedTimer launchTime;
     launchTime.start();
-    controls.calibrate->click();
-    const bool launched = CalibPageDetectionSmokeAccess::calibrationWorker(*page) != nullptr;
-    checks.require(launched && launchTime.elapsed() < 1000 && controls.calibrationProgress->isVisible() &&
+    controls.primaryAction->click();
+    const bool automaticSequenceLaunched = CalibPageDetectionSmokeAccess::detectingSequence(*page) &&
+        controls.primaryAction->text() == QStringLiteral("停止检测") && launchTime.elapsed() < 1000;
+    bool solverLaunchedAfterDetection = false;
+    const bool completeAutoRun = waitUntil([page, &solverLaunchedAfterDetection] {
+        const bool sequenceFinished = !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+            CalibPageDetectionSmokeAccess::idle(page) &&
+            CalibPageDetectionSmokeAccess::evaluatedCount(page) == 9;
+        solverLaunchedAfterDetection = sequenceFinished &&
+            CalibPageDetectionSmokeAccess::calibrationWorker(page) != nullptr;
+        return solverLaunchedAfterDetection;
+    }, 60000);
+    checks.require(automaticSequenceLaunched && completeAutoRun && solverLaunchedAfterDetection &&
+                       CalibPageDetectionSmokeAccess::samples(*page).size() == 18 &&
+                       controls.calibrationProgress->isVisible() &&
                        !controls.applyCalibration->isEnabled() && controls.frame->isEnabled(),
-                   "geometry solve starts asynchronously with in-page progress and responsive navigation");
+                   "one primary click applies parameters, detects the full sequence and starts geometry solving");
+    const auto sampleSnapshot = CalibPageDetectionSmokeAccess::samples(*page);
     bool eventProcessed = false;
     QTimer::singleShot(0, page, [&eventProcessed] { eventProcessed = true; });
     controls.frame->setValue(1);
@@ -1187,12 +1432,33 @@ void testBackgroundCalibration(Checks& checks) {
                        controls.calibrationResult->text().contains(QStringLiteral("像素 RMS")),
                    "completed background calibration hides progress and exposes the computed geometry for Apply");
 
-    controls.calibrate->click();
+    const auto completedResultRevision = CalibPageDetectionSmokeAccess::calibrationRevision(*page);
+    const auto completedDetectionRevision = CalibPageDetectionSmokeAccess::optionsRevision(*page);
+    controls.maxCandidates->setValue(controls.maxCandidates->value() + 1);
+    checks.require(CalibPageDetectionSmokeAccess::detectionOptionsDirty(*page) &&
+                       CalibPageDetectionSmokeAccess::calibrationRevision(*page) > completedResultRevision &&
+                       CalibPageDetectionSmokeAccess::optionsRevision(*page) == completedDetectionRevision &&
+                       !CalibPageDetectionSmokeAccess::calibrationReady(*page) &&
+                       !controls.applyCalibration->isEnabled() &&
+                       !CalibPageDetectionSmokeAccess::hasCalibrationResult(*page),
+                   "editing a detector parameter immediately invalidates a completed geometry result and Apply");
+    controls.primaryAction->click();
+    const bool recalibratedAfterDetectorEdit = waitUntil([page] {
+        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+            CalibPageDetectionSmokeAccess::idle(page) &&
+            !CalibPageDetectionSmokeAccess::calibrationWorker(page) &&
+            CalibPageDetectionSmokeAccess::hasCalibrationResult(*page);
+    }, 60000);
+    checks.require(recalibratedAfterDetectorEdit && controls.applyCalibration->isEnabled() &&
+                       !CalibPageDetectionSmokeAccess::detectionOptionsDirty(*page),
+                   "the primary action reapplies edited detector parameters and computes a fresh applicable geometry result");
+
+    CalibPageDetectionSmokeAccess::runCalibration(*page);
     QPointer<QThread> cancelledWorker = CalibPageDetectionSmokeAccess::calibrationWorker(*page);
     const bool cancellationLaunched = !cancelledWorker.isNull();
-    controls.calibrate->click();
-    const bool cancellationRequested = !controls.calibrate->isEnabled() &&
-        controls.calibrate->text() == QStringLiteral("等待本次计算结束") &&
+    controls.primaryAction->click();
+    const bool cancellationRequested = !controls.primaryAction->isEnabled() &&
+        controls.primaryAction->text() == QStringLiteral("等待本次计算结束") &&
         controls.calibrationResult->text().contains(QStringLiteral("已请求取消本次结果"));
     const bool cancelled = waitUntil([page] {
         return CalibPageDetectionSmokeAccess::calibrationWorker(*page) == nullptr;
@@ -1204,7 +1470,7 @@ void testBackgroundCalibration(Checks& checks) {
                        controls.calibrationResult->text().contains(QStringLiteral("已取消")),
                    "cancelling the calibration result lets the running solve finish without exposing it");
 
-    controls.calibrate->click();
+    CalibPageDetectionSmokeAccess::runCalibration(*page);
     const auto launchedRevision = CalibPageDetectionSmokeAccess::calibrationRevision(*page);
     controls.pixelSizeX->setValue(0.2001);
     const bool revised = waitUntil([page] {
@@ -1217,31 +1483,41 @@ void testBackgroundCalibration(Checks& checks) {
                    "calibration input revision changes prevent a completed old solve from enabling Apply");
 
     controls.pixelSizeX->setValue(0.2);
-    controls.calibrate->click();
-    const bool refreshedResult = waitUntil([page] {
-        return CalibPageDetectionSmokeAccess::calibrationWorker(*page) == nullptr;
+    CalibPageDetectionSmokeAccess::runCalibration(*page);
+    const bool detectorEditSolverLaunched = CalibPageDetectionSmokeAccess::calibrationWorker(*page) != nullptr;
+    const auto detectorEditSolverRevision = CalibPageDetectionSmokeAccess::calibrationRevision(*page);
+    controls.maxRms->setValue(3.4);
+    checks.require(detectorEditSolverLaunched && CalibPageDetectionSmokeAccess::detectionOptionsDirty(*page) &&
+                       CalibPageDetectionSmokeAccess::calibrationRevision(*page) > detectorEditSolverRevision &&
+                       !controls.applyCalibration->isEnabled() &&
+                       !CalibPageDetectionSmokeAccess::hasCalibrationResult(*page),
+                   "editing detector parameters during a solve immediately invalidates that pending geometry result");
+    const bool detectorEditSolverFinished = waitUntil([page] {
+        return !CalibPageDetectionSmokeAccess::calibrationWorker(*page);
     }, 20000);
+    checks.require(detectorEditSolverFinished && !controls.calibrationProgress->isVisible() &&
+                       !controls.applyCalibration->isEnabled() &&
+                       !CalibPageDetectionSmokeAccess::hasCalibrationResult(*page) &&
+                       controls.calibrationResult->text().contains(QStringLiteral("未应用旧结果")),
+                   "a solve completed after detector parameters change cannot enable Apply or accept its old geometry");
+    controls.primaryAction->click();
+    const bool refreshedResult = waitUntil([page] {
+        return !CalibPageDetectionSmokeAccess::detectingSequence(page) &&
+            CalibPageDetectionSmokeAccess::idle(page) &&
+            !CalibPageDetectionSmokeAccess::calibrationWorker(page) &&
+            CalibPageDetectionSmokeAccess::hasCalibrationResult(*page);
+    }, 60000);
     checks.require(refreshedResult && controls.applyCalibration->isEnabled() &&
                        CalibPageDetectionSmokeAccess::hasCalibrationResult(*page),
-                   "a fresh solve can be applied before scanning the final under-detected frame");
+                    "a fresh automatic-sequence solve can be applied to reconstruction");
     bool applyRequested = false;
     QObject::connect(page, &CalibPage::applyGeometryRequested, page,
                      [&applyRequested](const CalibResult&, const CalibConfig&) { applyRequested = true; });
     controls.applyCalibration->click();
     checks.require(applyRequested, "the valid geometry result reaches the reconstruction apply signal");
 
-    controls.sequence->click();
-    const bool pausedOnFinalFrame = waitUntil([page] {
-        return !CalibPageDetectionSmokeAccess::detectingSequence(*page) &&
-            CalibPageDetectionSmokeAccess::idle(*page) &&
-            CalibPageDetectionSmokeAccess::sequenceStoppedFrame(*page) == 9;
-    }, 30000);
-    checks.require(pausedOnFinalFrame && controls.frame->value() == 10 &&
-                       CalibPageDetectionSmokeAccess::evaluatedCount(*page) == 10,
-                   "scanning after Apply reaches the final under-detected frame and pauses on it");
-    checks.require(!controls.applyCalibration->isEnabled() &&
-                       !CalibPageDetectionSmokeAccess::hasCalibrationResult(*page),
-                   "a newly found under-count frame invalidates the previously applied geometry result");
+    checks.require(CalibPageDetectionSmokeAccess::hasCalibrationResult(*page),
+                   "automatic sequence calibration keeps the successful result available after Apply");
 }
 
 void testCalibrationDestruction(Checks& checks) {
@@ -1255,17 +1531,17 @@ void testCalibrationDestruction(Checks& checks) {
     auto* pixelSizeY = page->findChild<QDoubleSpinBox*>(QStringLiteral("calibrationPixelSizeY"));
     pixelSizeY->setValue(0.2);
     controls.ballDistance->setValue(40.0);
-    page->setProjection(makeCalibrationProjection());
+    installProjection(page, makeCalibrationProjection());
     bool completeFrames = controls.waitForFrame(1, 2);
     for (int frame = 2; frame <= 9; ++frame) {
         controls.frame->setValue(frame);
         completeFrames = controls.waitForFrame(frame, 2) && completeFrames;
     }
-    checks.require(completeFrames && controls.calibrate->isEnabled(),
+    checks.require(completeFrames && controls.primaryAction->isEnabled(),
                    "destruction fixture prepares a valid background geometry solve");
-    if (!completeFrames || !controls.calibrate->isEnabled()) return;
+    if (!completeFrames || !controls.primaryAction->isEnabled()) return;
 
-    controls.calibrate->click();
+    CalibPageDetectionSmokeAccess::runCalibration(*page);
     QPointer<QThread> worker = CalibPageDetectionSmokeAccess::calibrationWorker(*page);
     QPointer<CalibPage> destroyedPage = page;
     checks.require(!worker.isNull(), "destruction fixture launches its geometry worker");
@@ -1289,7 +1565,7 @@ int main(int argc, char** argv) {
     }
     Checks checks;
     QTemporaryDir output;
-    checks.require(output.isValid(), "temporary candidate export directory is available");
+    checks.require(output.isValid(), "temporary calibration test directory is available");
     if (!output.isValid()) return 1;
     testCalibrationParametersReachReconstruction(checks);
     testBackgroundCalibration(checks);
@@ -1304,6 +1580,8 @@ int main(int argc, char** argv) {
     host->resize(1320, 880);
     Harness controls(*page);
     checks.require(controls.valid(), "calibration page contains preview, frame navigation and detection parameter controls");
+    checks.require(!page->findChild<QPushButton*>(QStringLiteral("exportDetectedCentersCsv")),
+                   "the calibration page does not expose a per-frame center CSV export");
     if (!controls.valid()) return 1;
     checks.require(!page->isWindow() && page->parentWidget() == host.get() &&
                        host->currentWidget() == page,
@@ -1318,16 +1596,25 @@ int main(int argc, char** argv) {
                        !page->findChild<QPushButton*>(QStringLiteral("clearCalibrationCandidate")) &&
                        !page->findChild<QLabel*>(QStringLiteral("calibrationTrackSummary")),
                    "track ownership, current-frame candidate selection and manual assignment controls are removed");
-    checks.require(controls.calibrate && controls.applyCalibration && !controls.calibrate->isEnabled() &&
+    checks.require(controls.primaryAction && controls.applyCalibration && !controls.primaryAction->isEnabled() &&
                        !controls.applyCalibration->isEnabled() && controls.mode->count() == 2 &&
-                       controls.mode->currentText() == QStringLiteral("双球标定") && !controls.sequence->isEnabled(),
+                       controls.mode->currentText() == QStringLiteral("双球标定") &&
+                       controls.primaryAction->text() == QStringLiteral("检测全序列并运行标定"),
                    "double-ball and multi-ball calibration modes are available before a projection is loaded");
     checks.require(controls.minRadius->value() == 55.0 && controls.maxRadius->value() == 110.0 &&
                        controls.maxRms->value() == 3.5 && controls.maxCandidates->value() == 32,
                    "embedded detector exposes the expected radius, fit and candidate defaults");
+    const auto spinBoxes = page->findChildren<QAbstractSpinBox*>();
+    checks.require(spinBoxes.size() == 13 && std::all_of(spinBoxes.begin(), spinBoxes.end(),
+                       [](QAbstractSpinBox* editor) {
+                           return editor->buttonSymbols() == QAbstractSpinBox::NoButtons;
+                       }),
+                   "all calibration numeric fields hide the left and right stepper arrows");
 
-    page->setProjection(makeProjection());
+    installProjection(page, makeProjection());
     host->show();
+    QApplication::processEvents();
+    testInputEditorsIgnoreWheel(checks, *page);
     checks.require(controls.waitForFrame(1), "first native UInt16 frame displays its fitted circle on the page");
     checks.require(!hasPreviewDialog(*host), "loading and detecting projections creates no preview dialog");
     checks.require(controls.optionsScroll->isVisible() &&
@@ -1345,7 +1632,8 @@ int main(int argc, char** argv) {
                        controls.canvas->property("sourceImageFormat").toInt() ==
                            static_cast<int>(QImage::Format_Grayscale16),
                    "embedded preview retains the UInt16 grayscale image format");
-    checks.require(CalibPageDetectionSmokeAccess::samples(*page).empty() && !controls.calibrate->isEnabled(),
+    checks.require(CalibPageDetectionSmokeAccess::samples(*page).empty() &&
+                       !CalibPageDetectionSmokeAccess::calibrationReady(*page),
                    "a single previewed candidate does not produce a duplicated double-ball calibration pair");
     const auto artifactDirectory = qEnvironmentVariable("VGPRO_SMOKE_OUTPUT");
     const auto previewPath = QDir(artifactDirectory).filePath(QStringLiteral("integrated-calibration-page.png"));
@@ -1354,31 +1642,25 @@ int main(int argc, char** argv) {
     checks.require(controls.optionsScroll->width() >= 370 && controls.mode->width() > 200 &&
                        !controls.ballDistance->isHidden() && controls.loadTarget->isHidden(),
                    "right panel exposes double-ball parameters and hides the multi-ball JSON input in double-ball mode");
+    checks.require(page->findChild<QPushButton*>(QStringLiteral("resetBallDetectionRoi"))->text() ==
+                       QStringLiteral("重置 ROI"),
+                   "ROI reset uses a concise label");
+    checks.require(!page->findChild<QPushButton*>(QStringLiteral("applyBallDetectionOptions")) &&
+                       !page->findChild<QPushButton*>(QStringLiteral("detectCalibrationSequence")) &&
+                       !page->findChild<QPushButton*>(QStringLiteral("runCalibration")),
+                   "detection, sequence scanning and geometry solve share one primary action");
     const auto previewImage = renderCanvas(*controls.canvas);
     checks.require(previewImage.pixelColor(20, 20) == QColor(QStringLiteral("#101722")),
                    "preview instruction text does not cover the fitted candidate region");
     checks.require(showsCircleAndRadius(previewImage),
                    "preview draws the fitted circle boundary, center cross and radius text beside the circle");
 
-    const auto firstCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("frame_0.csv")));
-    checks.require(matchesCircleCsv(firstCsv, 0, 132.0),
-                   "first-frame CSV contains the correct zero-based frame and subpixel circle coordinates");
     controls.slider->setValue(1);
     checks.require(controls.waitForFrame(2) && controls.frame->value() == 2,
                    "frame slider changes the preview and detector together");
-    const auto secondCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("frame_1.csv")));
-    checks.require(matchesCircleCsv(secondCsv, 1, 188.0),
-                   "second-frame CSV contains that frame's center rather than the previous result");
     controls.previous->click();
     checks.require(controls.waitForFrame(1) && controls.slider->value() == 0,
                    "previous-frame navigation restores the first frame's candidate cache");
-    const auto cachedCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("frame_0_cached.csv")));
-    if (cachedCsv != firstCsv)
-        std::cerr << "CACHED_CSV_DIAGNOSTIC first=" << firstCsv.toStdString()
-                  << " cached=" << cachedCsv.toStdString()
-                  << " status=" << controls.status->text().toStdString() << '\n';
-    checks.require(cachedCsv == firstCsv,
-                   "returning to a cached frame preserves all exported fitted measurements");
     controls.next->click();
     checks.require(controls.waitForFrame(2) && controls.slider->value() == 1,
                    "next-frame navigation keeps frame editor and slider synchronized");
@@ -1400,50 +1682,49 @@ int main(int argc, char** argv) {
     const auto draggedPath = QDir(artifactDirectory).filePath(QStringLiteral("zoomed-dragged-calibration-page.png"));
     checks.require(host->grab().save(draggedPath),
                    "zoomed and dragged page screenshot is saved for visual verification");
-    const auto draggedCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("frame_0_dragged.csv")));
-    checks.require(draggedCsv == firstCsv,
-                   "zooming and dragging preserve native source circle measurements");
 
     controls.minRadius->setValue(90.0);
-    controls.apply->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(*page);
     checks.require(controls.progress->isVisible(), "applying detection parameters starts an in-page progress indicator");
-    checks.require(controls.waitForFrame(1, 0) && !controls.exportButton->isEnabled(),
-                   "minimum radius 90 removes the smaller circle and disables stale CSV export");
+    checks.require(controls.waitForFrame(1, 0),
+                   "minimum radius 90 removes the smaller circle");
     controls.minRadius->setValue(55.0);
     controls.maxRms->setValue(2.0);
-    controls.apply->click();
-    checks.require(controls.waitForFrame(1) && controls.exportButton->isEnabled(),
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(*page);
+    checks.require(controls.waitForFrame(1),
                    "restored radius and updated edge-fit limits rerun the selected frame");
 
-    controls.apply->click();
+    CalibPageDetectionSmokeAccess::applyDetectionOptions(*page);
     controls.frame->setValue(2);
     controls.frame->setValue(1);
     controls.frame->setValue(2);
     checks.require(controls.waitForFrame(2), "rapid frame changes cancel superseded work and finish the last selected frame");
-    const auto rapidCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("frame_1_rapid.csv")));
-    checks.require(matchesCircleCsv(rapidCsv, 1, 188.0),
-                   "rapid frame changes export only the final selected frame's result");
+    checks.require(CalibPageDetectionSmokeAccess::candidates(*page, 1).size() == 1 &&
+                       std::abs(CalibPageDetectionSmokeAccess::candidates(*page, 1).front().x - 188.0) < 1.0,
+                   "rapid frame changes leave only the final frame's fitted center in the cache");
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     checks.require(!hasPreviewDialog(*host), "navigation and parameter reruns keep detection inside the workspace");
 
+    testRoiDrawing(checks, *page, controls);
     testRoiAndAutomaticSamples(checks, *page, controls, output);
     testSequenceDetection(checks, *page, controls);
-    page->setProjection(makeProjection());
+    installProjection(page, makeProjection());
     checks.require(controls.waitForFrame(1), "lifecycle regressions return to the original two-frame projection");
 
-    QPointer<QThread> replacementWorker = completedWorker(*page, *controls.apply);
+    QPointer<QThread> replacementWorker = completedWorker(*page, *controls.primaryAction);
     checks.require(!replacementWorker.isNull(),
                    "projection replacement regression reaches a completed worker with its callback queued");
     if (replacementWorker) {
-        page->setProjection(makeProjection(12.0));
+        installProjection(page, makeProjection(12.0));
         checks.require(replacementWorker.isNull(), "projection replacement destroys the previous finished worker safely");
         checks.require(controls.waitForFrame(1), "replacement projection completes after the old callback is consumed");
-        const auto replacedCsv = exportCurrentFrame(controls.exportButton, output.filePath(QStringLiteral("replacement.csv")));
-        checks.require(matchesCircleCsv(replacedCsv, 0, 144.0),
+        const auto& replacedCandidates = CalibPageDetectionSmokeAccess::candidates(*page, 0);
+        checks.require(replacedCandidates.size() == 1 &&
+                           std::abs(replacedCandidates.front().x - 144.0) < 1.0,
                        "replacement projection clears cached centers from the previous input");
     }
 
-    QPointer<QThread> destructionWorker = completedWorker(*page, *controls.apply);
+    QPointer<QThread> destructionWorker = completedWorker(*page, *controls.primaryAction);
     checks.require(!destructionWorker.isNull(),
                    "parent destruction regression reaches a completed worker with its callback queued");
     QPointer<CalibPage> destroyedPage = page;

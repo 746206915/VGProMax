@@ -28,6 +28,7 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
     workspaceLayout->setSpacing(0);
     workspaceLayout->addWidget(workspace.splitter);
     shell.workspacePages->addWidget(workspacePage);
+    panels.calibPage->setProperty("vgFluentRole", QStringLiteral("page"));
     shell.workspacePages->addWidget(panels.calibPage);
     window.setCentralWidget(shell.central);
 

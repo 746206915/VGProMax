@@ -18,7 +18,7 @@ class ImportWorkflowController final : public QObject {
 
 public:
     using LoadJob = vg::app::AppVolumeLoadJob;
-    using InstallCallback = std::function<bool(RawVolumeData, vg::app::AppProjectionInput::Ptr, QString&)>;
+    using InstallCallback = std::function<bool(RawVolumeData, vg::app::AppProjectionInput::Owner, QString&)>;
 
     ImportWorkflowController(QWidget* dialogParent, QProgressBar* progress,
                              QPushButton* cancel, QObject* parent = nullptr);

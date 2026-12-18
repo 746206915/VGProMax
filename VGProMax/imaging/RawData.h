@@ -101,5 +101,8 @@ bool LoadRawVolume(const QString& path, uint32_t width, uint32_t height, uint32_
                    QString* errorMessage);
 
 bool LoadTiffVolume(const QString& path, RawVolumeData* output, QString* errorMessage);
-uint32_t RawScalarSize(RawScalarType type);
+// Compatibility wrapper for callers using the historical RawData API.
+inline uint32_t RawScalarSize(RawScalarType type) {
+    return static_cast<uint32_t>(vg::imaging::ScalarTypeSize(type));
+}
 QString RawScalarTypeName(RawScalarType type);

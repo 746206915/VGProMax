@@ -12,17 +12,26 @@ namespace vg::app {
 
 class AppVolumeLoadJob;
 
-// One immutable, native-endian, tightly packed stack shared by preview and FDK.
-// Keep a Ptr alive while using any borrowed span. No mutable QByteArray escapes.
+// One immutable, native-endian, tightly packed stack used by preview and FDK.
+// Keep its Owner alive while using any borrowed span. No mutable QByteArray escapes.
 class AppProjectionInput final {
 public:
-    using Ptr = std::shared_ptr<const AppProjectionInput>;
+    // Borrowed view used by pages and controllers. MainWindow owns the object
+    // through Owner and must keep it alive until every borrower has detached.
+    using Ptr = const AppProjectionInput*;
+    using Owner = std::unique_ptr<const AppProjectionInput>;
     using Range = std::pair<double, double>;
+
+    // Type-erased owner for a file mapping. The projection owns this object;
+    // callers only borrow the mapped span returned by bytes()/frame().
+    struct Mapping {
+        virtual ~Mapping() = default;
+    };
 
     // Transfer an application-owned QByteArray without copying pixels. Do not
     // retain a pointer acquired through data() before transferring ownership.
     // In particular a fromRawData() buffer does not own its bytes and is rejected.
-    static Ptr fromOwned(RawVolumeData&& data, QString* error = nullptr) {
+    static Owner fromOwned(RawVolumeData&& data, QString* error = nullptr) {
         if (!IsSupportedImportScalarType(data.type)) {
             if (error) *error = QStringLiteral("投影数据类型不受支持。32 位数据仅支持 Float32。");
             return {};
@@ -33,7 +42,7 @@ public:
             return {};
         }
         if (error) error->clear();
-        return Ptr(new AppProjectionInput(std::move(data)));
+        return Owner(new AppProjectionInput(std::move(data)));
     }
 
     std::uint32_t width() const noexcept { return data_.width; }
@@ -80,12 +89,12 @@ private:
 
     explicit AppProjectionInput(RawVolumeData&& data) : data_(std::move(data)) {}
 
-    AppProjectionInput(RawVolumeData&& data, std::shared_ptr<const void> mapping,
+    AppProjectionInput(RawVolumeData&& data, std::unique_ptr<const Mapping> mapping,
                        std::span<const char> mapped, Range range)
         : data_(std::move(data)), mapping_(std::move(mapping)), mapped_(mapped), mappedRange_(range) {}
 
     RawVolumeData data_;
-    std::shared_ptr<const void> mapping_;
+    std::unique_ptr<const Mapping> mapping_;
     std::span<const char> mapped_;
     std::optional<Range> mappedRange_;
 };

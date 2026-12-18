@@ -16,8 +16,7 @@
 #endif
 
 namespace {
-struct ResidentRecon {
-    vg::app::CudaVolumeView view;
+struct ResidentRecon final : vg::app::ResidentVolume {
     // FDK borrows this exact allocation until Destroy.
     std::vector<uint16_t> lightImage;
     ReconHandle handle = nullptr;
@@ -210,7 +209,7 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         !inputCount || inputCount > std::numeric_limits<size_t>::max() / sizeof(uint16_t) ||
         inputCount != projections.pixels.size() || !projections.pixels.data() ||
         reinterpret_cast<std::uintptr_t>(projections.pixels.data()) % alignof(uint16_t) != 0 ||
-        (!copyProjections && (!projections.owner || projections.owner.use_count() == 0)) || outputCount == 0 ||
+        (!copyProjections && !projections.owner) || outputCount == 0 ||
         (param.DataType != RECON_DATA_FLOAT32 && param.DataType != RECON_DATA_UINT16) ||
         !CheckedProduct(outputCount, vg::imaging::ScalarTypeSize(ToScalarType(param.DataType)), &outputBytes) ||
         (deferSharedOutput && (!keepCudaResident || sharedOutput)) ||
@@ -245,9 +244,8 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
 
     try {
         if (copyProjections) {
-            const auto copy = std::make_shared<const std::vector<uint16_t>>(
-                projections.pixels.begin(), projections.pixels.end());
-            projections = {copy, *copy};
+            projectionCopy_.assign(projections.pixels.begin(), projections.pixels.end());
+            projections = {nullptr, projectionCopy_};
         }
         if (param.lightImage) lightImageCopy.assign(param.lightImage, param.lightImage + lightCount);
     } catch (const std::exception& e) {
@@ -365,6 +363,7 @@ ReconTask::StatusSnapshot ReconTask::Status() const {
 void ReconTask::ReleaseInputs() {
     param_.lightImage = nullptr;
     projections_ = {};
+    std::vector<uint16_t>().swap(projectionCopy_);
     std::vector<uint16_t>().swap(lightImage_);
     allocateOutput_ = {};
     onSelected_ = {};
@@ -407,7 +406,7 @@ void ReconTask::RunWorker(size_t voxelCount) {
     float progress = 0.0f;
     int completedDataType = param_.DataType;
     Result completedResult;
-    std::shared_ptr<ResidentRecon> resident;
+    std::unique_ptr<ResidentRecon> resident;
     const bool createShared = sharedOutput_ && requestedBackend_ != RECON_BACKEND_CPU;
     try {
         if (!IsCancellationRequested()) {
@@ -450,13 +449,13 @@ void ReconTask::RunWorker(size_t voxelCount) {
                 if (cancelRequested_) code = RECON_CANCELLED;
             }
             if (onSelected_) {
-                try {
-                    onSelected_({completedResult.requestedBackend, completedResult.selectedBackend,
-                                 completedResult.cudaDeviceOrdinal, completedResult.cudaDeviceName,
-                                 completedResult.backendFallbackReason});
-                } catch (...) {
-                    // Polling still sees the same metadata; an observer cannot fail a reconstruction.
-                }
+                // This callback is application wiring, not a recovery boundary.
+                // If it throws, the worker's outer failure path records the
+                // exception and releases the handle instead of waiting forever
+                // for an acknowledgement that the callback never delivered.
+                onSelected_({completedResult.requestedBackend, completedResult.selectedBackend,
+                             completedResult.cudaDeviceOrdinal, completedResult.cudaDeviceName,
+                             completedResult.backendFallbackReason});
                 std::unique_lock lock(mutex_);
                 selectionGate_.wait(lock, [this] { return selectionAcknowledged_ || cancelRequested_; });
                 if (cancelRequested_) code = RECON_CANCELLED;
@@ -573,7 +572,7 @@ void ReconTask::RunWorker(size_t voxelCount) {
                     }
                 }
                 if (code == RECON_SUCCESS) {
-                    resident = std::make_shared<ResidentRecon>();
+                    resident = std::make_unique<ResidentRecon>();
                     auto& view = resident->view;
                     view.geometry = DescribeOutputGeometry(param_);
                     view.scalarType = ToScalarType(static_cast<int>(outputType));
@@ -586,7 +585,8 @@ void ReconTask::RunWorker(size_t voxelCount) {
                         view.systemMemory = sharedOutput_.systemMemory;
                         view.deviceOrdinal = sharedOutput_.deviceOrdinal;
                         view.context = sharedOutput_.context;
-                        view.sharedStorage = sharedOutput_.owner;
+                        resident->storage = std::move(sharedOutput_.owner);
+                        view.sharedStorage = resident->storage.get();
                     }
                     if (!view.deviceAddress ||
                         (hasSharedOutput && (!view.vulkanDeviceAddress || !view.vulkanReadySemaphore)) ||
@@ -640,8 +640,7 @@ void ReconTask::RunWorker(size_t voxelCount) {
                 resident->handle = std::exchange(created, nullptr);
                 resident->lightImage.swap(lightImage_);
             }
-            completedResult.cudaVolume = vg::app::CudaVolume(
-                std::shared_ptr<const vg::app::CudaVolumeView>(resident, &resident->view));
+            completedResult.cudaVolume = vg::app::CudaVolume(std::move(resident));
         } else {
             Recon_Destroy(created);
         }

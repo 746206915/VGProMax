@@ -106,6 +106,13 @@ bool axisPointsTowardNominalZ(const ReconParam& p) {
     return z * (1.0 / std::sqrt(x*x + y*y + z*z)) > 1e-4;
 }
 
+bool validCalibrationGeometry(const CalibResult& result) noexcept {
+    return std::isfinite(result.SDD) && std::isfinite(result.SOD) &&
+        std::isfinite(result.DetectorOffsetH) && std::isfinite(result.DetectorOffsetV) &&
+        std::isfinite(result.AxisRotateX) && std::isfinite(result.AxisRotateY) &&
+        std::isfinite(result.AxisOffsetH) && result.SDD > result.SOD && result.SOD > 0.0;
+}
+
 QString actualName(ReconBackend backend) {
     switch (backend) {
     case RECON_BACKEND_CUDA: return QStringLiteral("CUDA");
@@ -155,21 +162,8 @@ bool readJsonUnsigned(const nlohmann::json& object, const char* key, std::uint64
     }
 }
 
-bool readJsonNumberArray(const nlohmann::json& value, std::array<double, 3>& output) {
-    if (!value.is_array() || value.size() != output.size()) return false;
-    for (std::size_t index = 0; index < output.size(); ++index) {
-        if (!value[index].is_number()) return false;
-        try {
-            output[index] = value[index].get<double>();
-        } catch (const nlohmann::json::exception&) {
-            return false;
-        }
-        if (!std::isfinite(output[index])) return false;
-    }
-    return true;
-}
-
-bool readJsonPair(const nlohmann::json& value, std::array<double, 2>& output) {
+template <std::size_t N>
+bool readJsonFiniteArray(const nlohmann::json& value, std::array<double, N>& output) {
     if (!value.is_array() || value.size() != output.size()) return false;
     for (std::size_t index = 0; index < output.size(); ++index) {
         if (!value[index].is_number()) return false;
@@ -756,7 +750,7 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
         error = QStringLiteral("转轴必须朝向名义 +Z 且与参考中平面相交（归一化轴向 Z 分量须大于 0.0001）。");
     else if (!std::isfinite(p.PxSize) || !std::isfinite(p.PySize) || p.PxSize <= 0 || p.PySize <= 0)
         error = QStringLiteral("行、列像元间距必须大于零。");
-    else if (!std::isfinite(p.AngleExtent) || p.AngleExtent <= 0)
+    else if (p.AngleExtent <= 0)
         error = QStringLiteral("扫描角度范围必须大于零。");
     else if (!finite(p.RxStep) || !finite(p.RyStep) || !finite(p.RzStep) ||
              !p.Rxn || !p.Ryn || !p.Rzn || p.RxStep <= 0 || p.RyStep <= 0 || p.RzStep <= 0)
@@ -938,12 +932,12 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
     std::array<double, 2> axisRotateValues{};
     std::array<double, 3> spacingValues{};
     if (!readJsonNumber(*geometry, "sddMm", draft.sdd) || !readJsonNumber(*geometry, "sodMm", draft.sod) ||
-        !readJsonPair(geometry->value("pixelSpacingMm", nlohmann::json{}), pixelSpacingValues) ||
+        !readJsonFiniteArray(geometry->value("pixelSpacingMm", nlohmann::json{}), pixelSpacingValues) ||
         !readJsonNumber(*geometry, "startAngleDegrees", draft.startAngle) ||
         !readJsonNumber(*geometry, "angleExtentDegrees", draft.angleExtent) ||
         !readJsonInt(*geometry, "rotateDirection", draft.direction) ||
-        !readJsonPair(geometry->value("detectorOffsetMm", nlohmann::json{}), detectorOffsetValues) ||
-        !readJsonPair(geometry->value("axisRotateDegrees", nlohmann::json{}), axisRotateValues) ||
+        !readJsonFiniteArray(geometry->value("detectorOffsetMm", nlohmann::json{}), detectorOffsetValues) ||
+        !readJsonFiniteArray(geometry->value("axisRotateDegrees", nlohmann::json{}), axisRotateValues) ||
         !readJsonNumber(*geometry, "axisOffsetHMm", draft.axisOffsetH)) {
         error = QStringLiteral("扫描几何参数格式无效。");
         return false;
@@ -955,9 +949,9 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
     draft.axisRotateX = axisRotateValues[0];
     draft.axisRotateY = axisRotateValues[1];
     if (!readJsonUnsignedArray(output->value("voxelCounts", nlohmann::json{}), draft.counts) ||
-        !readJsonNumberArray(output->value("spacingMm", nlohmann::json{}), spacingValues) ||
-        !readJsonNumberArray(output->value("centerOffsetMm", nlohmann::json{}), draft.pose.offsetMm) ||
-        !readJsonNumberArray(output->value("rotationDegrees", nlohmann::json{}), draft.pose.rotationDegrees) ||
+        !readJsonFiniteArray(output->value("spacingMm", nlohmann::json{}), spacingValues) ||
+        !readJsonFiniteArray(output->value("centerOffsetMm", nlohmann::json{}), draft.pose.offsetMm) ||
+        !readJsonFiniteArray(output->value("rotationDegrees", nlohmann::json{}), draft.pose.rotationDegrees) ||
         !readJsonInt(*output, "dataType", draft.dataType)) {
         error = QStringLiteral("输出体参数格式无效。");
         return false;
@@ -1008,8 +1002,9 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
         error = QStringLiteral("参数超出界面允许范围。");
         return false;
     }
-    if (!parametersError(draft).isEmpty()) {
-        error = parametersError(draft);
+    const auto draftError = parametersError(draft);
+    if (!draftError.isEmpty()) {
+        error = draftError;
         return false;
     }
     if (previewOutputPose_ && (draft.pose != values_.pose || draft.axisOffsetH != values_.axisOffsetH ||
@@ -1045,10 +1040,7 @@ void ReconPanel::setProjectionDimensions(unsigned int width, unsigned int height
 
 std::array<unsigned int, 5> ReconPanel::projectionDimensions() const { return values_.projection; }
 bool ReconPanel::applyCalibration(const CalibResult& result) {
-    if (running_ || !std::isfinite(result.SDD) || !std::isfinite(result.SOD) ||
-        !std::isfinite(result.DetectorOffsetH) || !std::isfinite(result.DetectorOffsetV) ||
-        !std::isfinite(result.AxisRotateX) || !std::isfinite(result.AxisRotateY) ||
-        !std::isfinite(result.AxisOffsetH) || !(result.SDD > result.SOD && result.SOD > 0.0)) return false;
+    if (running_ || !validCalibrationGeometry(result)) return false;
     values_.sdd = result.SDD;
     values_.sod = result.SOD;
     values_.detectorOffsetH = result.DetectorOffsetH;
@@ -1071,10 +1063,7 @@ bool ReconPanel::applyCalibration(const CalibResult& result, const CalibConfig& 
           config.ImageHeight != loadedProjectionDimensions_[1] ||
           config.ImageQuantity != loadedProjectionDimensions_[2]))) return false;
     if (dialog_) dialog_->reject();
-    if (!std::isfinite(result.SDD) || !std::isfinite(result.SOD) ||
-        !std::isfinite(result.DetectorOffsetH) || !std::isfinite(result.DetectorOffsetV) ||
-        !std::isfinite(result.AxisRotateX) || !std::isfinite(result.AxisRotateY) ||
-        !std::isfinite(result.AxisOffsetH) || !(result.SDD > result.SOD && result.SOD > 0.0)) return false;
+    if (!validCalibrationGeometry(result)) return false;
     values_.sdd = result.SDD;
     values_.sod = result.SOD;
     values_.detectorOffsetH = result.DetectorOffsetH;

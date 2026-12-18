@@ -9,12 +9,59 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <string>
 #include <mutex>
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+namespace vg::app {
+class AppProjectionInput;
+}
+
+// Type-erased unique ownership for a host result buffer. ReconTask does not
+// need to know the concrete buffer type; the producer supplies its deleter
+// and the consumer releases it exactly once after copying/moving the bytes.
+class ReconOwnedBuffer final {
+public:
+    using Deleter = void(*)(void*) noexcept;
+
+    ReconOwnedBuffer() noexcept = default;
+    ReconOwnedBuffer(const ReconOwnedBuffer&) = delete;
+    ReconOwnedBuffer& operator=(const ReconOwnedBuffer&) = delete;
+    ReconOwnedBuffer(ReconOwnedBuffer&& other) noexcept
+        : pointer_(std::exchange(other.pointer_, nullptr)), deleter_(std::exchange(other.deleter_, nullptr)) {}
+    ReconOwnedBuffer& operator=(ReconOwnedBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            pointer_ = std::exchange(other.pointer_, nullptr);
+            deleter_ = std::exchange(other.deleter_, nullptr);
+        }
+        return *this;
+    }
+    ~ReconOwnedBuffer() { reset(); }
+
+    explicit operator bool() const noexcept { return pointer_ != nullptr; }
+    void* get() const noexcept { return pointer_; }
+    void reset() noexcept {
+        if (pointer_ && deleter_) deleter_(pointer_);
+        pointer_ = nullptr;
+        deleter_ = nullptr;
+    }
+
+    template<typename T>
+    static ReconOwnedBuffer from(std::unique_ptr<T> value) noexcept {
+        ReconOwnedBuffer result;
+        result.pointer_ = value.release();
+        result.deleter_ = [](void* pointer) noexcept { delete static_cast<T*>(pointer); };
+        return result;
+    }
+
+private:
+    void* pointer_ = nullptr;
+    Deleter deleter_ = nullptr;
+};
 
 class ReconTask final {
 public:
@@ -27,7 +74,7 @@ public:
     };
 
     struct WritableOutput {
-        std::shared_ptr<void> owner;
+        ReconOwnedBuffer owner;
         void* data = nullptr;
         std::size_t byteCount = 0;
     };
@@ -47,9 +94,9 @@ public:
     using SelectionCallback = std::function<void(const BackendSelection&)>;
 
     struct ProjectionInput {
-        // The owner must keep the complete contiguous span immutable and alive
-        // until released; a borrowed pointer without an owner is not accepted.
-        std::shared_ptr<const void> owner;
+        // Borrowed from the caller. The caller must keep the complete
+        // contiguous span immutable and alive until the task has settled.
+        const vg::app::AppProjectionInput* owner = nullptr;
         std::span<const uint16_t> pixels;
     };
 
@@ -59,7 +106,7 @@ public:
         vg::imaging::ScalarType scalarType = vg::imaging::ScalarType::Float32;
         std::vector<float> floatVoxels;
         std::vector<uint16_t> uint16Voxels;
-        std::shared_ptr<void> hostOutput;
+        ReconOwnedBuffer hostOutput;
         std::size_t hostOutputBytes = 0;
         vg::app::CudaVolume cudaVolume;
         std::string message;
@@ -137,6 +184,9 @@ private:
     ReconFilterType activeFilterType_ = RECON_FILTER_RAMP;
     bool activeParkerWeighting_ = false;
     ProjectionInput projections_;
+    // Storage for the owning Start(...) overload. Keeping this buffer as a
+    // task member avoids a second ownership mechanism for copied projections.
+    std::vector<uint16_t> projectionCopy_;
     std::vector<uint16_t> lightImage_;
     OutputAllocator allocateOutput_;
     SelectionCallback onSelected_;

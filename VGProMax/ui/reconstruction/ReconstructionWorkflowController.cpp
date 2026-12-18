@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <stdexcept>
 #include <utility>
 
 namespace vg::ui {
@@ -27,7 +26,13 @@ ReconstructionWorkflowController::ReconstructionWorkflowController(ReconPanel& p
 
 void ReconstructionWorkflowController::setProjection(app::AppProjectionInput::Ptr projection) {
     Q_ASSERT(QThread::currentThread() == panel_.thread());
-    Q_ASSERT(projection && !shuttingDown_ && !isActive());
+    Q_ASSERT(!shuttingDown_ && !isActive());
+    installPermit_.reset();
+    // Destroying the controller joins any reconstruction worker and clears
+    // the panel's borrowed input before MainWindow releases its Owner.
+    controller_.reset();
+    if (!projection) return;
+
     const auto width = projection->width();
     const auto height = projection->height();
     const auto depth = projection->depth();
@@ -38,9 +43,6 @@ void ReconstructionWorkflowController::setProjection(app::AppProjectionInput::Pt
         status += QStringLiteral("。FDKRecon 当前要求 UInt16 投影。");
     panel_.setStatusText(status);
 
-    installPermit_.reset();
-    // Destruction clears the panel's input and joins the old worker.
-    controller_.reset();
     controller_ = std::make_unique<ReconController>(&panel_, std::move(projection),
         std::bind_front(&ReconstructionWorkflowController::installHostResult, this), nullptr,
         std::bind_front(&ReconstructionWorkflowController::beforeStart, this));

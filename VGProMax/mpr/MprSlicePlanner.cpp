@@ -232,7 +232,7 @@ MprSlicePlanResult prepareMprSlices(
         oblique[index] = volumeOblique || !axisAligned(frame.u) || !axisAligned(frame.v);
         spans[index] = {2.0 * (projectedVolumeHalfSpan(geometry, frame.u) + std::abs(dot(frame.offset, frame.u))),
                         2.0 * (projectedVolumeHalfSpan(geometry, frame.v) + std::abs(dot(frame.offset, frame.v)))};
-        if (index < minimumHalfSpansMm.size() && minimumHalfSpansMm[index] > 0.0) {
+        if (minimumHalfSpansMm[index] > 0.0) {
             const double fixedHalfSpan = minimumHalfSpansMm[index];
             spans[index][0] = std::max(spans[index][0], 2.0 * fixedHalfSpan);
             spans[index][1] = std::max(spans[index][1], 2.0 * fixedHalfSpan);

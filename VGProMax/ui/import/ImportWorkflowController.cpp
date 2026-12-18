@@ -149,7 +149,7 @@ void ImportWorkflowController::poll() {
         break;
     case LoadJob::Phase::Ready: {
         RawVolumeData loaded;
-        vg::app::AppProjectionInput::Ptr projection;
+        vg::app::AppProjectionInput::Owner projection;
         QString error;
         bool success = false;
         qCDebug(importLifecycle) << "Import" << token_ << "preflight/read completed";

@@ -154,7 +154,7 @@ struct Rotation {
 // radius. Keeping this mapping fixed across gestures lets a reverse drag undo
 // a prior drag exactly, even when the body is non-cubic.
 [[nodiscard]] inline std::optional<double> VolumeTrackballRadiusMm(
-        const VolumeGrid& grid, detail::Rotation) noexcept {
+        const VolumeGrid& grid) noexcept {
     std::array<double, 3> halfExtent{};
     for (std::size_t axis = 0; axis < halfExtent.size(); ++axis) {
         if (grid.sizeXYZ[axis] == 0 || !std::isfinite(grid.spacingMm[axis]) ||
@@ -231,22 +231,6 @@ struct TrackballAxes {
 // screen point is relative to the projected actor center and normalized by
 // the projected half-diagonal. Project points beyond the virtual sphere onto
 // its boundary so drags near the viewport edge can still rotate the volume.
-[[nodiscard]] inline std::optional<Vec2> VolumeTrackballRotationDegrees(
-        Vec2 previous, Vec2 current) noexcept {
-    const double previousRadiusSquared = previous.x * previous.x + previous.y * previous.y;
-    const double currentRadiusSquared = current.x * current.x + current.y * current.y;
-    if (!std::isfinite(previous.x) || !std::isfinite(previous.y) ||
-        !std::isfinite(current.x) || !std::isfinite(current.y) ||
-        previousRadiusSquared > 1.0 || currentRadiusSquared > 1.0)
-        return std::nullopt;
-
-    const double viewUpAngle = (std::asin(current.x) - std::asin(previous.x)) * (180.0 / detail::Pi);
-    // VTK display Y increases upward, so right-axis angle is oldY - newY.
-    const double viewRightAngle = (std::asin(previous.y) - std::asin(current.y)) * (180.0 / detail::Pi);
-    if (!std::isfinite(viewUpAngle) || !std::isfinite(viewRightAngle)) return std::nullopt;
-    return Vec2{viewUpAngle, viewRightAngle};
-}
-
 // Reconstructed volumes step the layer along their local Z axis. Other volume
 // sources retain the old world-Z slider span. All three planes pass through P;
 // their independently anchored image centers need not equal P.
@@ -318,12 +302,6 @@ struct TrackballAxes {
         Plane active, double screenAngleDegrees) noexcept {
     if (!std::isfinite(screenAngleDegrees)) return std::nullopt;
     return active == Plane::XY ? screenAngleDegrees : -screenAngleDegrees;
-}
-
-[[nodiscard]] inline std::optional<double> CrosshairRotationFromScreenDrag(
-        Plane active, Vec2 fromScreen, Vec2 toScreen) noexcept {
-    const auto angle = ScreenAngleDegrees(fromScreen, toScreen);
-    return angle ? CrosshairRotationFromScreenAngle(active, *angle) : std::nullopt;
 }
 
 class Geometry {

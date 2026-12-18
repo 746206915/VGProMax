@@ -167,13 +167,31 @@ void MainWindow::updateVolumeActions() {
     mprWorkspace_->setEditingAllowed(canImport);
 }
 
-bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Ptr projection, QString& error) {
+bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection,
+                                     QString& error) {
     if (projection) {
         Q_ASSERT(!reconstruction_->isActive());
-        if (!projectionPage_->setProjection(projection, error)) return false;
-        calibration_->setProjection(projection);
-        reconstruction_->setProjection(projection);
-        grayWindow_->installProjectionHistogram(*projection);
+        const auto* previous = projectionOwner_.get();
+        const auto* borrowed = projection.get();
+        try {
+            if (!projectionPage_->setProjection(borrowed, error)) return false;
+            calibration_->setProjection(borrowed);
+            reconstruction_->setProjection(borrowed);
+            grayWindow_->installProjectionHistogram(*projection);
+        } catch (...) {
+            // The incoming Owner is still alive while unwinding. Restore the
+            // previous borrowed view before it goes out of scope; otherwise a
+            // page could retain a pointer to the just-failed local Owner.
+            projectionPage_->releaseProjection();
+            calibration_->setProjection(previous);
+            reconstruction_->setProjection(previous);
+            if (previous) grayWindow_->installProjectionHistogram(*previous);
+            throw;
+        }
+        // Old borrowers have detached or joined before this replaces the
+        // previous owner. Keep the incoming Owner local until all new borrows
+        // have been installed.
+        projectionOwner_ = std::move(projection);
         dataTabs_->setCurrentWidget(projectionPage_);
         setProjectionIndicator(true);
     } else if (!volumeDisplay_->installImported(std::move(volume), *mprWorkspace_, error)) {
@@ -194,11 +212,14 @@ void MainWindow::stopVolumeOperations() {
     if (mprWorkspace_) mprWorkspace_->setEditingAllowed(false);
     if (importController_) importController_->stopForShutdown();
     if (reconstruction_) reconstruction_->stopForShutdown();
-    // Task cancellation/join precedes unmapping its input.
+    if (calibration_) calibration_->setProjection(nullptr);
+    // All worker/page borrowers are detached before the owning projection is
+    // released. Recon and calibration setters synchronously join their work.
     if (projectionPage_) {
         projectionPage_->releaseProjection();
         setProjectionIndicator(false);
     }
+    projectionOwner_.reset();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

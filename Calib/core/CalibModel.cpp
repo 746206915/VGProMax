@@ -17,7 +17,6 @@ struct StartGuess {
   std::array<double, 13> parameters{};
   double startAngleDeg = 0.0;
   int shapeMirror = 1;
-  int axialSign = 1;
 };
 
 bool getExtrema(const Problem &problem, double eta, Extrema &out) {
@@ -56,18 +55,22 @@ bool getExtrema(const Problem &problem, double eta, Extrema &out) {
 bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
                           const CalibCenterSample *samples, size_t sampleCount,
                           bool requireCompleteFrames, Problem &out,
-                          std::string &error) {
+                          std::string &error, ProblemBuildError *status) {
   out = Problem{};
   error.clear();
+  if (status)
+    *status = ProblemBuildError::None;
   if (!samples || sampleCount == 0 ||
       sampleCount > static_cast<size_t>(INT_MAX / 2) ||
-      sampleCount > UINT32_MAX || config.ImageWidth < 2 ||
+      config.ImageWidth < 2 ||
       config.ImageHeight < 2 || config.ImageQuantity == 0 ||
       !(config.PxSize > 0) || !(config.PySize > 0) ||
       !std::isfinite(config.PxSize) || !std::isfinite(config.PySize) ||
       !(config.AngleExtent > 0) || !std::isfinite(config.AngleExtent) ||
       config.RotateDirection < 0 || config.RotateDirection > 1) {
     error = "invalid config or empty center samples";
+    if (status)
+      *status = ProblemBuildError::InvalidArgument;
     return false;
   }
   std::vector<uint32_t> perBall(ballCount, 0),
@@ -88,17 +91,20 @@ bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
         sample.centerYpx < 0 || sample.centerXpx >= config.ImageWidth ||
         sample.centerYpx >= config.ImageHeight) {
       error = "center sample index or coordinate is invalid";
+      if (status)
+        *status = ProblemBuildError::InvalidArgument;
       return false;
     }
     const uint64_t identity =
         static_cast<uint64_t>(sample.frameIndex) * ballCount + sample.ballIndex;
     if (!identities.insert(identity).second) {
       error = "duplicate center sample for a frame and ball";
+      if (status)
+        *status = ProblemBuildError::InvalidArgument;
       return false;
     }
-    out.samples.push_back({sample.frameIndex, sample.frameIndex,
-                           sample.ballIndex, sample.centerXpx,
-                           sample.centerYpx});
+    out.samples.push_back({sample.frameIndex, sample.ballIndex,
+                           sample.centerXpx, sample.centerYpx});
     ++perBall[sample.ballIndex];
     ++perFrame[sample.frameIndex];
     out.angles[sample.frameIndex] =
@@ -108,6 +114,8 @@ bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
   for (uint32_t count : perBall)
     if (count < 8) {
       error = "each ball requires at least 8 measured frames";
+      if (status)
+        *status = ProblemBuildError::NotEnoughSamples;
       return false;
     }
   if (requireCompleteFrames) {
@@ -115,6 +123,8 @@ bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
       if (count != 0 && count != ballCount) {
         error = "multi-ball frames must contain every target exactly once; "
                 "omit incomplete frames to preserve Y-order identity";
+        if (status)
+          *status = ProblemBuildError::InvalidArgument;
         return false;
       }
   }
@@ -139,7 +149,7 @@ bool physical(const Problem &problem, const double *p, int mirror) {
       phantom.x = -phantom.x;
     const Vec3 q = pose * phantom + g.phantomTranslation;
     const Vec3 point =
-        rotate(q - g.axisPoint, g.axisDirection, problem.angles[sample.frame]) +
+        rotate(q - g.axisPoint, g.axisDirection, problem.angles[sample.frameIndex]) +
         g.axisPoint;
     if (!(point.z > 0 && point.z < g.source.z))
       return false;
@@ -150,20 +160,26 @@ bool physical(const Problem &problem, const double *p, int mirror) {
 } // namespace
 
 bool buildProblem(const CalibConfig &config, const CalibCenterSample *samples,
-                  size_t sampleCount, Problem &out, std::string &error) {
+                  size_t sampleCount, Problem &out, std::string &error,
+                  ProblemBuildError *status) {
   return buildMeasuredProblem(config, 2, samples, sampleCount, false, out,
-                              error);
+                              error, status);
 }
 
 bool buildMultiProblem(const CalibConfig &config, uint32_t ballCount,
                        const CalibCenterSample *samples, size_t sampleCount,
-                       Problem &out, std::string &error) {
+                       Problem &out, std::string &error,
+                       ProblemBuildError *status) {
+  if (status)
+    *status = ProblemBuildError::None;
   if (ballCount < 3 || ballCount > CALIB_MAX_TARGETS) {
     error = "multi-ball calibration requires 3 to 32 target points";
+    if (status)
+      *status = ProblemBuildError::InvalidArgument;
     return false;
   }
   return buildMeasuredProblem(config, ballCount, samples, sampleCount, true,
-                              out, error);
+                              out, error, status);
 }
 
 bool buildMultiShape(Problem &problem, const CalibTargetPoint *targets,
@@ -372,8 +388,8 @@ bool buildDistanceShape(Problem &problem, const double *distances,
   }
   double averageHeight = 0;
   for (uint32_t ball = 0; ball < count; ++ball) {
-    if (observations[ball] < 8) {
-      error = "each target requires at least 8 measured frames";
+    if (observations[ball] == 0) {
+      error = "each target requires at least one measured frame";
       return false;
     }
     meanHeight[ball] /= observations[ball];
@@ -499,8 +515,6 @@ bool estimateInitialGeometry(const Problem &problem, InitialEstimate &out,
 
 Unpacked unpack(const double* p){return {{p[0],p[1],p[2]},{p[3],0,p[4]},unit({p[5],1,p[6]}),{p[7],p[8],p[9]},{p[10],p[11],p[12]}};}
 
-Vec3 projectWorldPoint(const Problem&,Vec3 point,double& depth){depth=point.z;return point;}
-
 void residuals(const Problem &problem, const double *parameters,
                double *outResiduals) {
   const Unpacked g = unpack(parameters);
@@ -512,7 +526,7 @@ void residuals(const Problem &problem, const double *parameters,
   for (size_t i = 0; i < count; ++i) {
     const auto &sample = problem.samples[i];
     const Vec3 p = rotate(q[sample.ball] - g.axisPoint, g.axisDirection,
-                          problem.angles[sample.frame]) +
+                          problem.angles[sample.frameIndex]) +
                    g.axisPoint;
     const double scale = g.source.z / (g.source.z - p.z);
     const double x = g.source.x + scale * (p.x - g.source.x),
@@ -626,7 +640,6 @@ bool fitGeometry(const Problem &problem, const InitialEstimate &initial,
         p[12] = axisSeed.z - center.z;
         guess.startAngleDeg = theta * 180 / pi;
         guess.shapeMirror = mirror;
-        guess.axialSign = axialSign;
         starts.push_back(guess);
       }
     }
@@ -664,11 +677,10 @@ bool fitGeometry(const Problem &problem, const InitialEstimate &initial,
   }
   out.bestStartAngleDeg = starts[bestIndex].startAngleDeg;
   out.shapeMirror = starts[bestIndex].shapeMirror;
-  out.axialSign = starts[bestIndex].axialSign;
   return true;
 }
 
-bool convertToReconGeometry(const Problem& problem,const FitResult& fit,GeometryResult& out,std::string& error){
+bool convertToReconGeometry(const FitResult& fit,GeometryResult& out,std::string& error){
     error.clear();const Unpacked g=unpack(fit.parameters.data());
     const double dnorm=norm(g.axisDirection);if(!(dnorm>1e-12)){error="invalid fitted axis direction";return false;}
     const Vec3 d=g.axisDirection/dnorm;
@@ -691,7 +703,6 @@ bool convertToReconGeometry(const Problem& problem,const FitResult& fit,Geometry
     if(!(out.SDD>out.SOD&&out.SOD>0)||!std::isfinite(out.DetectorOffsetH)||!std::isfinite(out.DetectorOffsetV)){
         error="converted VGPro FDK geometry is invalid";return false;
     }
-    (void)problem;
     return true;
 }
 void calculateQuality(const Problem& problem,const FitResult& fit,CalibResult& out){

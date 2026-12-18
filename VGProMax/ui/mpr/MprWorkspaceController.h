@@ -180,8 +180,6 @@ private:
     void changeLayout(int index);
     void roiToggled(bool enabled);
     void refreshReconstructionRoi();
-    bool applyVolume3DGesture(bool rotation, mpr::interaction::detail::Rotation rotationDelta,
-                              Vec3 translationMm);
     void updateRotationHelp(mpr::interaction::Mode mode);
     void changeRotationMode(mpr::interaction::Mode mode);
     void syncSliceAngles(bool discardDrafts = false);

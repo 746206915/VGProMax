@@ -1,6 +1,7 @@
 #include "MprCore.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -52,7 +53,8 @@ float Read(const VolumeView& volume, std::size_t index) {
         return vg::imaging::Float16ToFloat(v);
     }
     }
-    return 0.0f;
+    assert(false && "validated volume has an unsupported scalar type");
+    return 0.0f; // Keep a defined fallback for release builds and compilers.
 }
 
 float Sample(const VolumeView& volume, double x, double y, double z,

@@ -109,7 +109,9 @@ void MprWorkspaceController::prepareReconstructionModeState(const app::VolumeGeo
     next.bodyFrameSupportExtents = {};
     next.centers = {};
     next.locatorOffset = {};
-    next.layer = std::clamp(next.layer, 0, static_cast<int>(geometry.sizeXYZ[2]) - 1);
+    next.centerDrafts.fill(false);
+    next.centerDraftText = {};
+    next.layer = static_cast<int>((geometry.sizeXYZ[2] - 1) / 2);
     next.pivot = mprInput::CommonPivot(mprGrid(geometry), {}, static_cast<std::uint32_t>(next.layer),
                                         gridRotation.has_value());
     if (!next.pivot) return;

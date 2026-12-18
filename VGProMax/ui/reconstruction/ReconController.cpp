@@ -184,9 +184,8 @@ RawVolumePose ReconstructionPose(const ReconParam& submitted) {
 
 ReconController::ReconController(ReconPanel* panel, vg::app::AppProjectionInput::Ptr projection,
                                  ResultCallback installVolume, QObject* parent, StartCallback beforeStart)
-    : QObject(parent), panel_(panel), projection_(std::move(projection)),
-      installVolume_(installVolume ? std::make_shared<ResultCallback>(std::move(installVolume)) : nullptr),
-      beforeStart_(beforeStart ? std::make_shared<StartCallback>(std::move(beforeStart)) : nullptr) {
+    : QObject(parent), panel_(panel), projection_(projection),
+      installVolume_(std::move(installVolume)), beforeStart_(std::move(beforeStart)) {
     pollTimer_ = new QTimer(this);
     pollTimer_->setInterval(50);
     connect(pollTimer_, &QTimer::timeout, this, &ReconController::poll);
@@ -340,7 +339,7 @@ bool ReconController::runStartGate(StartStage stage) {
     cancelStartRequested_ = false;
     QString error;
     try {
-        (*callback)(stage, submitted, backend);
+        callback(stage, submitted, backend);
     } catch (const std::exception& exception) {
         error = QString::fromUtf8(exception.what());
         if (error.isEmpty()) error = QStringLiteral("The application declined to start reconstruction.");
@@ -367,7 +366,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
     pendingStartError_.clear();
     panel_->cancelButton()->setEnabled(false);
     std::vector<uint16_t> lightImage;
-    auto projection = projection_;
+    const auto* projection = projection_;
     const auto pixels = projection ? projection->uint16Pixels() : std::span<const uint16_t>{};
     if (pixels.empty()) {
         fail(QStringLiteral("No valid UInt16 projection storage is available."));
@@ -414,11 +413,11 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
         }
         if (convertResidentOutputToUInt16_) taskParam.DataType = RECON_DATA_FLOAT32;
         taskParam.lightImage = lightImage.empty() ? nullptr : lightImage.data();
-        started = task_.StartForDisplay(taskParam, {std::move(projection), pixels}, requestedBackend_,
+        started = task_.StartForDisplay(taskParam, {projection, pixels}, requestedBackend_,
             [](size_t byteCount) {
-                auto bytes = std::make_shared<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
+                auto bytes = std::make_unique<QByteArray>(static_cast<qsizetype>(byteCount), Qt::Uninitialized);
                 auto* output = bytes->data();
-                return ReconTask::WritableOutput{std::move(bytes), output, byteCount};
+                return ReconTask::WritableOutput{ReconOwnedBuffer::from(std::move(bytes)), output, byteCount};
             }, [this, id = requestId_](const ReconTask::BackendSelection& selection) {
                 QMetaObject::invokeMethod(this, [this, id, selection] {
                     publishActualBackend(id, selection);
@@ -441,7 +440,7 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
 }
 
 void ReconController::setDeviceResultCallback(DeviceResultCallback installVolume) {
-    installDeviceVolume_ = installVolume ? std::make_shared<DeviceResultCallback>(std::move(installVolume)) : nullptr;
+    installDeviceVolume_ = std::move(installVolume);
 }
 
 void ReconController::setSharedOutputAllocator(SharedOutputAllocator allocateOutput) {
@@ -589,7 +588,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         }
         const QPointer<ReconController> guard(this);
         try {
-            (*callback)(std::move(result.cudaVolume));
+            callback(std::move(result.cudaVolume));
         } catch (const std::exception& exception) {
             if (guard) fail(QStringLiteral("CUDA volume installation failed: %1").arg(QString::fromUtf8(exception.what())));
             return;
@@ -615,12 +614,12 @@ void ReconController::deliverResult(std::uint64_t requestId) {
     const RawScalarType expectedType = isUInt16 ? RawScalarType::UInt16 : RawScalarType::Float32;
     size_t expectedCount = 0;
     qsizetype bytes = 0;
-    auto output = std::static_pointer_cast<QByteArray>(std::move(result.hostOutput));
+    auto* output = static_cast<QByteArray*>(result.hostOutput.get());
     if (result.code != RECON_SUCCESS || result.dataType != request_.DataType || result.scalarType != expectedType ||
         !CheckedElementCount(request_.Rxn, request_.Ryn, request_.Rzn, expectedCount) ||
         !CheckedByteCount(expectedCount, vg::imaging::ScalarTypeSize(expectedType), bytes) ||
         !output || output->size() != bytes || result.hostOutputBytes != static_cast<size_t>(bytes)) {
-        output.reset();
+        result.hostOutput.reset();
         fail(QStringLiteral("Reconstruction result does not match the submitted volume dimensions or data type."));
         return;
     }
@@ -629,6 +628,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
     try {
         RawVolumeData volume;
         volume.bytes = std::move(*output);
+        result.hostOutput.reset();
         volume.width = request_.Rxn;
         volume.height = request_.Ryn;
         volume.depth = request_.Rzn;
@@ -639,7 +639,7 @@ void ReconController::deliverResult(std::uint64_t requestId) {
         volume.type = expectedType;
         volume.sourcePath = QStringLiteral("reconstruction");
         const auto callback = installVolume_;
-        (*callback)(std::move(volume));
+        callback(std::move(volume));
     } catch (const std::bad_alloc&) {
         if (guard) fail(QStringLiteral("Not enough memory to install reconstruction result."));
         return;
@@ -677,9 +677,10 @@ void ReconController::finish(const QString& status, const QString& error) {
     }
     phase_ = Phase::Idle;
     pendingStartError_.clear();
-    if (beforeStart_) {
-        try { (*beforeStart_)(StartStage::Settled, request_, requestedBackend_); } catch (...) {}
-    }
+    // Settled is an internal lifecycle callback. Let a broken teardown
+    // contract propagate instead of silently claiming that the request ended
+    // normally while an old volume may still be leased.
+    if (beforeStart_) beforeStart_(StartStage::Settled, request_, requestedBackend_);
 }
 
 void ReconController::fail(const QString& message) {

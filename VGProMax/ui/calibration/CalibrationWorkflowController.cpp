@@ -16,7 +16,7 @@ CalibrationWorkflowController::CalibrationWorkflowController(CalibPage& page, Re
 }
 
 void CalibrationWorkflowController::setProjection(app::AppProjectionInput::Ptr projection) {
-    page_.setProjection(std::move(projection));
+    page_.setProjection(projection);
 }
 
 void CalibrationWorkflowController::applyGeometry(const CalibResult& result, const CalibConfig& config) {

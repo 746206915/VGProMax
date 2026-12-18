@@ -260,7 +260,6 @@ void VolumeDisplayController::installCuda3D(std::uint64_t revision, float low, f
     }
     QString reason;
     switch (result) {
-    case Status::Installed: break;
     case Status::WrongAdapter: reason = QStringLiteral("3D Vulkan 设备不是重建所用的 CUDA 设备"); break;
     case Status::NotReady: reason = QStringLiteral("3D Vulkan 设备未完成初始化"); break;
     case Status::Unsupported: reason = QStringLiteral("当前设备不支持 CUDA/Vulkan 3D 互操作"); break;

@@ -29,9 +29,9 @@ public:
     virtual bool signalReady() noexcept = 0;
 };
 
-std::shared_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
+std::unique_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
                                             void* writableSemaphoreHandle, void* readySemaphoreHandle);
-std::shared_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
+std::unique_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
                                                   void* writableSemaphoreHandle, void* readySemaphoreHandle);
 
 bool createSharedBuffer(int ordinal, std::uint64_t byteLength, bool permitSystemMemory,
@@ -48,7 +48,7 @@ public:
     virtual bool drain() noexcept = 0;
 };
 
-std::unique_ptr<Transfer> importImage(const app::CudaVolume& volume,
+std::unique_ptr<Transfer> importImage(app::CudaVolumeRef volume,
     void* memory, void* released, void* ready, std::uint64_t allocationBytes);
 
 } // namespace vg::volume3d::cuda
