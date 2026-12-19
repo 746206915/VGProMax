@@ -18,7 +18,7 @@ VGProMax/
 ├── FDKRecon/                   # 重建 DLL
 ├── VolumeSlice/                # CPU、CUDA 和 Vulkan Compute 切片 DLL
 ├── AutoSliceLocator/           # 可选自动定位切片算法 DLL
-├── scripts/                    # 依赖、Qt运行库、源码快照、发布与模块边界脚本
+├── scripts/                    # 依赖准备与 Qt 运行库部署脚本
 ├── VGProMax/                   # Qt 桌面应用
 │   ├── app/                    # 应用入口和运行时会话
 │   ├── imaging/                # 影像导入与体数据
@@ -75,14 +75,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ExternalDepe
 msbuild VGProMax.slnx /m /p:Configuration=Release /p:Platform=x64
 ```
 
-新设备可以直接运行统一入口。它会自动定位 Visual Studio、Qt VS Tools 和 Qt kit，确认 CUDA Toolkit 13.5 已安装后准备依赖、构建并启动应用。CUDA Toolkit 或 Visual Studio 集成缺失时入口会报错停止。使用 `-BuildOnly` 时跳过 Qt 运行库部署步骤，生成后退出且不启动应用：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-And-Run.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-And-Run.ps1 -BuildOnly
-```
-
-Vulkan SDK 从环境变量 `VULKAN_SDK` 定位。路径不同的设备可以显式传入 `-QtInstall`、`-VulkanSdk`、`-CudaToolkitDir` 或 `-DependenciesRoot`。脚本会从固定版本的官方上游获取 nlohmann/json 和 libtiff，依赖源码、构建产物和缓存均由 `.gitignore` 排除，不会写入 Git。后续直接在 Visual Studio 中生成应用项目也会自动检查并准备对应配置的依赖。
+Vulkan SDK 从环境变量 `VULKAN_SDK` 定位。直接在 Visual Studio 中生成应用项目时，MSBuild 会自动检查并准备对应配置的依赖；依赖源码、构建产物和缓存均由 `.gitignore` 排除，不会写入 Git。
 
 桌面应用的 `Debug|x64` 构建生成调试符号，并按 `QtBuildConfig=release` 使用 Qt 的 Release DLL。从命令行运行 Debug 版应用前，将 `QtInstall` 指定目录下的 `bin` 加入当前终端的 `PATH`。
 
@@ -122,15 +115,9 @@ msbuild VGProMax/recon/tests/ReconSmokeTests.vcxproj /m /p:Configuration=Release
 
 ### Qt Vulkan 呈现修复运行库
 
-Qt 6.12.1 `QVulkanWindow` 呈现同步补丁保存在 `scripts/patches/qtbase-6.12.1-qvulkanwindow-present.patch`。在 Visual Studio 2026 x64 Developer PowerShell 中执行下列命令，可将 QtBase 固定版本补丁应用到仓库内被忽略的 `validation/` 目录，并构建专用 QtGui DLL 和 Windows 平台插件：
+Qt 6.12.1 `QVulkanWindow` 呈现同步补丁保存在 `scripts/patches/qtbase-6.12.1-qvulkanwindow-present.patch`。
 
-```powershell
-.\scripts\Build-QtPresentRuntime.ps1 -OutputDirectory ".\validation\qt-6.12.1-present"
-```
-
-构建脚本校验 QtBase 标签解析出的固定提交和补丁可应用状态。输出的 runtime 目录含 DLL、校验清单以及版本化补丁的来源信息。将 `-QtPresentRuntime <runtime目录>` 传给现有的 `New-WindowsQaRelease.ps1` 参数可发布候选包，windeployqt 部署完成后脚本会验证并覆盖 QtGui 与平台插件，同时把 DLL 来源和 SHA-256 写入运行库来源清单。QtBase 按 [Qt 官方许可说明](https://www.qt.io/licensing/open-source-lgpl-obligations) 分发，QA 包须保留相应许可证文本和源码获取信息。
-
-隔离 Release 构建也可传入 `/p:VGProMaxQtPresentRuntime=<runtime目录>`，让 `VGProMax.vcxproj` 的 Qt 部署目标自动校验并复制候选 DLL。未指定该属性时，构建仍部署所选 Qt kit 的原始运行库。候选构建应使用独立输出目录，不覆盖默认 Release。已验证的部署接线 QA 包及运行库来源见 [项目计划](PROJECT_PLAN.md)。
+隔离 Release 构建可传入 `/p:VGProMaxQtPresentRuntime=<runtime目录>`，让 `VGProMax.vcxproj` 的 Qt 部署目标自动校验并复制候选 DLL。未指定该属性时，构建仍部署所选 Qt kit 的原始运行库。候选构建应使用独立输出目录，不覆盖默认 Release。
 
 ## 重建模块调用
 
