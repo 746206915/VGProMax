@@ -70,10 +70,11 @@ RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, in
     resize(initialRawProjection ? 590 : 710, contentHeight);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(18, 10, 18, 8);
-    root->setSpacing(7);
+    root->setContentsMargins(16, 16, 16, 16);
+    root->setSpacing(16);
     auto* header = new QVBoxLayout;
-    header->setSpacing(2);
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(4);
     header->addWidget(heading(this, QStringLiteral("加载 RAW / TIFF 数据"), "title"));
     header->addWidget(heading(this, QStringLiteral("选择数据用途，并核对导入参数。"), "caption"));
     root->addLayout(header);
@@ -86,14 +87,14 @@ RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, in
     scroll_->setWidget(page);
     root->addWidget(scroll_, 1);
     auto* body = new QVBoxLayout(page);
-    body->setContentsMargins(2, 2, 8, 8);
-    body->setSpacing(6);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(16);
     const auto makeCard = [page, tag, heading](const QString& title) {
         auto* card = new QFrame(page);
         tag(card, "card");
         auto* layout = new QVBoxLayout(card);
-        layout->setContentsMargins(10, 7, 10, 8);
-        layout->setSpacing(6);
+        layout->setContentsMargins(4, 4, 4, 4);
+        layout->setSpacing(8);
         layout->addWidget(heading(card, title, "section"));
         auto* form = new QFormLayout;
         form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -109,13 +110,14 @@ RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, in
     auto* fileRow = new QWidget(fileCard);
     auto* fileLayout = new QHBoxLayout(fileRow);
     fileLayout->setContentsMargins(0, 0, 0, 0);
+    fileLayout->setSpacing(8);
     path_ = new QLineEdit(fileRow);
     path_->setObjectName(QStringLiteral("rawImportPath"));
     path_->setAccessibleName(QStringLiteral("数据文件路径"));
     path_->setPlaceholderText(QStringLiteral("选择或拖入 .raw / .tif / .tiff 文件"));
     auto* browse = new QPushButton(QStringLiteral("浏览…"), fileRow);
     tag(browse, "command");
-    vg::ui::fluent_detail::setFontAwesomeIcon(*browse, QStringLiteral("folder-open"));
+    vg::ui::fluent_detail::setLineIcon(*browse, QStringLiteral("folder-open"));
     browse->setAutoDefault(false);
     fileLayout->addWidget(path_, 1);
     fileLayout->addWidget(browse);
@@ -141,7 +143,8 @@ RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, in
     spacingForm_ = spacingForm;
     spacingCard_->setObjectName(QStringLiteral("rawImportSpacingCard"));
     auto* settings = new QHBoxLayout;
-    settings->setSpacing(10);
+    settings->setContentsMargins(0, 0, 0, 0);
+    settings->setSpacing(16);
     settings->addWidget(rawCard, 1, Qt::AlignTop);
     settings->addWidget(spacingCard, 1, Qt::AlignTop);
     body->addLayout(settings);
@@ -206,20 +209,21 @@ RawImportDialog::RawImportDialog(QWidget* parent, const QString& initialPath, in
     auto* footer = new QFrame(this);
     tag(footer, "footer");
     auto* footerLayout = new QVBoxLayout(footer);
-    footerLayout->setContentsMargins(0, 6, 0, 0);
-    footerLayout->setSpacing(6);
+    footerLayout->setContentsMargins(0, 8, 0, 0);
+    footerLayout->setSpacing(8);
     inputError_ = heading(footer, {}, "caption");
     inputError_->setObjectName(QStringLiteral("rawImportInputError"));
     inputError_->hide();
     footerLayout->addWidget(inputError_);
 
     auto* actions = new QHBoxLayout;
+    actions->setSpacing(8);
     actions->addStretch();
     auto* cancel = new QPushButton(QStringLiteral("取消"), footer);
     auto* load = new QPushButton(QStringLiteral("加载"), footer);
-    vg::ui::fluent_detail::setFontAwesomeIcon(*load, QStringLiteral("file-import"));
     load->setObjectName(QStringLiteral("acceptRawImport"));
     load->setProperty("vgPrimaryAction", true);
+    vg::ui::fluent_detail::setLineIcon(*load, QStringLiteral("file-import"));
     load->setDefault(true);
     actions->addWidget(cancel);
     actions->addWidget(load);

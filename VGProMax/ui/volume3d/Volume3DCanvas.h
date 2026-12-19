@@ -58,7 +58,7 @@ public:
     // Create and destroy the window on the GUI thread. The caller keeps the
     // Vulkan instance alive until the window has been destroyed.
     explicit Volume3DCanvas(QVulkanInstance* instance,
-                            QColor background = QColor(12, 15, 18));
+                            QColor background = QColor(18, 18, 18));
     ~Volume3DCanvas() override;
 
     // Host setters and accessors may be called from any thread while the window is alive.

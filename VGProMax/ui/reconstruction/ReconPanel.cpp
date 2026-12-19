@@ -58,15 +58,16 @@ QLabel* heading(QWidget* parent, const QString& text, const char* name) {
 QFormLayout* formCard(QFrame*& card, QWidget* parent, const QString& title) {
     card = role(new QFrame(parent), "card");
     auto* body = new QVBoxLayout(card);
-    body->setContentsMargins(12, 10, 12, 12);
+    body->setContentsMargins(4, 4, 4, 4);
     body->setSpacing(8);
     body->addWidget(heading(card, title, "section"));
     auto* form = new QFormLayout;
+    form->setContentsMargins(0, 0, 0, 0);
     form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     form->setHorizontalSpacing(12);
-    form->setVerticalSpacing(6);
+    form->setVerticalSpacing(8);
     body->addLayout(form);
     return form;
 }
@@ -228,10 +229,10 @@ public:
         setWindowTitle(QStringLiteral("重建参数…"));
         resize(800, 590);
         auto* root = new QVBoxLayout(this);
-        root->setContentsMargins(18, 14, 18, 12);
-        root->setSpacing(10);
+        root->setContentsMargins(16, 16, 16, 16);
+        root->setSpacing(16);
         auto* header = new QVBoxLayout;
-        header->setSpacing(2);
+        header->setSpacing(4);
         header->addWidget(heading(this, QStringLiteral("重建参数"), "title"));
         header->addWidget(heading(this, QStringLiteral("设置扫描与输出。确定仅保存，不会开始重建。"), "caption"));
         root->addLayout(header);
@@ -260,7 +261,7 @@ public:
         auto* footer = role(new QFrame(this), "footer");
         auto* footerLayout = new QVBoxLayout(footer);
         footerLayout->setContentsMargins(0, 8, 0, 0);
-        footerLayout->setSpacing(6);
+        footerLayout->setSpacing(8);
         error_ = role(new QLabel(footer), "caption");
         error_->setObjectName(QStringLiteral("reconParametersError"));
         error_->setTextFormat(Qt::PlainText);
@@ -268,6 +269,8 @@ public:
         error_->hide();
         footerLayout->addWidget(error_);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, footer);
+        buttons->layout()->setContentsMargins(0, 0, 0, 0);
+        buttons->layout()->setSpacing(8);
         buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
         buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
         buttons->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("acceptReconParameters"));
@@ -360,8 +363,9 @@ private:
 
     void buildGeometry(QWidget* page) {
         auto* columns = new QGridLayout(page);
-        columns->setContentsMargins(2, 8, 8, 8);
-        columns->setSpacing(10);
+        columns->setContentsMargins(16, 16, 16, 16);
+        columns->setHorizontalSpacing(24);
+        columns->setVerticalSpacing(16);
         QFrame* detector = nullptr;
         auto* detectorForm = formCard(detector, page, QStringLiteral("探测器"));
         QFrame* scan = nullptr;
@@ -414,8 +418,8 @@ private:
 
     void buildBrightField(QWidget* page) {
         auto* body = new QVBoxLayout(page);
-        body->setContentsMargins(2, 8, 8, 8);
-        body->setSpacing(10);
+        body->setContentsMargins(16, 16, 16, 16);
+        body->setSpacing(16);
         QFrame* file = nullptr;
         auto* form = formCard(file, page, QStringLiteral("明场校正"));
         auto* how = heading(file, QStringLiteral("留空使用默认明场（I₀ = 65535）。可选与投影同尺寸的单帧 UInt16 RAW 或 TIFF。"), "caption");
@@ -423,13 +427,14 @@ private:
         auto* pathRow = new QWidget(file);
         auto* pathLayout = new QHBoxLayout(pathRow);
         pathLayout->setContentsMargins(0, 0, 0, 0);
+        pathLayout->setSpacing(8);
         brightPath_ = new QLineEdit(draft_.brightField.path, pathRow);
         brightPath_->setObjectName(QStringLiteral("reconBrightFieldPath"));
         brightPath_->setAccessibleName(QStringLiteral("明场文件路径（可选）"));
         brightPath_->setPlaceholderText(QStringLiteral("未选择，使用默认明场"));
         auto* browse = role(new QPushButton(QStringLiteral("浏览…"), pathRow), "command");
         browse->setObjectName(QStringLiteral("browseReconBrightField"));
-        vg::ui::fluent_detail::setFontAwesomeIcon(*browse, QStringLiteral("folder-open"));
+        vg::ui::fluent_detail::setLineIcon(*browse, QStringLiteral("folder-open"));
         browse->setIconSize(QSize(18, 18));
         browse->setAccessibleName(QStringLiteral("浏览明场文件"));
         browse->setToolTip(QStringLiteral("浏览明场文件"));
@@ -437,7 +442,7 @@ private:
         auto* clear = new QPushButton(QStringLiteral("清除"), pathRow);
         clear->setObjectName(QStringLiteral("clearReconBrightField"));
         clear->setAccessibleName(QStringLiteral("清除明场文件"));
-        vg::ui::fluent_detail::setFontAwesomeIcon(*clear, QStringLiteral("times-circle"));
+        vg::ui::fluent_detail::setLineIcon(*clear, QStringLiteral("times-circle"));
         clear->setIconSize(QSize(18, 18));
         clear->setToolTip(QStringLiteral("清除明场文件"));
         browse->setText({});
@@ -481,6 +486,20 @@ private:
         });
         filterForm->addRow(QStringLiteral("滤波方式"), filterType_);
         body->addWidget(filter);
+        const std::array forms{form, rawForm, filterForm};
+        int labelColumnWidth = 0;
+        for (auto* group : forms) {
+            for (int row = 0; row < group->rowCount(); ++row) {
+                if (auto* item = group->itemAt(row, QFormLayout::LabelRole))
+                    labelColumnWidth = std::max(labelColumnWidth, item->sizeHint().width());
+            }
+        }
+        for (auto* group : forms) {
+            for (int row = 0; row < group->rowCount(); ++row) {
+                if (auto* item = group->itemAt(row, QFormLayout::LabelRole))
+                    if (auto* label = item->widget()) label->setMinimumWidth(labelColumnWidth);
+            }
+        }
         body->addStretch();
         const auto updatePathState = [this, raw, clear] {
             BrightFieldInput input;
@@ -501,14 +520,18 @@ private:
 
     void buildOutput(QWidget* page) {
         auto* layout = new QVBoxLayout(page);
-        layout->setContentsMargins(2, 8, 8, 8);
+        layout->setContentsMargins(16, 16, 16, 16);
+        layout->setSpacing(16);
         auto* card = role(new QFrame(page), "card");
         auto* body = new QVBoxLayout(card);
-        body->setContentsMargins(12, 10, 12, 12);
-        body->setSpacing(10);
+        body->setContentsMargins(4, 4, 4, 4);
+        body->setSpacing(12);
         body->addWidget(heading(card, QStringLiteral("输出体网格"), "section"));
         body->addWidget(heading(card, QStringLiteral("重建体模式同步中心偏移和旋转。确定仅移动当前预览；下次开始重建时按新网格采样。体素数、间距和类型只在重建时生效。"), "caption"));
         auto* grid = new QGridLayout;
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setHorizontalSpacing(12);
+        grid->setVerticalSpacing(8);
         const std::array<const char*, 3> countNames{"reconParamCountX", "reconParamCountY", "reconParamCountZ"};
         const std::array<const char*, 3> spacingNames{"reconParamSpacingX", "reconParamSpacingY", "reconParamSpacingZ"};
         const std::array<const char*, 3> offsetNames{"reconParamOffsetX", "reconParamOffsetY", "reconParamOffsetZ"};
@@ -521,6 +544,7 @@ private:
             if (!units[row].isEmpty()) grid->addWidget(vg::ui::inputUnitLabel(units[row], page), row + 1, 4);
         }
         for (int axis = 0; axis < 3; ++axis) {
+            grid->setColumnStretch(axis + 1, 1);
             const auto name = QStringLiteral("XYZ").mid(axis, 1);
             grid->addWidget(new QLabel(name, page), 0, axis + 1, Qt::AlignCenter);
             // Keep non-positive input in the draft so validation can reject it, not snap it to a positive minimum.
@@ -543,13 +567,21 @@ private:
         }
         body->addLayout(grid);
         auto* form = new QFormLayout;
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setHorizontalSpacing(12);
+        form->setVerticalSpacing(8);
         auto* type = new vg::ui::ParameterComboBox(page);
         type->setObjectName(QStringLiteral("reconParamDataType"));
         type->addItem(QStringLiteral("Float32"), RECON_DATA_FLOAT32);
         type->addItem(QStringLiteral("UInt16 · 自动灰度窗"), RECON_DATA_UINT16);
         type->setCurrentIndex(type->findData(draft_.dataType));
         reads_.push_back([this, type] { draft_.dataType = type->currentData().toInt(); });
-        form->addRow(QStringLiteral("输出数据类型"), type);
+        auto* typeLabel = new QLabel(QStringLiteral("输出数据类型"), card);
+        typeLabel->setBuddy(type);
+        grid->setColumnMinimumWidth(0, typeLabel->sizeHint().width());
+        form->addRow(typeLabel, type);
         body->addLayout(form);
         layout->addWidget(card);
         layout->addStretch();
@@ -557,7 +589,8 @@ private:
 
     void buildReconstruction(QWidget* page) {
         auto* body = new QVBoxLayout(page);
-        body->setContentsMargins(2, 8, 8, 8);
+        body->setContentsMargins(16, 16, 16, 16);
+        body->setSpacing(16);
         body->addWidget(heading(page, QStringLiteral("使用 FDK 锥束解析重建。"), "caption"));
         QFrame* backendCard = nullptr;
         auto* backendForm = formCard(backendCard, page, QStringLiteral("后端策略"));
@@ -594,19 +627,19 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     role(this, "page");
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(10);
+    root->setSpacing(16);
     auto* header = new QVBoxLayout;
-    header->setSpacing(2);
+    header->setSpacing(4);
     auto* title = heading(this, QStringLiteral("重建"), "title");
     title->setObjectName(QStringLiteral("sectionTitle"));
     header->addWidget(title);
     header->addWidget(heading(this, QStringLiteral("FDK 锥束解析重建"), "caption"));
     root->addLayout(header);
     auto* parameterActions = new QHBoxLayout;
-    parameterActions->setSpacing(4);
+    parameterActions->setSpacing(8);
     parametersButton_ = role(new QPushButton(QStringLiteral("重建参数…"), this), "command");
     parametersButton_->setObjectName(QStringLiteral("openReconParameters"));
-    vg::ui::fluent_detail::setFontAwesomeIcon(*parametersButton_, QStringLiteral("sliders-h"));
+    vg::ui::fluent_detail::setLineIcon(*parametersButton_, QStringLiteral("sliders-h"));
     parametersButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     importParametersButton_ = new QPushButton(QStringLiteral("导入"), this);
     importParametersButton_->setObjectName(QStringLiteral("importReconParametersJson"));
@@ -624,8 +657,8 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     auto* backendCard = role(new QFrame(this), "card");
     backendCard->setObjectName(QStringLiteral("reconBackendSummary"));
     auto* backendStatus = new QVBoxLayout(backendCard);
-    backendStatus->setContentsMargins(12, 9, 12, 10);
-    backendStatus->setSpacing(4);
+    backendStatus->setContentsMargins(4, 4, 4, 4);
+    backendStatus->setSpacing(8);
     backendStatus->addWidget(heading(backendCard, QStringLiteral("本次重建后端"), "section"));
     actualBackend_ = new QLabel(backendCard);
     actualBackend_->setObjectName(QStringLiteral("reconActualBackend"));
@@ -663,15 +696,16 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     auto* footer = role(new QFrame(this), "footer");
     startButton_ = new QPushButton(QStringLiteral("开始重建"), footer);
     startButton_->setObjectName(QStringLiteral("startReconstruction"));
-    vg::ui::fluent_detail::setFontAwesomeIcon(*startButton_, QStringLiteral("play-circle"));
+    vg::ui::fluent_detail::setLineIcon(*startButton_, QStringLiteral("play-circle"));
     startButton_->setProperty("vgPrimaryAction", true);
     cancelButton_ = new QPushButton(QStringLiteral("取消重建"), footer);
     cancelButton_->setObjectName(QStringLiteral("cancelReconstruction"));
-    vg::ui::fluent_detail::setFontAwesomeIcon(*cancelButton_, QStringLiteral("stop-circle"));
+    vg::ui::fluent_detail::setLineIcon(*cancelButton_, QStringLiteral("stop-circle"));
     cancelButton_->setEnabled(false);
     auto* actions = new QGridLayout(footer);
     actions->setContentsMargins(0, 8, 0, 0);
     actions->setHorizontalSpacing(8);
+    actions->setVerticalSpacing(8);
     actions->addWidget(startButton_, 0, 0);
     actions->addWidget(cancelButton_, 0, 1);
     root->addWidget(footer);

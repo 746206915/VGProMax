@@ -87,7 +87,6 @@
     <ClCompile Include="ui\volume\VolumeDisplayController.cpp" />
     <ClCompile Include="ui\volume3d\Volume3DCanvas.cpp" />
     <ClCompile Include="ui\volume3d\Volume3DCudaInterop.cpp" />
-    <QtRcc Include="ui\resources\fontawesome.qrc" />
     <QtMoc Include="ui\widgets\GrayHistogramPlot.h" />
     <QtMoc Include="ui\calibration\CalibPage.h" />
     <QtMoc Include="ui\import\ImportWorkflowController.h" />

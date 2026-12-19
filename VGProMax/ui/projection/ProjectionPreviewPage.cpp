@@ -2,6 +2,7 @@
 
 #include "../../app/StartupLog.h"
 #include "../mpr/MprCanvas.h"
+#include "../widgets/FluentControlsStyle.h"
 #include "../widgets/WheelNeutralEditors.h"
 
 #include <QHBoxLayout>
@@ -71,11 +72,13 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     : QWidget(parent), statusBar_(statusBar) {
     setProperty("vgFluentRole", QStringLiteral("page"));
     auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setSpacing(16);
     auto* commands = new QWidget(this);
     commands->setProperty("vgFluentRole", QStringLiteral("command"));
     auto* frameControls = new QHBoxLayout(commands);
-    frameControls->setContentsMargins(10, 5, 10, 5);
-    frameControls->setSpacing(6);
+    frameControls->setContentsMargins(8, 8, 8, 8);
+    frameControls->setSpacing(8);
     auto* frameLabel = new QLabel(QStringLiteral("投影帧"), commands);
     frameLabel->setProperty("vgFluentRole", QStringLiteral("section"));
     previousFrame_ = new QToolButton(commands);
@@ -83,7 +86,7 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     previousFrame_->setProperty("vgFluentRole", QStringLiteral("nav"));
     previousFrame_->setAccessibleName(QStringLiteral("上一帧"));
     previousFrame_->setToolTip(QStringLiteral("上一帧"));
-    fluent_detail::setFontAwesomeIcon(*previousFrame_, QStringLiteral("angle-left"));
+    fluent_detail::setLineIcon(*previousFrame_, QStringLiteral("angle-left"));
     previousFrame_->setIconSize(QSize(18, 18));
     previousFrame_->setAutoRaise(true);
     frame_ = new ParameterSpinBox(commands);
@@ -102,7 +105,7 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     nextFrame_->setProperty("vgFluentRole", QStringLiteral("nav"));
     nextFrame_->setAccessibleName(QStringLiteral("下一帧"));
     nextFrame_->setToolTip(QStringLiteral("下一帧"));
-    fluent_detail::setFontAwesomeIcon(*nextFrame_, QStringLiteral("angle-right"));
+    fluent_detail::setLineIcon(*nextFrame_, QStringLiteral("angle-right"));
     nextFrame_->setIconSize(QSize(18, 18));
     nextFrame_->setAutoRaise(true);
     frameSlider_ = new QSlider(Qt::Horizontal, commands);
@@ -122,16 +125,16 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     frameControls->addWidget(frameLabel);
     frameControls->addWidget(frame_);
     frameControls->addWidget(frameCount_);
-    frameControls->addSpacing(12);
+    frameControls->addSpacing(16);
     frameControls->addWidget(previousFrame_);
     frameControls->addWidget(frameSlider_, 1);
     frameControls->addWidget(nextFrame_);
-    frameControls->addSpacing(12);
+    frameControls->addSpacing(16);
     frameControls->addWidget(info_);
     layout->addWidget(commands);
     layout->addWidget(error_);
 
-    canvas_ = new MprCanvas(QColor(QStringLiteral("#67a9f5")), instance);
+    canvas_ = new MprCanvas(QColor(QString::fromLatin1(fluent_detail::canvasAccent)), instance);
     canvas_->setObjectName(QStringLiteral("projectionCanvas"));
     canvas_->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     canvas_->setWheelZoomEnabled(true);

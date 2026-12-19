@@ -2,7 +2,7 @@
 
 VGProMax 是面向 Windows x64 的影像重建与 MPR 工作站。桌面界面使用 Qt Widgets，视口使用 Vulkan；重建由独立的 C++ DLL `FDKRecon` 提供。应用使用 Visual Studio/MSBuild；外部 libtiff 使用 CMake 构建。
 
-VGProMax 原创项目代码采用 MIT License，见 [LICENSE](LICENSE)。Qt、Font Awesome 和构建时获取的 libtiff、nlohmann/json 等第三方组件按各自许可条款使用。随应用分发 Qt 运行库时，应一并提供适用的 Qt 许可证、来源信息和 LGPL 所要求的对应源码及可替换库的方式。Qt 官方许可说明见 [Qt 开源许可证义务](https://www.qt.io/licensing/open-source-lgpl-obligations)。
+VGProMax 原创项目代码采用 MIT License，见 [LICENSE](LICENSE)。Qt 和构建时获取的 libtiff、nlohmann/json 等第三方组件按各自许可条款使用。随应用分发 Qt 运行库时，应一并提供适用的 Qt 许可证、来源信息和 LGPL 所要求的对应源码及可替换库的方式。Qt 官方许可说明见 [Qt 开源许可证义务](https://www.qt.io/licensing/open-source-lgpl-obligations)。
 
 应用运行时和用户偏好配置统一保存为 JSON，写入 Qt 的应用配置目录并采用原子替换。图像和显式导出的业务数据继续使用各自定义的数据格式。
 

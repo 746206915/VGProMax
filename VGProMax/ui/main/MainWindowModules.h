@@ -28,10 +28,7 @@ class ProjectionPreviewPage;
 // The pointers refer to widgets owned by the Qt parent hierarchy.
 struct MainWindowShellBundle {
     QWidget* central = nullptr;
-    QStackedWidget* workspacePages = nullptr;
     QPushButton* loadData = nullptr;
-    QPushButton* calibNavigation = nullptr;
-    QPushButton* workspaceNavigation = nullptr;
     QToolButton* appearanceNavigation = nullptr;
     QProgressBar* importProgress = nullptr;
     QPushButton* importCancel = nullptr;
@@ -55,7 +52,9 @@ struct MainWindowWorkspaceBundle {
     ProjectionPreviewPage* projectionPage = nullptr;
 };
 
-MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int cudaOrdinal,
+MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& shell,
+                                                  CalibPage* calibrationPage,
+                                                  QVulkanInstance* instance, int cudaOrdinal,
                                                   QStatusBar& footer);
 
 struct MainWindowInspectorBundle {

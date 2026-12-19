@@ -198,7 +198,6 @@ void MprWorkspaceController::installVolume(PreparedVolume&& prepared) {
     view_ = prepared.activeMode_ == mprInput::Mode::RotateVolume ? bodyView_ : crosshairView_;
     view_.windowEndpoints = crosshairView_.windowEndpoints = bodyView_.windowEndpoints =
         grayWindow_.mprWindowEndpoints();
-    updateRotationHelp(prepared.activeMode_);
     const auto centerDragButton = prepared.activeMode_ == mprInput::Mode::RotateVolume
         ? Qt::RightButton : Qt::LeftButton;
     for (auto* canvas : views_.canvases)
@@ -231,7 +230,6 @@ void MprWorkspaceController::clearVolume() {
     bodyView_.orientation.setMode(mprInput::Mode::RotateVolume);
     view_.orientation.setMode(mode);
     modeStatesInitialized_ = false;
-    updateRotationHelp(mode);
     syncModeControls();
     syncSliceAngles(true);
     syncBodyAngles(bodyView_.orientation, true);

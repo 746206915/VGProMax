@@ -27,7 +27,7 @@ struct PlotGeometry {
         : scaleX(double(framebuffer.width()) / logical.width()),
           scaleY(double(framebuffer.height()) / logical.height()) {
         const auto inset = [](int extent, double scale) {
-            return std::min(qRound(6 * scale), std::max(0, (extent - 2) / 2));
+            return std::min(qRound(8 * scale), std::max(0, (extent - 2) / 2));
         };
         const int insetX = inset(framebuffer.width(), scaleX);
         const int insetY = inset(framebuffer.height(), scaleY);
@@ -96,7 +96,7 @@ void drawHistogram(ClearBatch& batch, const QRect& bounds, const Histogram& hist
         const int height = std::max(1, qRound(double(histogram[bin]) / double(peak) * bounds.height()));
         batch.add({left, bounds.bottom() - height + 1, width >= 4 ? width - 1 : width, height});
     }
-    batch.flush({{0.21f, 0.40f, 0.54f, 1.0f}});
+    batch.flush({{0.5f, 0.5f, 0.5f, 1.0f}});
 }
 
 void drawWindow(ClearBatch& batch, const PlotGeometry& plot, double low, double high) {
@@ -113,7 +113,7 @@ void drawWindow(ClearBatch& batch, const PlotGeometry& plot, double low, double 
         previous = next;
     }
     batch.add({highX, bounds.top(), bounds.right() - highX + 1, stroke});
-    batch.flush({{1.0f, 0.72f, 0.27f, 1.0f}});
+    batch.flush({{122.0f / 255.0f, 167.0f / 255.0f, 216.0f / 255.0f, 1.0f}});
 }
 
 } // namespace
@@ -219,7 +219,7 @@ private:
             if (plot && functions) {
                 const auto extent = surface_.swapChainImageSize();
                 VkClearValue clears[3]{};
-                clears[0].color = {{0.055f, 0.068f, 0.084f, 1.0f}};
+                clears[0].color = {{18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 1.0f}};
                 clears[1].depthStencil = {1.0f, 0};
                 clears[2].color = clears[0].color;
                 VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -271,6 +271,7 @@ GrayHistogramPlot::GrayHistogramPlot(QVulkanInstance* instance, QWidget* parent)
     m_surface = new Surface(instance);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
     layout->addWidget(QWidget::createWindowContainer(m_surface, this));
 }
 

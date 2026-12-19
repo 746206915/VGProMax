@@ -15,10 +15,6 @@
 #include "StartupLog.h"
 #include "UserSettings.h"
 
-void initializeFontAwesomeResources() {
-    Q_INIT_RESOURCE(fontawesome);
-}
-
 namespace {
 struct VulkanWarning {
     QLatin1StringView prefix;
@@ -126,7 +122,6 @@ public:
 };
 
 int runApplication() {
-    initializeFontAwesomeResources();
     vg::startup::mark("stage QApplication.begin");
     int argc = __argc;
     StartupApplication app(argc, __argv);

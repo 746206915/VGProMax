@@ -42,24 +42,17 @@ struct MprWorkspaceViewWidgets {
 
 struct MprWorkspaceInputWidgets {
     QStackedWidget* inspectorPages = nullptr;
-    QButtonGroup* rotationModes = nullptr;
-    QPushButton* rotateCrosshair = nullptr;
-    QPushButton* rotateVolume = nullptr;
-    QLabel* rotationHelp = nullptr;
     QWidget* rotationControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> sliceRotationAngles{};
-    QPushButton* applySliceAngles = nullptr;
     QWidget* bodyControls = nullptr;
-    QWidget* outputPoseControls = nullptr;
+    std::array<QStackedWidget*, 3> bodyOffsetStacks{};
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
+    std::array<ParameterDoubleSpinBox*, 3> bodyCenters{};
     std::array<ParameterDoubleSpinBox*, 3> outputPoseOffsets{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
-    QPushButton* applyBody = nullptr;
     QLabel* sliceIndexLabel = nullptr;
-    std::array<NoWheelSlider*, 3> centerSliders{};
     QLabel* outputSpacing = nullptr;
-    std::array<ParameterDoubleSpinBox*, 3> centers{};
-    QLabel* centerTitle = nullptr;
+    std::array<ParameterDoubleSpinBox*, 3> sliceCenterOffsets{};
     QPushButton* saveSlice = nullptr;
 };
 

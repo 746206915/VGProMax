@@ -1837,7 +1837,7 @@ vg::mpr::VolumeView Volume3DSnapshot::view() const & noexcept {
 }
 
 Volume3DCanvas::Volume3DCanvas(QVulkanInstance* instance, QColor background)
-    : background_(background.isValid() ? std::move(background) : QColor(12, 15, 18)) {
+    : background_(background.isValid() ? std::move(background) : QColor(18, 18, 18)) {
     setVulkanInstance(instance);
     setMinimumSize(QSize(180, 140));
 }

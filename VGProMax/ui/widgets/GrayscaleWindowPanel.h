@@ -4,7 +4,7 @@
 #include "WheelNeutralEditors.h"
 
 #include <QFrame>
-#include <QHBoxLayout>
+#include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
@@ -51,8 +51,8 @@ public:
         setProperty("vgFluentRole", QStringLiteral("card"));
 
         auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(12, 9, 12, 10);
-        layout->setSpacing(6);
+        layout->setContentsMargins(4, 4, 4, 4);
+        layout->setSpacing(12);
 
         auto* heading = new QLabel(QStringLiteral("灰度调窗"), this);
         heading->setProperty("vgFluentRole", QStringLiteral("section"));
@@ -62,7 +62,10 @@ public:
         plot_->setMinimumHeight(120);
         layout->addWidget(plot_, 1);
 
-        auto* minRow = new QHBoxLayout;
+        auto* controls = new QGridLayout;
+        controls->setHorizontalSpacing(8);
+        controls->setVerticalSpacing(8);
+        controls->setColumnStretch(1, 1);
         auto* minLabel = new QLabel(QStringLiteral("下限"), this);
         grayMinSlider_ = new NoWheelSlider(this);
         grayMinSlider_->setObjectName(QStringLiteral("grayMinSlider"));
@@ -72,12 +75,10 @@ public:
         grayMinEdit_->setObjectName(QStringLiteral("grayMinEdit"));
         grayMinEdit_->setAccessibleName(QStringLiteral("灰度下限输入"));
         minLabel->setBuddy(grayMinEdit_);
-        minRow->addWidget(minLabel);
-        minRow->addWidget(grayMinSlider_, 1);
-        minRow->addWidget(grayMinEdit_);
-        layout->addLayout(minRow);
+        controls->addWidget(minLabel, 0, 0);
+        controls->addWidget(grayMinSlider_, 0, 1);
+        controls->addWidget(grayMinEdit_, 0, 2);
 
-        auto* maxRow = new QHBoxLayout;
         auto* maxLabel = new QLabel(QStringLiteral("上限"), this);
         grayMaxSlider_ = new NoWheelSlider(this);
         grayMaxSlider_->setObjectName(QStringLiteral("grayMaxSlider"));
@@ -87,10 +88,10 @@ public:
         grayMaxEdit_->setObjectName(QStringLiteral("grayMaxEdit"));
         grayMaxEdit_->setAccessibleName(QStringLiteral("灰度上限输入"));
         maxLabel->setBuddy(grayMaxEdit_);
-        maxRow->addWidget(maxLabel);
-        maxRow->addWidget(grayMaxSlider_, 1);
-        maxRow->addWidget(grayMaxEdit_);
-        layout->addLayout(maxRow);
+        controls->addWidget(maxLabel, 1, 0);
+        controls->addWidget(grayMaxSlider_, 1, 1);
+        controls->addWidget(grayMaxEdit_, 1, 2);
+        layout->addLayout(controls);
 
         error_ = new QLabel(this);
         error_->setObjectName(QStringLiteral("grayscaleWindowError"));

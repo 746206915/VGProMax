@@ -13,6 +13,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QWidget>
 
 #include <utility>
@@ -27,11 +28,8 @@ using DropKind = FileDropRouter::Kind;
 WorkspaceNavigationController::WorkspaceNavigationController(QMainWindow& window, const MainWindowShellBundle& shell,
     const MainWindowWorkspaceBundle& workspace, const MainWindowInspectorBundle& panels,
     ImportWorkflowController& imports, std::function<bool()> canBeginImport)
-    : pages_(*shell.workspacePages), workspace_(*workspace.splitter), calibration_(*panels.calibPage),
-      inspector_(*panels.side), loadData_(*shell.loadData),
+    : dataTabs_(*workspace.dataTabs), inspector_(*panels.side), loadData_(*shell.loadData),
       footer_(*window.statusBar()), imports_(imports) {
-    connect(shell.calibNavigation, &QPushButton::clicked, this, &WorkspaceNavigationController::showCalibration);
-    connect(shell.workspaceNavigation, &QPushButton::clicked, this, &WorkspaceNavigationController::showWorkspace);
     connect(panels.modes, &QButtonGroup::idClicked, this, &WorkspaceNavigationController::selectInspectorMode);
     connect(&loadData_, &QPushButton::clicked, this, &WorkspaceNavigationController::openDataImport);
 
@@ -52,20 +50,12 @@ void WorkspaceNavigationController::setImportAllowed(bool allowed) {
         : busyTip);
 }
 
-void WorkspaceNavigationController::showWorkspace() {
-    pages_.setCurrentWidget(workspace_.parentWidget());
-}
-
-void WorkspaceNavigationController::showCalibration() {
-    pages_.setCurrentWidget(&calibration_);
-}
-
 void WorkspaceNavigationController::selectInspectorMode(int mode) {
     inspector_.setCurrentIndex(mode);
 }
 
 void WorkspaceNavigationController::openDataImport() {
-    showWorkspace();
+    dataTabs_.setCurrentIndex(inspector_.currentIndex() == 1 ? 1 : 0);
     beginImport(defaultDropKind(), {});
 }
 

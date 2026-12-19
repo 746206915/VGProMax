@@ -9,7 +9,8 @@
 #include <QCheckBox>
 #include <QPushButton>
 #include <QSplitter>
-#include <QStackedWidget>
+#include <QHBoxLayout>
+#include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -21,15 +22,17 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
     workspace.splitter->addWidget(panels.inspector);
     workspace.splitter->setStretchFactor(0, 1);
     workspace.splitter->setSizes({1100, 400});
-    auto* workspacePage = new QWidget;
-    workspacePage->setProperty("vgFluentRole", QStringLiteral("page"));
-    auto* workspaceLayout = new QVBoxLayout(workspacePage);
-    workspaceLayout->setContentsMargins(8, 8, 8, 8);
+    auto* workspaceLayout = new QHBoxLayout(shell.central);
+    workspaceLayout->setContentsMargins(16, 16, 16, 16);
     workspaceLayout->setSpacing(0);
     workspaceLayout->addWidget(workspace.splitter);
-    shell.workspacePages->addWidget(workspacePage);
-    panels.calibPage->setProperty("vgFluentRole", QStringLiteral("page"));
-    shell.workspacePages->addWidget(panels.calibPage);
+    QObject::connect(workspace.dataTabs, &QTabWidget::currentChanged, panels.inspector,
+        [splitter = workspace.splitter, inspector = panels.inspector](int index) {
+            const bool showInspector = index != 2;
+            inspector->setVisible(showInspector);
+            if (showInspector)
+                splitter->setSizes({1100, 400});
+        });
     window.setCentralWidget(shell.central);
 
     QWidget::setTabOrder({shell.loadData, workspace.dataTabs, workspace.mpr.layouts,
@@ -39,16 +42,16 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMinEdit")),
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMaxSlider")),
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMaxEdit")),
-                          panels.mpr.rotateCrosshair, panels.mpr.sliceRotationAngles[0],
+                          panels.mpr.sliceCenterOffsets[0], panels.mpr.sliceCenterOffsets[1],
+                          panels.mpr.sliceCenterOffsets[2], panels.mpr.sliceRotationAngles[0],
                           panels.mpr.sliceRotationAngles[1], panels.mpr.sliceRotationAngles[2],
-                          panels.mpr.applySliceAngles, panels.mpr.rotateVolume, panels.mpr.bodyAngles[0],
+                          panels.mpr.bodyCenters[0], panels.mpr.bodyCenters[1], panels.mpr.bodyCenters[2],
+                          panels.mpr.bodyAngles[0],
                           panels.mpr.bodyAngles[1], panels.mpr.bodyAngles[2],
                           panels.mpr.outputPoseOffsets[0], panels.mpr.outputPoseOffsets[1],
                           panels.mpr.outputPoseOffsets[2],
                           panels.mpr.bodyRoiCounts[0], panels.mpr.bodyRoiCounts[1], panels.mpr.bodyRoiCounts[2],
-                          panels.mpr.applyBody, panels.mpr.centerSliders[0], panels.mpr.centers[0],
-                          panels.mpr.centerSliders[1], panels.mpr.centers[1], panels.mpr.centerSliders[2],
-                          panels.mpr.centers[2], panels.mpr.saveSlice});
+                          panels.mpr.saveSlice});
 }
 
 } // namespace vg::ui

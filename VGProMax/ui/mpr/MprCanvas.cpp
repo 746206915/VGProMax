@@ -261,8 +261,7 @@ public:
             updateTexture();
 
         VkClearValue clears[3]{};
-        clears[0].color = {{accent_.redF() * 0.035f, accent_.greenF() * 0.035f,
-                            accent_.blueF() * 0.035f, 1.0f}};
+        clears[0].color = {{18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 1.0f}};
         clears[1].depthStencil = {1.0f, 0};
         clears[2].color = clears[0].color;
         VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};

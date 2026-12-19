@@ -55,8 +55,9 @@ MainWindow::MainWindow() {
 
     auto& footer = *statusBar();
     const auto shell = vg::ui::makeMainWindowShell(footer, QString::fromWCharArray(productLog::locationNotice()));
-    const auto workspace = vg::ui::makeMainWindowWorkspace(&vulkanInstance_, ReconParam{}.deviceId, footer);
     const auto panels = vg::ui::makeMainWindowInspector(shell.central, &vulkanInstance_);
+    const auto workspace = vg::ui::makeMainWindowWorkspace(
+        shell, panels.calibPage, &vulkanInstance_, ReconParam{}.deviceId, footer);
     projectionInfo_ = shell.projectionInfo;
     dataTabs_ = workspace.dataTabs;
     projectionPage_ = workspace.projectionPage;

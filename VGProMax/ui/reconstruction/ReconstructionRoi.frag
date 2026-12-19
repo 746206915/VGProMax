@@ -14,5 +14,5 @@ void main() {
         any(greaterThanEqual(gl_FragCoord.xy, lines.clipRect.zw)))
         discard;
     float coverage = 1.0 - smoothstep(0.65, 1.5, abs(across));
-    outColor = vec4(1.0, 0.65, 0.13, 1.0) * coverage;
+    outColor = vec4(122.0 / 255.0, 167.0 / 255.0, 216.0 / 255.0, 1.0) * coverage;
 }

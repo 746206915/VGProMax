@@ -180,12 +180,9 @@ private:
     void changeLayout(int index);
     void roiToggled(bool enabled);
     void refreshReconstructionRoi();
-    void updateRotationHelp(mpr::interaction::Mode mode);
     void changeRotationMode(mpr::interaction::Mode mode);
     void syncSliceAngles(bool discardDrafts = false);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
-    void syncCenterSliders();
-    void setCenterFromSlider(std::size_t axis, int position);
     void syncSlabControls();
     void syncBodyAngles(const Orientation& orientation, bool discardDrafts = false);
     void syncOutputPoseFields();

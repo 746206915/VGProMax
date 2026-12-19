@@ -18,6 +18,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
@@ -194,9 +195,9 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
-        painter.fillRect(rect(), QColor(QStringLiteral("#101722")));
+        painter.fillRect(rect(), QColor(24, 24, 24));
         if (image_.isNull()) {
-            painter.setPen(QColor(QStringLiteral("#c8d2df")));
+            painter.setPen(QColor(208, 208, 208));
             painter.drawText(rect(), Qt::AlignCenter,
                              QStringLiteral("加载 UInt16 投影后显示球缘检测结果"));
             return;
@@ -215,8 +216,8 @@ protected:
             : QRectF(roi_.left(), roi_.top(), roi_.width(), roi_.height());
         if (!displayedRoi.isEmpty() && (selectingRoi_ || roi_ != QRect(0, 0, width_, height_))) {
             painter.save();
-            painter.setPen(QPen(QColor(QStringLiteral("#73baff")), 1.5, Qt::DashLine));
-            if (selectingRoi_) painter.setBrush(QColor(115, 186, 255, 35));
+            painter.setPen(QPen(QColor(122, 167, 216), 2, Qt::DashLine));
+            if (selectingRoi_) painter.setBrush(QColor(122, 167, 216, 35));
             painter.drawRect(QRectF(imageRect_.left() + displayedRoi.left() * sx,
                                     imageRect_.top() + displayedRoi.top() * sy,
                                     displayedRoi.width() * sx, displayedRoi.height() * sy));
@@ -226,11 +227,11 @@ protected:
             const auto& candidate = candidates_[index];
             const QPointF point(imageRect_.left() + (candidate.x + 0.5) * sx,
                                 imageRect_.top() + (candidate.y + 0.5) * sy);
-            painter.setPen(QPen(QColor(QStringLiteral("#61e59d")), 2));
+            painter.setPen(QPen(QColor(122, 167, 216), 2, Qt::SolidLine));
             painter.drawEllipse(point, candidate.radius * sx, candidate.radius * sy);
             painter.drawLine(point + QPointF(-6, 0), point + QPointF(6, 0));
             painter.drawLine(point + QPointF(0, -6), point + QPointF(0, 6));
-            painter.drawText(point + QPointF(9, -9), QStringLiteral("R %1")
+            painter.drawText(point + QPointF(8, -8), QStringLiteral("R %1")
                 .arg(candidate.radius, 0, 'f', 2));
         }
     }
@@ -349,12 +350,15 @@ private:
 
 CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(16, 12, 16, 12);
+    root->setContentsMargins(16, 16, 16, 16);
+    root->setSpacing(16);
     auto* title = new QLabel(QStringLiteral("投影预览与球缘检测"), this);
     title->setProperty("vgFluentRole", QStringLiteral("title"));
     root->addWidget(title);
 
     auto* frameControls = new QHBoxLayout;
+    frameControls->setContentsMargins(0, 0, 0, 0);
+    frameControls->setSpacing(8);
     auto* previousFrame = new QPushButton(QStringLiteral("上一帧"), this);
     previousFrame->setObjectName(QStringLiteral("previousProjectionFrame"));
     frameSlider_ = new vg::ui::NoWheelSlider(this);
@@ -381,6 +385,8 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     root->addLayout(frameControls);
 
     auto* content = new QHBoxLayout;
+    content->setContentsMargins(0, 0, 0, 0);
+    content->setSpacing(16);
     canvas_ = new CalibPreviewCanvas(this);
     canvas_->setObjectName(QStringLiteral("calibrationProjectionCanvas"));
     canvas_->setZoom(canvasZoom_);
@@ -390,8 +396,11 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
 
     auto* optionsPanel = new QWidget(this);
     optionsPanel->setObjectName(QStringLiteral("calibrationDetectionOptionsPanel"));
+    optionsPanel->setProperty("vgFluentRole", QStringLiteral("card"));
     optionsPanel->setMinimumWidth(340);
     auto* optionsLayout = new QVBoxLayout(optionsPanel);
+    optionsLayout->setContentsMargins(16, 16, 16, 16);
+    optionsLayout->setSpacing(8);
     auto* optionsTitle = new QLabel(QStringLiteral("球缘检测参数"), optionsPanel);
     QFont optionsTitleFont = optionsTitle->font();
     optionsTitleFont.setBold(true);
@@ -399,9 +408,14 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     optionsLayout->addWidget(optionsTitle);
 
     auto* parameterForm = new QFormLayout;
+    parameterForm->setContentsMargins(0, 0, 0, 0);
+    parameterForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    parameterForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    parameterForm->setHorizontalSpacing(12);
+    parameterForm->setVerticalSpacing(8);
     minimumRadius_ = makeWheelNeutralSpinBox<QDoubleSpinBox>(optionsPanel);
     minimumRadius_->setObjectName(QStringLiteral("ballDetectionMinRadius"));
-    minimumRadius_->setRange(32.0, 1000.0);
+    minimumRadius_->setRange(1.0, 1000.0);
     minimumRadius_->setDecimals(1);
     minimumRadius_->setSingleStep(1.0);
     minimumRadius_->setKeyboardTracking(false);
@@ -436,6 +450,11 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     optionsLayout->addLayout(parameterForm);
 
     auto* roiForm = new QFormLayout;
+    roiForm->setContentsMargins(0, 0, 0, 0);
+    roiForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    roiForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    roiForm->setHorizontalSpacing(12);
+    roiForm->setVerticalSpacing(8);
     const auto makeRoiEditor = [optionsPanel](const QString& name) {
         auto* editor = makeWheelNeutralSpinBox<QSpinBox>(optionsPanel);
         editor->setObjectName(name);
@@ -451,6 +470,7 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     roiForm->addRow(QStringLiteral("ROI 上边界（px）"), roiTop_);
     roiForm->addRow(QStringLiteral("ROI 宽度（px）"), roiWidth_);
     roiForm->addRow(QStringLiteral("ROI 高度（px）"), roiHeight_);
+    optionsLayout->addSpacing(16);
     optionsLayout->addLayout(roiForm);
     selectRoi_ = new QPushButton(QStringLiteral("框选 ROI"), optionsPanel);
     selectRoi_->setObjectName(QStringLiteral("selectBallDetectionRoi"));
@@ -461,6 +481,7 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     resetRoi->setObjectName(QStringLiteral("resetBallDetectionRoi"));
     optionsLayout->addWidget(resetRoi);
 
+    optionsLayout->addSpacing(16);
     auto* calibrationTitle = new QLabel(QStringLiteral("几何标定"), optionsPanel);
     calibrationTitle->setFont(optionsTitleFont);
     optionsLayout->addWidget(calibrationTitle);
@@ -477,7 +498,13 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     targetSummary_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     optionsLayout->addWidget(targetSummary_);
 
+    optionsLayout->addSpacing(16);
     auto* calibrationOptions = new QFormLayout;
+    calibrationOptions->setContentsMargins(0, 0, 0, 0);
+    calibrationOptions->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    calibrationOptions->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    calibrationOptions->setHorizontalSpacing(12);
+    calibrationOptions->setVerticalSpacing(8);
     pixelSizeX_ = makeWheelNeutralSpinBox<QDoubleSpinBox>(optionsPanel);
     pixelSizeX_->setObjectName(QStringLiteral("calibrationPixelSizeX"));
     pixelSizeX_->setRange(0.0001, 100.0);
@@ -508,6 +535,20 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     rotationDirection_->addItems({QStringLiteral("顺时针"), QStringLiteral("逆时针")});
     calibrationOptions->addRow(QStringLiteral("旋转方向"), rotationDirection_);
     optionsLayout->addLayout(calibrationOptions);
+    const std::array forms{parameterForm, roiForm, calibrationOptions};
+    int labelColumnWidth = 0;
+    for (auto* form : forms) {
+        for (int row = 0; row < form->rowCount(); ++row) {
+            if (auto* item = form->itemAt(row, QFormLayout::LabelRole))
+                labelColumnWidth = std::max(labelColumnWidth, item->sizeHint().width());
+        }
+    }
+    for (auto* form : forms) {
+        for (int row = 0; row < form->rowCount(); ++row) {
+            if (auto* item = form->itemAt(row, QFormLayout::LabelRole))
+                if (auto* label = item->widget()) label->setMinimumWidth(labelColumnWidth);
+        }
+    }
     calibrationSampleSummary_ = new QLabel(optionsPanel);
     calibrationSampleSummary_->setObjectName(QStringLiteral("calibrationSampleSummary"));
     calibrationSampleSummary_->setWordWrap(true);
@@ -535,8 +576,10 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     optionsLayout->addStretch();
     auto* optionsScroll = new QScrollArea(this);
     optionsScroll->setObjectName(QStringLiteral("calibrationOptionsScroll"));
+    optionsScroll->setProperty("vgFluentRole", QStringLiteral("page"));
     optionsScroll->setWidgetResizable(true);
     optionsScroll->setFrameShape(QFrame::NoFrame);
+    optionsScroll->viewport()->setAutoFillBackground(false);
     optionsScroll->setWidget(optionsPanel);
     optionsScroll->setMinimumWidth(370);
     optionsScroll->setMaximumWidth(430);
@@ -544,6 +587,8 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     root->addLayout(content, 1);
 
     auto* zoomControls = new QHBoxLayout;
+    zoomControls->setContentsMargins(0, 0, 0, 0);
+    zoomControls->setSpacing(8);
     auto* zoomOut = new QPushButton(QStringLiteral("−"), this);
     auto* zoomIn = new QPushButton(QStringLiteral("+"), this);
     auto* resetZoom = new QPushButton(QStringLiteral("适合窗口"), this);
@@ -1206,7 +1251,6 @@ void CalibPage::loadCalibrationTarget() {
     dialog.setObjectName(QStringLiteral("calibrationTargetFileDialog"));
     dialog.setFileMode(QFileDialog::ExistingFile);
     dialog.setNameFilter(QStringLiteral("JSON 文件 (*.json)"));
-    dialog.setOption(QFileDialog::DontUseNativeDialog);
     if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
     const auto path = dialog.selectedFiles().front();
     vg::calibration::CalibrationTargetConfig target;

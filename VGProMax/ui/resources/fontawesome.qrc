@@ -1,6 +1,0 @@
-<RCC>
-  <qresource prefix="/fontawesome">
-    <file alias="fa-solid-900.ttf">fa-solid-900.ttf</file>
-    <file alias="LICENSE.txt">FontAwesome-Free-LICENSE.txt</file>
-  </qresource>
-</RCC>

@@ -8,8 +8,9 @@
 class ImportWorkflowController;
 class QMainWindow;
 class QPushButton;
-class QStackedWidget;
 class QStatusBar;
+class QTabWidget;
+class QStackedWidget;
 
 namespace vg::ui {
 
@@ -27,17 +28,13 @@ public:
     void setImportAllowed(bool allowed);
 
 private:
-    void showWorkspace();
-    void showCalibration();
     void selectInspectorMode(int mode);
     void openDataImport();
     FileDropRouter::Kind defaultDropKind() const;
     void beginImport(FileDropRouter::Kind kind, const QString& path);
     void reportDropError(const QString& error);
 
-    QStackedWidget& pages_;
-    QWidget& workspace_;
-    QWidget& calibration_;
+    QTabWidget& dataTabs_;
     QStackedWidget& inspector_;
     QPushButton& loadData_;
     QStatusBar& footer_;

@@ -5,18 +5,15 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
-#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSize>
-#include <QStackedWidget>
 #include <QStatusBar>
 #include <QToolButton>
 #include <QWidget>
-#include <QVBoxLayout>
 
 #include <array>
 #include <limits>
@@ -35,7 +32,7 @@ void setIndicatorState(QLabel& indicator, bool ready, const QString& readyText,
                        const QString& unavailableText) {
     indicator.setProperty(fluent_detail::statusProperty,
                           ready ? QStringLiteral("ready") : QStringLiteral("unavailable"));
-    indicator.setText(QStringLiteral("●  %1").arg(ready ? readyText : unavailableText));
+    indicator.setText(ready ? readyText : unavailableText);
     indicator.setAccessibleName(ready ? readyText : unavailableText);
     indicator.setToolTip(ready ? readyText : unavailableText);
 }
@@ -43,24 +40,10 @@ void setIndicatorState(QLabel& indicator, bool ready, const QString& readyText,
 MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& logNotice) {
     MainWindowShellBundle result;
     result.central = fluentRole(new QWidget, "shell");
-    auto* outer = new QVBoxLayout(result.central);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
-
-    auto* toolbar = fluentRole(new QWidget, "command");
-    toolbar->setObjectName(QStringLiteral("toolbar"));
-    auto* tools = new QHBoxLayout(toolbar);
-    tools->setContentsMargins(14, 8, 14, 8);
-    tools->setSpacing(8);
-    auto* brand = fluentRole(new QLabel(QStringLiteral("VGProMax")), "title");
-    brand->setObjectName(QStringLiteral("brand"));
     result.loadData = fluentRole(new QPushButton(QStringLiteral("加载数据")), "command");
-    result.calibNavigation = fluentRole(new QPushButton(QStringLiteral("标定")), "command");
-    result.workspaceNavigation = fluentRole(new QPushButton(QStringLiteral("工作台")), "command");
     result.appearanceNavigation = fluentRole(new QToolButton, "nav");
     result.loadData->setObjectName(QStringLiteral("loadData"));
     result.appearanceNavigation->setObjectName(QStringLiteral("appearanceNavigation"));
-    result.loadData->setProperty("vgPrimaryAction", true);
     result.appearanceNavigation->setPopupMode(QToolButton::InstantPopup);
     result.appearanceNavigation->setAccessibleName(QStringLiteral("界面外观"));
     const auto selectedAppearance = fluent_detail::appearanceMode(*qApp);
@@ -88,39 +71,18 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
         });
     }
     result.appearanceNavigation->setMenu(appearanceMenu);
-    fluent_detail::setFontAwesomeIcon(*result.appearanceNavigation, QStringLiteral("adjust"));
-    tools->addWidget(brand);
-    tools->addStretch();
-    fluent_detail::setFontAwesomeIcon(*result.loadData, QStringLiteral("folder-open"));
+    fluent_detail::setLineIcon(*result.appearanceNavigation, QStringLiteral("adjust"));
+    fluent_detail::setLineIcon(*result.loadData, QStringLiteral("folder-open"));
     result.loadData->setIconSize(QSize(20, 20));
     result.loadData->setAccessibleName(QStringLiteral("加载数据"));
     result.loadData->setToolTip(QStringLiteral("加载 RAW / TIFF 数据，可在对话框中选择体数据或投影图"));
-    fluent_detail::setFontAwesomeIcon(*result.calibNavigation, QStringLiteral("crosshairs"));
-    result.calibNavigation->setIconSize(QSize(20, 20));
-    result.calibNavigation->setAccessibleName(QStringLiteral("标定"));
-    result.calibNavigation->setToolTip(QStringLiteral("标定"));
-    result.calibNavigation->setText({});
-    fluent_detail::setFontAwesomeIcon(*result.workspaceNavigation, QStringLiteral("th-large"));
-    result.workspaceNavigation->setIconSize(QSize(20, 20));
-    result.workspaceNavigation->setAccessibleName(QStringLiteral("工作台"));
-    result.workspaceNavigation->setToolTip(QStringLiteral("工作台"));
-    result.workspaceNavigation->setText({});
-    result.appearanceNavigation->setIconSize(QSize(28, 28));
-    tools->addWidget(result.loadData);
-    tools->addWidget(result.calibNavigation);
-    tools->addWidget(result.workspaceNavigation);
-    tools->addWidget(result.appearanceNavigation);
-    outer->addWidget(toolbar);
-
-    result.workspacePages = new QStackedWidget;
-    result.workspacePages->setObjectName(QStringLiteral("workspacePages"));
-    outer->addWidget(result.workspacePages, 1);
+    result.appearanceNavigation->setIconSize(QSize(20, 20));
 
     fluentRole(&footer, "footer");
-    result.statusCapsule = fluentRole(new QWidget(&footer), "statusCapsule");
+    result.statusCapsule = new QWidget(&footer);
     result.statusCapsule->setObjectName(QStringLiteral("statusCapsule"));
     auto* statusLayout = new QHBoxLayout(result.statusCapsule);
-    statusLayout->setContentsMargins(10, 3, 10, 3);
+    statusLayout->setContentsMargins(8, 4, 8, 4);
     statusLayout->setSpacing(12);
     result.volumeInfo = fluentRole(new QLabel(QStringLiteral("未加载体数据")), "caption");
     result.volumeInfo->setObjectName(QStringLiteral("workspaceVolumeInfo"));
@@ -141,7 +103,7 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     result.importCancel->hide();
     statusLayout->addWidget(result.importProgress);
     statusLayout->addWidget(result.importCancel);
-    footer.setContentsMargins(12, 5, 12, 5);
+    footer.setContentsMargins(12, 4, 12, 4);
     footer.setSizeGripEnabled(false);
     footer.addPermanentWidget(result.statusCapsule);
     setIndicatorState(*result.projectionInfo, false, QStringLiteral("投影图-已加载到内存"),

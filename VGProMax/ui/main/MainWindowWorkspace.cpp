@@ -1,6 +1,7 @@
 #include "MainWindowModules.h"
 
 #include "../../mpr/MprInteractionGeometry.h"
+#include "../calibration/CalibPage.h"
 #include "../mpr/MprCanvas.h"
 #include "../projection/ProjectionPreviewPage.h"
 #include "../volume3d/Volume3DCanvas.h"
@@ -8,6 +9,7 @@
 #include "../widgets/WheelNeutralEditors.h"
 #include <QCheckBox>
 #include <QComboBox>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -38,7 +40,8 @@ void addViewHeader(QVBoxLayout* root, const QString& title, const QString& subti
     auto* header = fluentRole(new QWidget, "command");
     header->setObjectName(QStringLiteral("viewHeader"));
     auto* headerLayout = new QHBoxLayout(header);
-    headerLayout->setContentsMargins(12, 7, 12, 7);
+    headerLayout->setContentsMargins(8, 4, 8, 4);
+    headerLayout->setSpacing(8);
     auto* name = fluentRole(new QLabel(title), "section");
     name->setObjectName(QStringLiteral("viewTitle"));
     headerLayout->addWidget(name);
@@ -57,21 +60,20 @@ QWidget* makeMprView(const QString& title, QColor accent,
                      const QString& planeName) {
     auto* frame = fluentRole(new QFrame, "card");
     frame->setObjectName(QStringLiteral("viewFrame"));
-    frame->setMinimumSize(330, 170);
+    frame->setMinimumSize(384, 170);
     auto* root = new QVBoxLayout(frame);
-    root->setContentsMargins(1, 1, 1, 1);
+    root->setContentsMargins(4, 4, 4, 4);
     root->setSpacing(0);
     auto* tools = fluentRole(new QWidget(frame), "command");
     tools->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     tools->setMinimumWidth(0);
     auto* toolRow = new QHBoxLayout(tools);
-    toolRow->setContentsMargins(3, 2, 3, 2);
-    toolRow->setSpacing(1);
+    toolRow->setContentsMargins(4, 4, 4, 4);
+    toolRow->setSpacing(4);
     auto* planeTitle = fluentRole(new QLabel(title, tools), "section");
     planeTitle->setObjectName(QStringLiteral("viewTitle%1").arg(planeName));
     planeTitle->setAccessibleName(title);
-    planeTitle->setMinimumWidth(56);
-    planeTitle->setMaximumWidth(60);
+    planeTitle->setFixedWidth(60);
     planeTitle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     toolRow->addWidget(planeTitle);
     widgets.slabModes[index] = new vg::ui::ParameterComboBox(tools);
@@ -79,12 +81,10 @@ QWidget* makeMprView(const QString& title, QColor accent,
     widgets.slabModes[index]->setAccessibleName(QStringLiteral("%1 切面叠加方式").arg(planeName));
     widgets.slabModes[index]->addItems({QStringLiteral("单层"), QStringLiteral("平均"),
                                         QStringLiteral("最大值"), QStringLiteral("最小值")});
-    widgets.slabModes[index]->setMinimumWidth(70);
-    widgets.slabModes[index]->setMaximumWidth(78);
+    const int slabModeWidth = qMax(96, widgets.slabModes[index]->fontMetrics().horizontalAdvance(QStringLiteral("最大值")) + 48);
+    widgets.slabModes[index]->setFixedWidth(slabModeWidth);
+    widgets.slabModes[index]->setToolTip(QStringLiteral("切面叠加方式"));
     widgets.slabModes[index]->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    auto* overlayLabel = fluentRole(new QLabel(QStringLiteral("叠加"), tools), "caption");
-    overlayLabel->setBuddy(widgets.slabModes[index]);
-    toolRow->addWidget(overlayLabel);
     toolRow->addWidget(widgets.slabModes[index]);
     widgets.slabPixels[index] = new vg::ui::ParameterSpinBox(tools);
     widgets.slabPixels[index]->setObjectName(QStringLiteral("mprSlabPixels%1").arg(planeName));
@@ -92,8 +92,7 @@ QWidget* makeMprView(const QString& title, QColor accent,
     widgets.slabPixels[index]->setRange(1, 1);
     widgets.slabPixels[index]->setEnabled(false);
     widgets.slabPixels[index]->setKeyboardTracking(false);
-    widgets.slabPixels[index]->setMinimumWidth(72);
-    widgets.slabPixels[index]->setMaximumWidth(80);
+    widgets.slabPixels[index]->setFixedWidth(80);
     widgets.slabPixels[index]->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto* layerLabel = fluentRole(new QLabel(QStringLiteral("层数"), tools), "caption");
     layerLabel->setBuddy(widgets.slabPixels[index]);
@@ -102,14 +101,14 @@ QWidget* makeMprView(const QString& title, QColor accent,
 
     widgets.saveFullRange[index] = fluentRole(new QToolButton(tools), "compactNav");
     widgets.saveFullRange[index]->setObjectName(QStringLiteral("mprSaveFullRange%1").arg(planeName));
-    fluent_detail::setCompactFontAwesomeIcon(*widgets.saveFullRange[index], QStringLiteral("save"));
+    fluent_detail::setCompactLineIcon(*widgets.saveFullRange[index], QStringLiteral("save"));
     widgets.saveFullRange[index]->setAccessibleName(QStringLiteral("%1 全灰度范围 TIFF 保存").arg(planeName));
     widgets.saveFullRange[index]->setToolTip(QStringLiteral("保存完整灰度范围 TIFF"));
     toolRow->addWidget(widgets.saveFullRange[index]);
 
     widgets.saveWindowed[index] = fluentRole(new QToolButton(tools), "compactNav");
     widgets.saveWindowed[index]->setObjectName(QStringLiteral("mprSaveWindowed%1").arg(planeName));
-    fluent_detail::setCompactFontAwesomeIcon(*widgets.saveWindowed[index], QStringLiteral("save"));
+    fluent_detail::setCompactLineIcon(*widgets.saveWindowed[index], QStringLiteral("save"));
     widgets.saveWindowed[index]->setAccessibleName(QStringLiteral("%1 当前窗宽窗位 TIFF 保存").arg(planeName));
     widgets.saveWindowed[index]->setToolTip(QStringLiteral("保存当前窗宽窗位 TIFF"));
     toolRow->addWidget(widgets.saveWindowed[index]);
@@ -118,15 +117,16 @@ QWidget* makeMprView(const QString& title, QColor accent,
     widgets.crosshairToggles[index]->setObjectName(QStringLiteral("mprCrosshairToggle%1").arg(planeName));
     widgets.crosshairToggles[index]->setCheckable(true);
     widgets.crosshairToggles[index]->setChecked(true);
-    fluent_detail::setCompactFontAwesomeIcon(*widgets.crosshairToggles[index], QStringLiteral("crosshairs"));
+    fluent_detail::setCompactLineIcon(*widgets.crosshairToggles[index], QStringLiteral("crosshairs"));
     widgets.crosshairToggles[index]->setAccessibleName(QStringLiteral("%1 切面十字线").arg(planeName));
     widgets.crosshairToggles[index]->setToolTip(QStringLiteral("显示或隐藏当前切面的十字线"));
     toolRow->addWidget(widgets.crosshairToggles[index]);
     for (auto* button : {widgets.saveFullRange[index], widgets.saveWindowed[index], widgets.crosshairToggles[index]}) {
         button->setFixedSize(24, 24);
-        button->setIconSize(QSize(18, 18));
+        button->setIconSize(QSize(20, 20));
     }
     toolRow->addStretch(1);
+    frame->setMinimumWidth(qMax(384, toolRow->minimumSize().width() + 8));
     root->addWidget(tools);
 
     canvas = new MprCanvas(accent, instance);
@@ -145,7 +145,7 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
     frame->setObjectName(QStringLiteral("viewFrame"));
     frame->setMinimumSize(230, 170);
     auto* root = new QVBoxLayout(frame);
-    root->setContentsMargins(1, 1, 1, 1);
+    root->setContentsMargins(4, 4, 4, 4);
     root->setSpacing(0);
     addViewHeader(root, title, subtitle);
     auto* window = new Volume3DCanvas(instance);
@@ -170,18 +170,23 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
 
 } // namespace
 
-MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int cudaOrdinal,
+MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& shell,
+                                                  CalibPage* calibrationPage,
+                                                  QVulkanInstance* instance, int cudaOrdinal,
                                                   QStatusBar& footer) {
     using mpr::interaction::Plane;
     MainWindowWorkspaceBundle result;
     result.splitter = new QSplitter;
     result.splitter->setChildrenCollapsible(false);
+    result.splitter->setHandleWidth(1);
     result.mpr.page = fluentRole(new QWidget, "page");
     auto* grid = new QVBoxLayout(result.mpr.page);
     grid->setContentsMargins(8, 8, 8, 8);
-    grid->setSpacing(4);
+    grid->setSpacing(12);
     result.mpr.top = new QSplitter(Qt::Horizontal);
     result.mpr.bottom = new QSplitter(Qt::Horizontal);
+    result.mpr.top->setHandleWidth(1);
+    result.mpr.bottom->setHandleWidth(1);
     result.mpr.top->addWidget(makeMprView(QStringLiteral("XY 切面"), mprPlaneColor(Plane::XY),
                                       instance, result.mpr.canvases[0], result.mpr, 0, QStringLiteral("XY")));
     result.mpr.top->addWidget(makeMprView(QStringLiteral("XZ 切面"), mprPlaneColor(Plane::XZ),
@@ -202,34 +207,48 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(QVulkanInstance* instance, int
     result.dataTabs->setAccessibleName(QStringLiteral("成像视图"));
     auto* viewCommands = new QWidget;
     auto* viewCommandRow = new QHBoxLayout(viewCommands);
-    viewCommandRow->setContentsMargins(8, 3, 10, 3);
+    viewCommandRow->setContentsMargins(8, 4, 8, 4);
+    viewCommandRow->setSpacing(8);
+    auto* volumeCommands = new QWidget(viewCommands);
+    auto* volumeCommandRow = new QHBoxLayout(volumeCommands);
+    volumeCommandRow->setContentsMargins(0, 0, 0, 0);
+    volumeCommandRow->setSpacing(8);
     result.mpr.layouts = new vg::ui::ParameterComboBox;
     result.mpr.layouts->setObjectName(QStringLiteral("workspaceViewLayout"));
     result.mpr.layouts->setAccessibleName(QStringLiteral("体数据视图布局"));
     result.mpr.layouts->addItems({QStringLiteral("四视图"), QStringLiteral("三视图"), QStringLiteral("双视图"), QStringLiteral("单视图")});
     auto* layoutLabel = fluentRole(new QLabel(QStringLiteral("视图布局")), "caption");
     layoutLabel->setBuddy(result.mpr.layouts);
-    viewCommandRow->addWidget(layoutLabel);
-    viewCommandRow->addWidget(result.mpr.layouts);
+    volumeCommandRow->addWidget(layoutLabel);
+    volumeCommandRow->addWidget(result.mpr.layouts);
     result.mpr.reset = fluentRole(new QToolButton, "nav");
     result.mpr.reset->setObjectName(QStringLiteral("resetMprViews"));
-    fluent_detail::setFontAwesomeIcon(*result.mpr.reset, QStringLiteral("sync-alt"));
+    fluent_detail::setLineIcon(*result.mpr.reset, QStringLiteral("sync-alt"));
+    result.mpr.reset->setIconSize(QSize(20, 20));
     result.mpr.reset->setAccessibleName(QStringLiteral("复位全部视图"));
     result.mpr.reset->setToolTip(QStringLiteral("复位切片定位、十字线、缩放平移和灰度。重建体在体模式下同时恢复到原始重建位姿；在十字线模式下保留体位姿。"));
     result.mpr.reset->setFocusPolicy(Qt::StrongFocus);
     result.mpr.reset->setEnabled(false);
-    viewCommandRow->addWidget(result.mpr.reset);
+    volumeCommandRow->addWidget(result.mpr.reset);
     result.mpr.showReconstructionRoi = new QCheckBox(QStringLiteral("重建 ROI"));
     result.mpr.showReconstructionRoi->setObjectName(QStringLiteral("showReconstructionRoi"));
     result.mpr.showReconstructionRoi->setToolTip(QStringLiteral("显示已重建体素网格的边界。不裁剪投影，也不改变输出尺寸。"));
     result.mpr.showReconstructionRoi->setChecked(true);
     result.mpr.showReconstructionRoi->hide();
-    viewCommandRow->addWidget(result.mpr.showReconstructionRoi);
+    volumeCommandRow->addWidget(result.mpr.showReconstructionRoi);
+    viewCommandRow->addWidget(volumeCommands);
+    viewCommandRow->addStretch(1);
+    viewCommandRow->addWidget(shell.loadData);
+    viewCommandRow->addWidget(shell.appearanceNavigation);
     result.dataTabs->setCornerWidget(viewCommands, Qt::TopRightCorner);
     result.dataTabs->addTab(result.mpr.page, QStringLiteral("体数据"));
 
     result.projectionPage = new ProjectionPreviewPage(instance, footer);
     result.dataTabs->addTab(result.projectionPage, QStringLiteral("投影预览"));
+    calibrationPage->setProperty("vgFluentRole", QStringLiteral("page"));
+    result.dataTabs->addTab(calibrationPage, QStringLiteral("标定"));
+    QObject::connect(result.dataTabs, &QTabWidget::currentChanged, viewCommands,
+        [volumeCommands](int index) { volumeCommands->setVisible(index == 0); });
     result.splitter->addWidget(result.dataTabs);
     return result;
 }

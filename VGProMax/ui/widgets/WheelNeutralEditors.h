@@ -153,12 +153,6 @@ class NoWheelSlider final : public QSlider {
 public:
     explicit NoWheelSlider(QWidget* parent = nullptr) : QSlider(Qt::Horizontal, parent) {
         setFocusPolicy(Qt::StrongFocus);
-        setStyleSheet(QStringLiteral(
-            "QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: palette(mid); }"
-            "QSlider::sub-page:horizontal { border-radius: 2px; background: palette(highlight); }"
-            "QSlider::handle:horizontal { width: 12px; margin: -5px 0; border: 1px solid palette(mid);"
-            " border-radius: 7px; background: palette(base); }"
-            "QSlider::handle:horizontal:focus, QSlider::handle:horizontal:hover { border-color: palette(highlight); }"));
     }
 
 protected:
