@@ -3,10 +3,10 @@
 #include "../../app/AppProjectionInput.h"
 
 #include <QWidget>
+#include "../widgets/WheelNeutralEditors.h"
 #include <QString>
 
 class QLabel;
-class QSlider;
 class QSpinBox;
 class QStatusBar;
 class QVulkanInstance;
@@ -30,15 +30,17 @@ public:
 
 private:
     void changeFrame(int frameNumber);
+    void updateZoomLevel();
     void showRendererError(const QString& reason);
 
     QStatusBar& statusBar_;
     QToolButton* previousFrame_ = nullptr;
     QToolButton* nextFrame_ = nullptr;
     QSpinBox* frame_ = nullptr;
-    QSlider* frameSlider_ = nullptr;
+    NoWheelSlider* frameSlider_ = nullptr;
     QLabel* frameCount_ = nullptr;
     QLabel* info_ = nullptr;
+    QLabel* zoomLevel_ = nullptr;
     QLabel* error_ = nullptr;
     MprCanvas* canvas_ = nullptr;
     app::AppProjectionInput::Ptr projection_ = nullptr;

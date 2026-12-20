@@ -1,5 +1,6 @@
 #include "MprWorkspaceController.h"
 #include "../reconstruction/ReconPanel.h"
+#include "../../recon/ReconPoseGeometry.h"
 
 #include "../../app/AppSliceSession.h"
 #include "../../app/StartupLog.h"
@@ -43,6 +44,8 @@ std::optional<MprWorkspaceController::PreparedVolume> MprWorkspaceController::pr
     }
 
     PreparedVolume next;
+    if (!gridRotation)
+        gridRotation = recon_geometry::outputGridRotation(reconPanel_.reconstructionParameters());
     next.maxLayer_ = static_cast<int>(depth - 1);
     next.activeMode_ = view_.orientation.mode();
     next.crosshair_.layer = next.body_.layer = next.maxLayer_ / 2;
@@ -235,8 +238,6 @@ void MprWorkspaceController::clearVolume() {
     syncBodyAngles(bodyView_.orientation, true);
     syncOffsetFields(true);
     grayWindow_.installMprHistogram({}, {});
-    inputs_.sliceIndexLabel->setText(QStringLiteral("未加载体数据"));
-    inputs_.outputSpacing->clear();
     for (auto* canvas : views_.canvases) {
         canvas->setCrosshairOverlay(std::nullopt);
         canvas->setReconstructionRoiOverlay(std::nullopt);

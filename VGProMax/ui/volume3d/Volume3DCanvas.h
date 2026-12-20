@@ -99,6 +99,17 @@ public:
     void setReconstructionRoi(std::optional<vg::reconstruction_roi::VolumePose> pose,
                               bool showReconstructionRoi);
 
+    struct SlicePlane {
+        vg::mpr::interaction::Vec3 centerMm;
+        vg::mpr::interaction::Vec3 columnAxis;
+        vg::mpr::interaction::Vec3 rowAxis;
+        double halfWidthMm = 0.0;
+        double halfHeightMm = 0.0;
+        double halfThicknessMm = 0.0;
+        QColor color;
+    };
+    void setSlicePlanes(const std::array<SlicePlane, 3>& planes);
+
     // GUI thread only. Stop old volume producers before calling. True means all
     // canvas references and Vulkan allocations for the old volume are released
     // on return, even when hidden. Wrong-thread/reentrant calls or an unsuccessful
@@ -135,6 +146,7 @@ private:
         std::optional<vg::reconstruction_roi::VolumePose> pose;
         std::optional<vg::reconstruction_roi::VolumePose> roiPose;
         bool showReconstructionRoi = false;
+        std::array<SlicePlane, 3> slicePlanes{};
     };
     struct InteractionState {
         vg::mpr::interaction::detail::Rotation rotation{};

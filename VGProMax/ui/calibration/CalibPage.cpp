@@ -352,10 +352,6 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(16);
-    auto* title = new QLabel(QStringLiteral("投影预览与球缘检测"), this);
-    title->setProperty("vgFluentRole", QStringLiteral("title"));
-    root->addWidget(title);
-
     auto* frameControls = new QHBoxLayout;
     frameControls->setContentsMargins(0, 0, 0, 0);
     frameControls->setSpacing(8);
@@ -374,8 +370,24 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     frameCount_->setObjectName(QStringLiteral("calibrationFrameCount"));
     auto* nextFrame = new QPushButton(QStringLiteral("下一帧"), this);
     nextFrame->setObjectName(QStringLiteral("nextProjectionFrame"));
+    auto* zoomOut = new QPushButton(QStringLiteral("−"), this);
+    auto* zoomIn = new QPushButton(QStringLiteral("+"), this);
+    auto* resetZoom = new QPushButton(QStringLiteral("适合窗口"), this);
+    resetZoom->setObjectName(QStringLiteral("resetCalibrationPreviewZoom"));
+    auto* zoomLevel = new QLabel(QStringLiteral("100%"), this);
+    zoomLevel->setObjectName(QStringLiteral("calibrationZoomLevel"));
+    zoomOut->setAccessibleName(QStringLiteral("缩小投影预览"));
+    zoomIn->setAccessibleName(QStringLiteral("放大投影预览"));
+    resetZoom->setAccessibleName(QStringLiteral("重置投影预览缩放"));
+    zoomOut->setFixedWidth(38);
+    zoomIn->setFixedWidth(38);
     previousFrame->setEnabled(false);
     nextFrame->setEnabled(false);
+    frameControls->addWidget(zoomOut);
+    frameControls->addWidget(zoomIn);
+    frameControls->addWidget(resetZoom);
+    frameControls->addWidget(zoomLevel);
+    frameControls->addSpacing(8);
     frameControls->addWidget(previousFrame);
     frameControls->addWidget(frameSlider_, 1);
     frameControls->addWidget(new QLabel(QStringLiteral("帧"), this));
@@ -384,15 +396,15 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     frameControls->addWidget(nextFrame);
     root->addLayout(frameControls);
 
-    auto* content = new QHBoxLayout;
-    content->setContentsMargins(0, 0, 0, 0);
-    content->setSpacing(16);
+    contentLayout_ = new QHBoxLayout;
+    contentLayout_->setContentsMargins(0, 0, 0, 0);
+    contentLayout_->setSpacing(16);
     canvas_ = new CalibPreviewCanvas(this);
     canvas_->setObjectName(QStringLiteral("calibrationProjectionCanvas"));
     canvas_->setZoom(canvasZoom_);
     canvas_->onZoomChanged = [this](double zoom) { canvasZoom_ = zoom; };
     canvas_->setToolTip(QStringLiteral("滚轮缩放，拖动平移，双击复位。点击“框选 ROI”后左键拖动选择检测区域，Esc 取消。圆环显示拟合半径，十字显示球心。"));
-    content->addWidget(canvas_, 1);
+    contentLayout_->addWidget(canvas_, 1);
 
     auto* optionsPanel = new QWidget(this);
     optionsPanel->setObjectName(QStringLiteral("calibrationDetectionOptionsPanel"));
@@ -430,15 +442,6 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     maximumRadius_->setKeyboardTracking(false);
     maximumRadius_->setValue(110.0);
     parameterForm->addRow(QStringLiteral("最大半径（px）"), maximumRadius_);
-
-    maximumEdgeRms_ = makeWheelNeutralSpinBox<QDoubleSpinBox>(optionsPanel);
-    maximumEdgeRms_->setObjectName(QStringLiteral("ballDetectionMaxEdgeRms"));
-    maximumEdgeRms_->setRange(0.1, 10.0);
-    maximumEdgeRms_->setDecimals(2);
-    maximumEdgeRms_->setSingleStep(0.1);
-    maximumEdgeRms_->setKeyboardTracking(false);
-    maximumEdgeRms_->setValue(3.5);
-    parameterForm->addRow(QStringLiteral("边缘误差上限（px）"), maximumEdgeRms_);
 
     maximumCandidates_ = makeWheelNeutralSpinBox<QSpinBox>(optionsPanel);
     maximumCandidates_->setObjectName(QStringLiteral("ballDetectionMaxCandidates"));
@@ -574,50 +577,26 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     applyCalibration_->setEnabled(false);
     optionsLayout->addWidget(applyCalibration_);
     optionsLayout->addStretch();
-    auto* optionsScroll = new QScrollArea(this);
-    optionsScroll->setObjectName(QStringLiteral("calibrationOptionsScroll"));
-    optionsScroll->setProperty("vgFluentRole", QStringLiteral("page"));
-    optionsScroll->setWidgetResizable(true);
-    optionsScroll->setFrameShape(QFrame::NoFrame);
-    optionsScroll->viewport()->setAutoFillBackground(false);
-    optionsScroll->setWidget(optionsPanel);
-    optionsScroll->setMinimumWidth(370);
-    optionsScroll->setMaximumWidth(430);
-    content->addWidget(optionsScroll);
-    root->addLayout(content, 1);
+    optionsScroll_ = new QScrollArea(this);
+    optionsScroll_->setObjectName(QStringLiteral("calibrationOptionsScroll"));
+    optionsScroll_->setProperty("vgFluentRole", QStringLiteral("page"));
+    optionsScroll_->setWidgetResizable(true);
+    optionsScroll_->setFrameShape(QFrame::NoFrame);
+    optionsScroll_->viewport()->setAutoFillBackground(false);
+    optionsScroll_->setWidget(optionsPanel);
+    optionsScroll_->setMinimumWidth(370);
+    optionsScroll_->setMaximumWidth(430);
+    root->addLayout(contentLayout_, 1);
 
-    auto* zoomControls = new QHBoxLayout;
-    zoomControls->setContentsMargins(0, 0, 0, 0);
-    zoomControls->setSpacing(8);
-    auto* zoomOut = new QPushButton(QStringLiteral("−"), this);
-    auto* zoomIn = new QPushButton(QStringLiteral("+"), this);
-    auto* resetZoom = new QPushButton(QStringLiteral("适合窗口"), this);
-    resetZoom->setObjectName(QStringLiteral("resetCalibrationPreviewZoom"));
-    auto* zoomLevel = new QLabel(QStringLiteral("100%"), this);
-    zoomLevel->setObjectName(QStringLiteral("calibrationZoomLevel"));
-    zoomOut->setAccessibleName(QStringLiteral("缩小投影预览"));
-    zoomIn->setAccessibleName(QStringLiteral("放大投影预览"));
-    resetZoom->setAccessibleName(QStringLiteral("重置投影预览缩放"));
-    zoomOut->setFixedWidth(38);
-    zoomIn->setFixedWidth(38);
-    zoomControls->addWidget(zoomOut);
-    zoomControls->addWidget(zoomIn);
-    zoomControls->addWidget(resetZoom);
-    zoomControls->addWidget(zoomLevel);
-    zoomControls->addStretch();
-    root->addLayout(zoomControls);
     connect(zoomOut, &QPushButton::clicked, this, [this] { canvas_->zoomBy(1.0 / 1.2); });
     connect(zoomIn, &QPushButton::clicked, this, [this] { canvas_->zoomBy(1.2); });
-        connect(resetZoom, &QPushButton::clicked, canvas_, &CalibPreviewCanvas::resetView);
+    connect(resetZoom, &QPushButton::clicked, canvas_, &CalibPreviewCanvas::resetView);
     canvas_->onZoomChanged = [this, zoomLevel](double zoom) {
         canvasZoom_ = zoom;
         zoomLevel->setText(QStringLiteral("%1%").arg(static_cast<int>(std::lround(zoom * 100.0))));
     };
 
-    status_ = new QLabel(QStringLiteral("加载 UInt16 投影后显示检测结果。"), this);
-    status_->setObjectName(QStringLiteral("calibrationDetectionStatus"));
-    status_->setWordWrap(true);
-    root->addWidget(status_);
+    showStatusMessage(QStringLiteral("加载 UInt16 投影后显示检测结果。"));
     detectionProgress_ = new QProgressBar(this);
     detectionProgress_->setObjectName(QStringLiteral("ballDetectionProgress"));
     detectionProgress_->setRange(0, 1000);
@@ -686,8 +665,6 @@ CalibPage::CalibPage(QWidget* parent) : QWidget(parent) {
     connect(minimumRadius_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [markDetectionOptionsDirty](double) { markDetectionOptionsDirty(); });
     connect(maximumRadius_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-            [markDetectionOptionsDirty](double) { markDetectionOptionsDirty(); });
-    connect(maximumEdgeRms_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [markDetectionOptionsDirty](double) { markDetectionOptionsDirty(); });
     connect(maximumCandidates_, &QSpinBox::valueChanged, this,
             [markDetectionOptionsDirty](int) { markDetectionOptionsDirty(); });
@@ -770,6 +747,13 @@ CalibPage::~CalibPage() {
     }
 }
 
+QScrollArea* CalibPage::takeCalibrationOptionsScroll() {
+    if (!optionsScroll_) return nullptr;
+    contentLayout_->removeWidget(optionsScroll_);
+    optionsScroll_->setParent(nullptr);
+    return optionsScroll_;
+}
+
 void CalibPage::clearDetectionCache() {
     frameCandidates_.clear();
     frameEvaluated_.clear();
@@ -846,7 +830,7 @@ void CalibPage::updateDetectionOptions() {
     detectionOptions_.roiHeight = static_cast<std::uint32_t>(roiHeight_->value());
     detectionOptions_.minimumRadiusPx = minimumRadius_->value();
     detectionOptions_.maximumRadiusPx = maximumRadius_->value();
-    detectionOptions_.maximumEdgeFitRmsPx = maximumEdgeRms_->value();
+    detectionOptions_.maximumEdgeFitRmsPx = 3.5;
     detectionOptions_.maximumCandidates = static_cast<std::uint32_t>(maximumCandidates_->value());
     detectionOptionsDirty_ = false;
     ++detectionOptionsRevision_;
@@ -861,6 +845,10 @@ void CalibPage::updateDetectionOptions() {
     updateFrame();
 }
 
+void CalibPage::showStatusMessage(const QString& message) {
+    Q_EMIT statusMessage(message);
+}
+
 void CalibPage::updateFrame() {
     if (!validProjection(projection_)) {
         candidates_.clear();
@@ -869,7 +857,7 @@ void CalibPage::updateFrame() {
         displayHeight_ = 0;
         frameCacheProjection_ = nullptr;
         canvas_->setContent({}, 0, 0, {}, {});
-        status_->setText(QStringLiteral("请加载 UInt16 投影，最大尺寸须能由当前进程寻址。"));
+        showStatusMessage(QStringLiteral("请加载 UInt16 投影，最大尺寸须能由当前进程寻址。"));
         return;
     }
 
@@ -920,11 +908,11 @@ void CalibPage::updateFrame() {
         }
         if (sequenceStoppedFrame_ && *sequenceStoppedFrame_ == frame)
             countFeedback.push_back(QStringLiteral("序列已暂停在本帧。"));
-        status_->setText(QStringLiteral("第 %1 帧：原生 UInt16 边缘检测得到 %2 个候选球心。%3")
+        showStatusMessage(QStringLiteral("第 %1 帧：原生 UInt16 边缘检测得到 %2 个候选球心。%3")
             .arg(frame + 1).arg(validCandidates).arg(countFeedback.join(' ')));
     }
     else
-        status_->setText(QStringLiteral("第 %1 帧：正在准备 UInt16 预览和边缘检测…")
+        showStatusMessage(QStringLiteral("第 %1 帧：正在准备 UInt16 预览和边缘检测…")
             .arg(frame + 1));
 
     if (inferenceWorker_) {
@@ -943,7 +931,7 @@ void CalibPage::updateFrame() {
             ++inferenceGeneration_;
         }
         if (sameFrameWork)
-            status_->setText(QStringLiteral("正在处理第 %1 帧…").arg(frame + 1));
+            showStatusMessage(QStringLiteral("正在处理第 %1 帧…").arg(frame + 1));
         return;
     }
     if (!frameEvaluated_[frame] || !displayMatchesFrame) startInference(frame);
@@ -1036,9 +1024,9 @@ void CalibPage::startInference(std::uint32_t frame) {
         : QStringLiteral("UInt16 原始边缘检测… %p%"));
     detectionProgress_->setVisible(true);
     detectionProgressTimer_->start();
-    status_->setText(QStringLiteral("正在后台读取 UInt16 图像并处理第 %1 帧…").arg(frame + 1));
+    showStatusMessage(QStringLiteral("正在后台读取 UInt16 图像并处理第 %1 帧…").arg(frame + 1));
     if (detectingSequence_ && !displayMatchesFrame && !displayImage_.isNull())
-        status_->setText(QStringLiteral("正在准备第 %1 帧，预览显示第 %2 帧检测结果…")
+        showStatusMessage(QStringLiteral("正在准备第 %1 帧，预览显示第 %2 帧检测结果…")
             .arg(frame + 1).arg(displayFrame_ + 1));
     worker->start();
 }
@@ -1065,7 +1053,7 @@ void CalibPage::finishInference(QThread* worker) {
         sequenceStoppedFrame_ = failedFrame;
         stopSequenceDetection();
         updateCalibrationSamples();
-        status_->setText(result->error.isEmpty()
+        showStatusMessage(result->error.isEmpty()
             ? QStringLiteral("第 %1 帧少检，已暂停在本帧。修正检测参数并重新检测后再继续。").arg(frame_->value())
             : QStringLiteral("第 %1 帧少检或检测失败，已暂停在本帧。%2").arg(frame_->value()).arg(result->error));
         return;
@@ -1100,12 +1088,12 @@ void CalibPage::finishInference(QThread* worker) {
             stopSequenceDetection();
             updateCalibrationSamples();
             updateFrame();
-            status_->setText(QStringLiteral("第 %1 帧仅检出 %2 个球，少检 %3 个，序列已暂停在本帧。调整参数后重新运行检测与标定。")
+            showStatusMessage(QStringLiteral("第 %1 帧仅检出 %2 个球，少检 %3 个，序列已暂停在本帧。调整参数后重新运行检测与标定。")
                 .arg(frameIndex + 1).arg(detectedCount).arg(expectedCount - detectedCount));
             return;
         }
         if (expectedCount > 0 && detectedCount > expectedCount) {
-            status_->setText(calibrationMode_->currentIndex() == 1
+            showStatusMessage(calibrationMode_->currentIndex() == 1
                 ? QStringLiteral("第 %1 帧多检 %2 个球，标定按 Y 排序取前 %3 个，继续检测。")
                     .arg(frameIndex + 1).arg(detectedCount - expectedCount).arg(expectedCount)
                 : QStringLiteral("第 %1 帧多检 %2 个球，标定取 Y 最上和最下两个，继续检测。")
@@ -1127,7 +1115,7 @@ void CalibPage::finishInference(QThread* worker) {
                 stopSequenceDetection();
                 updateCalibrationSamples();
                 frame_->setValue(static_cast<int>(index + 1));
-                status_->setText(QStringLiteral("第 %1 帧少检，序列已暂停在本帧。调整参数后重新运行检测与标定。")
+                showStatusMessage(QStringLiteral("第 %1 帧少检，序列已暂停在本帧。调整参数后重新运行检测与标定。")
                     .arg(index + 1));
                 return;
             }
@@ -1349,7 +1337,7 @@ void CalibPage::toggleSequenceDetection() {
         }
     }
     if (next == frameEvaluated_.end()) {
-        status_->setText(QStringLiteral("当前参数下整个序列均已检测。"));
+        showStatusMessage(QStringLiteral("当前参数下整个序列均已检测。"));
         const bool runCalibrationWhenReady = runCalibrationAfterSequence_;
         detectingSequence_ = false;
         updateCalibrationSamples();

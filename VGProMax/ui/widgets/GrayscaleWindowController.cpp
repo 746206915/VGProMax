@@ -109,6 +109,7 @@ void GrayscaleWindowController::refreshPanel() {
             .arg(histogram.rawRange->first, 0, 'g', 10).arg(histogram.rawRange->second, 0, 'g', 10);
     }
     source_.setText(description);
+    source_.setVisible(!state.sampleScope.isEmpty());
     panel_.setToolTip(description + QStringLiteral("\n换层、换帧或切换页面保留上下限；更换数据只重置对应组。"));
     const bool available = histogram.finiteSamples != 0;
     if (available) {

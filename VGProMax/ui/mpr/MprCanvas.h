@@ -64,6 +64,9 @@ public:
     // caller does not clear first. Resets the pan and zoom, not the MPR plane.
     // Ordinary slice updates preserve both pan and zoom.
     void resetZoomToFit();
+    void zoomBy(double factor);
+    double zoomFactor() const;
+    std::function<void(double)> onZoomChanged;
     // Keep the pixel/mm mapping tied to a fixed reference frame while the
     // sampled raster grows to include translated or rotated volume support.
     void setReferenceFrameSizeMm(double width, double height);

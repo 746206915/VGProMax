@@ -34,6 +34,7 @@
 #include <new>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
 #include <windows.h>
@@ -107,6 +108,12 @@ struct Camera {
 static_assert(sizeof(Camera) == 120 && offsetof(Camera, projection) == 48 && offsetof(Camera, center) == 80 &&
               offsetof(Camera, volumeInfo) == 96 && offsetof(Camera, volumeAddress) == 112);
 constexpr VkShaderStageFlags kCameraStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+struct SliceFace {
+    std::array<std::array<float, 4>, 4> corners;
+    std::array<float, 4> color;
+};
+static_assert(sizeof(SliceFace) == 80);
 
 void applyInteractionRotation(Camera& camera, const interaction::detail::Rotation& rotation) {
     const auto apply = [&rotation](std::array<float, 4>& axis) {
@@ -651,6 +658,8 @@ private:
     void drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area);
     void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
                  const std::optional<roi::VolumePose>& pose, float width, float height);
+    void drawSlicePlanes(VkCommandBuffer commandBuffer, const Camera& camera,
+                         const std::array<Volume3DCanvas::SlicePlane, 3>& planes, float width, float height);
     bool releaseVolumeAfterIdle();
     void destroyStaging();
     void destroyTexture();
@@ -668,6 +677,8 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout slicePlaneLayout_ = VK_NULL_HANDLE;
+    VkPipeline slicePlanePipeline_ = VK_NULL_HANDLE;
     roi::Lines roiLines_;
     VkImage texture_ = VK_NULL_HANDLE;
     VkDeviceMemory textureMemory_ = VK_NULL_HANDLE;
@@ -1343,6 +1354,23 @@ void Volume3DCanvasRenderer::initSwapChainResources() {
             functions_->vkDestroyPipeline(device_, pipeline_, nullptr);
             pipeline_ = VK_NULL_HANDLE;
         }
+        const VkPushConstantRange faceRange{kCameraStages, 0, sizeof(SliceFace)};
+        VkPipelineLayoutCreateInfo faceLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        faceLayout.pushConstantRangeCount = 1;
+        faceLayout.pPushConstantRanges = &faceRange;
+        const auto faceVertex = createShader(kSlicePlaneVertex, sizeof(kSlicePlaneVertex));
+        const auto faceFragment = createShader(kSlicePlaneFragment, sizeof(kSlicePlaneFragment));
+        if (faceVertex && faceFragment &&
+            checkVk(functions_->vkCreatePipelineLayout(device_, &faceLayout, nullptr, &slicePlaneLayout_),
+                    "create slice plane pipeline layout")) {
+            stages[0].module = faceVertex;
+            stages[1].module = faceFragment;
+            info.layout = slicePlaneLayout_;
+            checkVk(functions_->vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
+                    &slicePlanePipeline_), "create slice plane graphics pipeline");
+        }
+        functions_->vkDestroyShaderModule(device_, faceFragment, nullptr);
+        functions_->vkDestroyShaderModule(device_, faceVertex, nullptr);
     }
     functions_->vkDestroyShaderModule(device_, fragment, nullptr);
     functions_->vkDestroyShaderModule(device_, vertex, nullptr);
@@ -1356,6 +1384,10 @@ void Volume3DCanvasRenderer::releaseSwapChainResources() {
         return;
     destroyStaging();
     roiLines_.release(*functions_, device_);
+    functions_->vkDestroyPipeline(device_, slicePlanePipeline_, nullptr);
+    functions_->vkDestroyPipelineLayout(device_, slicePlaneLayout_, nullptr);
+    slicePlanePipeline_ = VK_NULL_HANDLE;
+    slicePlaneLayout_ = VK_NULL_HANDLE;
     if (pipeline_)
         functions_->vkDestroyPipeline(device_, pipeline_, nullptr);
     pipeline_ = VK_NULL_HANDLE;
@@ -1696,7 +1728,87 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     }
+    drawSlicePlanes(commandBuffer, fitted, display.slicePlanes, width, height);
     if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, roiPose, width, height);
+}
+
+void Volume3DCanvasRenderer::drawSlicePlanes(VkCommandBuffer commandBuffer, const Camera& camera,
+    const std::array<Volume3DCanvas::SlicePlane, 3>& planes, float width, float height) {
+    if (!slicePlanePipeline_) return;
+    struct ProjectedFace {
+        SliceFace push;
+        double depth;
+    };
+    std::vector<ProjectedFace> faces;
+    faces.reserve(18);
+    const auto& original = volumeFrame_.camera;
+    const auto transform = [&](roi::Vec3 point) {
+        const auto relative = (point - volumeFrame_.centerMm) * (1.0 / volumeFrame_.unitMm);
+        const auto component = [&](const std::array<float, 4>& axis) {
+            return roi::Dot(relative, {axis[0], axis[1], axis[2]});
+        };
+        Q_UNUSED(original);
+        return roi::Vec3{component(camera.axisX), component(camera.axisY), component(camera.axisZ)};
+    };
+    const auto addFace = [&](roi::Vec3 center, roi::Vec3 halfU, roi::Vec3 halfV, const QColor& color) {
+        ProjectedFace face{};
+        face.push.color = {color.redF(), color.greenF(), color.blueF(), 1.0f};
+        for (std::size_t corner = 0; corner < 4; ++corner) {
+            const auto point = transform(center + halfU * (corner & 1 ? 1.0 : -1.0)
+                + halfV * (corner & 2 ? 1.0 : -1.0));
+            face.depth += point.z * 0.25;
+            face.push.corners[corner] = {
+                static_cast<float>((point.x + camera.center[0]) / camera.projection[0]),
+                static_cast<float>(-(point.y + camera.center[1]) / camera.projection[1]), 0.0f, 0.0f};
+        }
+        // Keep a plane visible when the camera looks exactly along its edge.
+        auto& corners = face.push.corners;
+        const double ux = (corners[1][0] - corners[0][0]) * width;
+        const double uy = (corners[1][1] - corners[0][1]) * height;
+        const double vx = (corners[2][0] - corners[0][0]) * width;
+        const double vy = (corners[2][1] - corners[0][1]) * height;
+        if (std::abs(ux * vy - uy * vx) < 1.0) {
+            std::size_t first = 0, second = 0;
+            double longest = 0.0;
+            for (std::size_t a = 0; a < 4; ++a) {
+                for (std::size_t b = a + 1; b < 4; ++b) {
+                    const double length = std::hypot((corners[b][0] - corners[a][0]) * width,
+                        (corners[b][1] - corners[a][1]) * height);
+                    if (length > longest) { first = a; second = b; longest = length; }
+                }
+            }
+            if (longest < 1e-4) return;
+            const auto start = corners[first], end = corners[second];
+            const float dx = static_cast<float>(-(end[1] - start[1]) * height / longest * 1.5 / width);
+            const float dy = static_cast<float>((end[0] - start[0]) * width / longest * 1.5 / height);
+            corners = {{{start[0] - dx, start[1] - dy, 0, 0}, {end[0] - dx, end[1] - dy, 0, 0},
+                        {start[0] + dx, start[1] + dy, 0, 0}, {end[0] + dx, end[1] + dy, 0, 0}}};
+        }
+        faces.push_back(face);
+    };
+    for (const auto& plane : planes) {
+        if (!(plane.halfWidthMm > 0.0 && plane.halfHeightMm > 0.0)) continue;
+        const auto u = plane.columnAxis * plane.halfWidthMm;
+        const auto v = plane.rowAxis * plane.halfHeightMm;
+        const auto n = roi::Cross(plane.columnAxis, plane.rowAxis) * plane.halfThicknessMm;
+        if (plane.halfThicknessMm == 0.0) {
+            addFace(plane.centerMm, u, v, plane.color);
+            continue;
+        }
+        for (const double sign : {-1.0, 1.0}) {
+            addFace(plane.centerMm + n * sign, u, v, plane.color);
+            addFace(plane.centerMm + u * sign, v, n, plane.color);
+            addFace(plane.centerMm + v * sign, u, n, plane.color);
+        }
+    }
+    std::stable_sort(faces.begin(), faces.end(), [](const auto& first, const auto& second) {
+        return first.depth < second.depth;
+    });
+    functions_->vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, slicePlanePipeline_);
+    for (const auto& face : faces) {
+        functions_->vkCmdPushConstants(commandBuffer, slicePlaneLayout_, kCameraStages, 0, sizeof(face.push), &face.push);
+        functions_->vkCmdDraw(commandBuffer, 6, 1, 0, 0);
+    }
 }
 
 void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
@@ -1922,6 +2034,23 @@ void Volume3DCanvas::setDisplayPose(std::optional<roi::VolumePose> pose, bool sh
         display_.pose = pose;
         display_.roiPose = std::move(pose);
         display_.showReconstructionRoi = showReconstructionRoi;
+    }
+    queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setSlicePlanes(const std::array<SlicePlane, 3>& planes) {
+    for (const auto& plane : planes) {
+        if (plane.halfWidthMm == 0.0 && plane.halfHeightMm == 0.0) continue;
+        if (!roi::validPose({plane.centerMm, {plane.columnAxis, plane.rowAxis,
+                roi::Cross(plane.columnAxis, plane.rowAxis)}}) ||
+            !(plane.halfWidthMm > 0.0 && std::isfinite(plane.halfWidthMm)) ||
+            !(plane.halfHeightMm > 0.0 && std::isfinite(plane.halfHeightMm)) ||
+            !(plane.halfThicknessMm >= 0.0 && std::isfinite(plane.halfThicknessMm)) ||
+            !plane.color.isValid()) return;
+    }
+    {
+        QMutexLocker locker(&volumeMutex_);
+        display_.slicePlanes = planes;
     }
     queueCanvasUpdate(this);
 }

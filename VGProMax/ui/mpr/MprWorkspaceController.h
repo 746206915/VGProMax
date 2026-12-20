@@ -149,6 +149,7 @@ private:
     void saveActiveModeState();
     void syncModeControls();
     void restoreModeState(mpr::interaction::Mode mode, bool resetFit);
+    void changeParameterMode(int mode);
     void initializeModeState(const app::VolumeGeometry& geometry, ViewState& state,
                              mpr::interaction::Mode mode, int layer,
                              std::optional<BodyRotation> gridRotation) const;
@@ -180,7 +181,7 @@ private:
     void changeLayout(int index);
     void roiToggled(bool enabled);
     void refreshReconstructionRoi();
-    void changeRotationMode(mpr::interaction::Mode mode);
+    void refreshSlicePlanes();
     void syncSliceAngles(bool discardDrafts = false);
     void syncOffsetFields(bool discardDrafts = false, std::optional<std::size_t> committed = {});
     void syncSlabControls();
@@ -199,7 +200,8 @@ private:
     void changeBlend(std::size_t viewIndex, int mode);
     void changeSlabPixels(std::size_t viewIndex, int pixels);
     void refreshSlab(std::size_t viewIndex);
-    void saveSliceSettings();
+    void importSliceSettings();
+    void exportSliceSettings();
     void saveSliceTiff(std::size_t viewIndex, bool currentWindow);
 
     void beginPoseGesture();

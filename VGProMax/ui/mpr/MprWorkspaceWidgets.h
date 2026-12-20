@@ -41,19 +41,18 @@ struct MprWorkspaceViewWidgets {
 };
 
 struct MprWorkspaceInputWidgets {
-    QStackedWidget* inspectorPages = nullptr;
+    QButtonGroup* parameterModes = nullptr;
+    QStackedWidget* parameterModePages = nullptr;
     QWidget* rotationControls = nullptr;
     std::array<ParameterDoubleSpinBox*, 3> sliceRotationAngles{};
     QWidget* bodyControls = nullptr;
-    std::array<QStackedWidget*, 3> bodyOffsetStacks{};
     std::array<ParameterDoubleSpinBox*, 3> bodyAngles{};
-    std::array<ParameterDoubleSpinBox*, 3> bodyCenters{};
     std::array<ParameterDoubleSpinBox*, 3> outputPoseOffsets{};
     std::array<ParameterSpinBox*, 3> bodyRoiCounts{};
-    QLabel* sliceIndexLabel = nullptr;
-    QLabel* outputSpacing = nullptr;
+    std::array<ParameterDoubleSpinBox*, 3> voxelSpacing{};
     std::array<ParameterDoubleSpinBox*, 3> sliceCenterOffsets{};
-    QPushButton* saveSlice = nullptr;
+    QPushButton* importSliceParameters = nullptr;
+    QPushButton* exportSliceParameters = nullptr;
 };
 
 QColor mprPlaneColor(mpr::interaction::Plane plane);

@@ -11,6 +11,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSize>
+#include <QSizePolicy>
 #include <QStatusBar>
 #include <QToolButton>
 #include <QWidget>
@@ -106,6 +107,15 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     footer.setContentsMargins(12, 4, 12, 4);
     footer.setSizeGripEnabled(false);
     footer.addPermanentWidget(result.statusCapsule);
+    result.workspaceStatus = fluentRole(new QLabel, "caption");
+    result.workspaceStatus->setObjectName(QStringLiteral("workspaceStatusMessage"));
+    result.workspaceStatus->setAccessibleName(QStringLiteral("当前页面状态"));
+    result.workspaceStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    result.workspaceStatus->setMinimumWidth(240);
+    result.workspaceStatus->setMaximumWidth(560);
+    result.workspaceStatus->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    result.workspaceStatus->hide();
+    footer.addPermanentWidget(result.workspaceStatus, 1);
     setIndicatorState(*result.projectionInfo, false, QStringLiteral("投影图-已加载到内存"),
                       QStringLiteral("投影图-未加载到内存"));
     if (!logNotice.isEmpty()) {

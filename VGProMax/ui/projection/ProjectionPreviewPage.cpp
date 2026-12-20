@@ -8,7 +8,7 @@
 #include <QHBoxLayout>
 #include <QFileInfo>
 #include <QLabel>
-#include <QSlider>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QStyle>
@@ -16,6 +16,7 @@
 #include <QVBoxLayout>
 
 #include <cstring>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -75,12 +76,24 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     layout->setContentsMargins(16, 16, 16, 16);
     layout->setSpacing(16);
     auto* commands = new QWidget(this);
+    commands->setObjectName(QStringLiteral("projectionFrameCommands"));
     commands->setProperty("vgFluentRole", QStringLiteral("command"));
+    commands->setStyleSheet(QStringLiteral("#projectionFrameCommands { border-bottom: none; }"));
     auto* frameControls = new QHBoxLayout(commands);
-    frameControls->setContentsMargins(8, 8, 8, 8);
+    frameControls->setContentsMargins(0, 0, 0, 0);
     frameControls->setSpacing(8);
-    auto* frameLabel = new QLabel(QStringLiteral("投影帧"), commands);
-    frameLabel->setProperty("vgFluentRole", QStringLiteral("section"));
+    auto* zoomOut = new QToolButton(commands);
+    zoomOut->setText(QStringLiteral("−"));
+    zoomOut->setFixedWidth(38);
+    zoomOut->setAccessibleName(QStringLiteral("缩小投影预览"));
+    auto* zoomIn = new QToolButton(commands);
+    zoomIn->setText(QStringLiteral("+"));
+    zoomIn->setFixedWidth(38);
+    zoomIn->setAccessibleName(QStringLiteral("放大投影预览"));
+    auto* resetZoom = new QPushButton(QStringLiteral("适合窗口"), commands);
+    resetZoom->setAccessibleName(QStringLiteral("重置投影预览缩放"));
+    zoomLevel_ = new QLabel(QStringLiteral("100%"), commands);
+    zoomLevel_->setObjectName(QStringLiteral("projectionZoomLevel"));
     previousFrame_ = new QToolButton(commands);
     previousFrame_->setObjectName(QStringLiteral("previousProjectionFrame"));
     previousFrame_->setProperty("vgFluentRole", QStringLiteral("nav"));
@@ -97,7 +110,6 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     frame_->setEnabled(false);
     frame_->setKeyboardTracking(false);
     frame_->setFixedWidth(78);
-    frameLabel->setBuddy(frame_);
     frameCount_ = inputUnitLabel({});
     frameCount_->hide();
     nextFrame_ = new QToolButton(commands);
@@ -108,28 +120,33 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     fluent_detail::setLineIcon(*nextFrame_, QStringLiteral("angle-right"));
     nextFrame_->setIconSize(QSize(18, 18));
     nextFrame_->setAutoRaise(true);
-    frameSlider_ = new QSlider(Qt::Horizontal, commands);
+    frameSlider_ = new NoWheelSlider(commands);
     frameSlider_->setObjectName(QStringLiteral("projectionFrameSlider"));
     frameSlider_->setAccessibleName(QStringLiteral("投影帧位置"));
     frameSlider_->setToolTip(QStringLiteral("拖动切换投影帧"));
     frameSlider_->setRange(1, 1);
     frameSlider_->setEnabled(false);
-    frameSlider_->setTracking(true);
+    frameSlider_->setTracking(false);
     frameSlider_->setMinimumWidth(180);
-    info_ = new QLabel(QStringLiteral("未加载投影"), commands);
+    info_ = new QLabel(commands);
     info_->setProperty("vgFluentRole", QStringLiteral("caption"));
     info_->setWordWrap(true);
+    info_->hide();
     error_ = new QLabel(this);
     error_->setWordWrap(true);
     error_->hide();
-    frameControls->addWidget(frameLabel);
-    frameControls->addWidget(frame_);
-    frameControls->addWidget(frameCount_);
-    frameControls->addSpacing(16);
+    frameControls->addWidget(zoomOut);
+    frameControls->addWidget(zoomIn);
+    frameControls->addWidget(resetZoom);
+    frameControls->addWidget(zoomLevel_);
+    frameControls->addSpacing(8);
     frameControls->addWidget(previousFrame_);
     frameControls->addWidget(frameSlider_, 1);
+    frameControls->addWidget(new QLabel(QStringLiteral("帧"), commands));
+    frameControls->addWidget(frame_);
+    frameControls->addWidget(frameCount_);
     frameControls->addWidget(nextFrame_);
-    frameControls->addSpacing(16);
+    frameControls->addSpacing(8);
     frameControls->addWidget(info_);
     layout->addWidget(commands);
     layout->addWidget(error_);
@@ -154,7 +171,16 @@ ProjectionPreviewPage::ProjectionPreviewPage(QVulkanInstance* instance, QStatusB
     connect(nextFrame_, &QToolButton::clicked, this, [this] {
         frame_->setValue(frame_->value() + 1);
     });
+    connect(zoomOut, &QToolButton::clicked, this, [this] { canvas_->zoomBy(1.0 / 1.2); });
+    connect(zoomIn, &QToolButton::clicked, this, [this] { canvas_->zoomBy(1.2); });
+    connect(resetZoom, &QPushButton::clicked, canvas_, &MprCanvas::resetZoomToFit);
+    canvas_->onZoomChanged = [this](double) { updateZoomLevel(); };
     canvas_->setVulkanFailureHandler(std::bind_front(&ProjectionPreviewPage::showRendererError, this));
+}
+
+void ProjectionPreviewPage::updateZoomLevel() {
+    if (zoomLevel_) zoomLevel_->setText(QStringLiteral("%1%").arg(
+        static_cast<int>(std::lround(canvas_->zoomFactor() * 100.0))));
 }
 
 ProjectionPreviewPage::~ProjectionPreviewPage() {
@@ -190,6 +216,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
     info_->setText(QStringLiteral("%1 × %2 · %3 · %4 MiB")
         .arg(projection_->width()).arg(projection_->height()).arg(RawScalarTypeName(projection_->type()))
         .arg(projection_->bytes().size() / (1024 * 1024)));
+    info_->show();
     error_->clear();
     error_->hide();
     canvas_->setSlice(std::move(firstFrame), projection_->pixelSpacingX(), projection_->pixelSpacingY());
@@ -210,7 +237,8 @@ void ProjectionPreviewPage::releaseProjection() {
     }
     frameCount_->clear();
     frameCount_->hide();
-    info_->setText(QStringLiteral("未加载投影"));
+    info_->clear();
+    info_->hide();
     frame_->setEnabled(false);
     frameSlider_->setEnabled(false);
     previousFrame_->setEnabled(false);

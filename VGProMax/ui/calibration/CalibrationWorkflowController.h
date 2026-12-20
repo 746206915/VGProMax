@@ -6,7 +6,6 @@
 #include <QObject>
 
 class CalibPage;
-class QStatusBar;
 class ReconPanel;
 struct CalibResult;
 
@@ -14,7 +13,7 @@ namespace vg::ui {
 
 class CalibrationWorkflowController final : public QObject {
 public:
-    CalibrationWorkflowController(CalibPage& page, ReconPanel& reconstruction, QStatusBar& footer);
+    CalibrationWorkflowController(CalibPage& page, ReconPanel& reconstruction);
 
     void setProjection(app::AppProjectionInput::Ptr projection);
 
@@ -23,7 +22,6 @@ private:
 
     CalibPage& page_;
     ReconPanel& reconstruction_;
-    QStatusBar& footer_;
 };
 
 } // namespace vg::ui

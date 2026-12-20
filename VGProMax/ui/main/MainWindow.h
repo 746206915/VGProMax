@@ -3,6 +3,8 @@
 #include "../../app/AppProjectionInput.h"
 
 #include <QMainWindow>
+#include <QHash>
+#include <QString>
 #include <QVulkanInstance>
 
 #include <memory>
@@ -11,6 +13,7 @@ class QCloseEvent;
 class QStatusBar;
 class QTabWidget;
 class QLabel;
+class QWidget;
 class ImportWorkflowController;
 class ReconPanel;
 
@@ -42,6 +45,8 @@ private:
     bool canBeginImport() const noexcept;
     bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection, QString& error);
     void updateVolumeActions();
+    void setPageStatus(QWidget* page, const QString& message);
+    void showCurrentPageStatus();
     bool retireDisplayedVolume(QString& error);
     void stopVolumeOperations();
 
@@ -49,7 +54,9 @@ private:
     vg::app::AppProjectionInput::Owner projectionOwner_;
     ReconPanel* reconPanel_ = nullptr;
     QLabel* projectionInfo_ = nullptr;
+    QLabel* workspaceStatus_ = nullptr;
     QTabWidget* dataTabs_ = nullptr;
+    QHash<QWidget*, QString> pageStatusMessages_;
     vg::ui::ProjectionPreviewPage* projectionPage_ = nullptr;
     std::unique_ptr<vg::ui::CalibrationWorkflowController> calibration_;
     std::unique_ptr<vg::ui::GrayscaleWindowController> grayWindow_;

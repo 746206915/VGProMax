@@ -591,7 +591,6 @@ private:
         auto* body = new QVBoxLayout(page);
         body->setContentsMargins(16, 16, 16, 16);
         body->setSpacing(16);
-        body->addWidget(heading(page, QStringLiteral("使用 FDK 锥束解析重建。"), "caption"));
         QFrame* backendCard = nullptr;
         auto* backendForm = formCard(backendCard, page, QStringLiteral("后端策略"));
         auto* backend = new vg::ui::ParameterComboBox(backendCard);
@@ -628,13 +627,6 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(16);
-    auto* header = new QVBoxLayout;
-    header->setSpacing(4);
-    auto* title = heading(this, QStringLiteral("重建"), "title");
-    title->setObjectName(QStringLiteral("sectionTitle"));
-    header->addWidget(title);
-    header->addWidget(heading(this, QStringLiteral("FDK 锥束解析重建"), "caption"));
-    root->addLayout(header);
     auto* parameterActions = new QHBoxLayout;
     parameterActions->setSpacing(8);
     parametersButton_ = role(new QPushButton(QStringLiteral("重建参数…"), this), "command");
@@ -654,24 +646,16 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     parameterActions->addWidget(exportParametersButton_);
     root->addLayout(parameterActions);
 
-    auto* backendCard = role(new QFrame(this), "card");
-    backendCard->setObjectName(QStringLiteral("reconBackendSummary"));
-    auto* backendStatus = new QVBoxLayout(backendCard);
-    backendStatus->setContentsMargins(4, 4, 4, 4);
-    backendStatus->setSpacing(8);
-    backendStatus->addWidget(heading(backendCard, QStringLiteral("本次重建后端"), "section"));
-    actualBackend_ = new QLabel(backendCard);
+    actualBackend_ = new QLabel(this);
     actualBackend_->setObjectName(QStringLiteral("reconActualBackend"));
     actualBackend_->setTextFormat(Qt::PlainText);
     actualBackend_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     actualBackend_->setFocusPolicy(Qt::StrongFocus);
     actualBackend_->setWordWrap(true);
-    backendStatus->addWidget(actualBackend_);
-    backendPolicy_ = role(new QLabel(backendCard), "caption");
+    actualBackend_->hide();
+    backendPolicy_ = role(new QLabel(this), "caption");
     backendPolicy_->setObjectName(QStringLiteral("reconBackendPolicy"));
-    backendPolicy_->setWordWrap(true);
-    backendStatus->addWidget(backendPolicy_);
-    root->addWidget(backendCard);
+    backendPolicy_->hide();
     fallbackReason_ = new QLabel(this); // Compatibility accessor; shown once in the summary/tooltip.
     fallbackReason_->setTextFormat(Qt::PlainText);
     fallbackReason_->setObjectName(QStringLiteral("reconFallbackReason"));
@@ -685,6 +669,7 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     progress_->setObjectName(QStringLiteral("reconProgress"));
     progress_->setRange(0, 100);
     resetProgress();
+    progress_->hide();
     root->addWidget(progress_);
     error_ = new QLabel(this);
     error_->setObjectName(QStringLiteral("reconError"));
@@ -855,6 +840,18 @@ bool ReconPanel::validateParameters(QString* errorMessage) const {
     const auto error = parametersError(values_);
     if (errorMessage) *errorMessage = error;
     return error.isEmpty();
+}
+
+bool ReconPanel::setOutputGridSpacing(const std::array<double, 3>& spacing) {
+    if (running_ || std::any_of(spacing.begin(), spacing.end(), [](double value) {
+            return !std::isfinite(value) || value <= 0.0 || value > 1000.0 ||
+                   static_cast<float>(value) <= 0.0f;
+        }))
+        return false;
+    if (values_.spacing == spacing) return true;
+    values_.spacing = spacing;
+    publishParameters();
+    return true;
 }
 
 bool ReconPanel::saveParametersJson(const QString& path, QString& error) const {
@@ -1190,8 +1187,6 @@ bool ReconPanel::applyOutputPose(const OutputPose& pose, QString& error) {
     }
     ParameterValues draft = values_;
     draft.pose = pose;
-    error = parametersError(draft);
-    if (!error.isEmpty()) return false;
     if (previewOutputPose_) {
         QString previewError;
         if (!previewOutputPose_(draft.snapshot().parameters, previewError)) {
@@ -1245,6 +1240,7 @@ void ReconPanel::publishParameters() {
 void ReconPanel::setRunning(bool running) {
     if (!running) activeReconRequestId_ = 0;
     running_ = running;
+    progress_->setVisible(running_);
     if (running_ && dialog_) dialog_->reject();
     parametersButton_->setEnabled(!running_ && !dialog_);
     importParametersButton_->setEnabled(!running_ && !dialog_);

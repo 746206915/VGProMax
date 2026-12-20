@@ -155,6 +155,20 @@
       <Outputs>$(IntDir)Volume3DCanvasFragmentSpv.inc</Outputs>
       <LinkObjects>false</LinkObjects>
     </CustomBuild>
+    <CustomBuild Include="ui\volume3d\Volume3DSlicePlane.vert">
+      <Message>Compiling 3D slice plane vertex shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -mfmt=c -o "$(IntDir)Volume3DSlicePlaneVertexSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DSlicePlaneVertexSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
+    <CustomBuild Include="ui\volume3d\Volume3DSlicePlane.frag">
+      <Message>Compiling 3D slice plane fragment shader</Message>
+      <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -mfmt=c -o "$(IntDir)Volume3DSlicePlaneFragmentSpv.inc" "%(FullPath)"</Command>
+      <AdditionalInputs>$(VULKAN_SDK)\Bin\glslc.exe;$(MSBuildProjectFullPath);%(AdditionalInputs)</AdditionalInputs>
+      <Outputs>$(IntDir)Volume3DSlicePlaneFragmentSpv.inc</Outputs>
+      <LinkObjects>false</LinkObjects>
+    </CustomBuild>
     <CustomBuild Include="ui\volume3d\Volume3DComposite.vert">
       <Message>Compiling 3D canvas composite vertex shader</Message>
       <Command>"$(VULKAN_SDK)\Bin\glslc.exe" -O --target-env=vulkan1.1 -mfmt=c -o "$(IntDir)Volume3DCompositeVertexSpv.inc" "%(FullPath)"</Command>

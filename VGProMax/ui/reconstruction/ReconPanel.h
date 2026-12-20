@@ -67,6 +67,7 @@ public:
     std::array<unsigned int, 3> outputGridCounts() const noexcept;
     std::array<double, 3> outputGridSpacing() const noexcept;
     bool setOutputGridCounts(const std::array<unsigned int, 3>& counts);
+    bool setOutputGridSpacing(const std::array<double, 3>& spacing);
     bool validateParameters(QString* errorMessage = nullptr) const;
     bool saveParametersJson(const QString& path, QString& error) const;
     bool loadParametersJson(const QString& path, QString& error);

@@ -19,6 +19,7 @@
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QTabWidget>
+#include <QTabBar>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -172,6 +173,7 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
 
 MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& shell,
                                                   CalibPage* calibrationPage,
+                                                  QWidget* pageNavigation,
                                                   QVulkanInstance* instance, int cudaOrdinal,
                                                   QStatusBar& footer) {
     using mpr::interaction::Plane;
@@ -226,7 +228,7 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     fluent_detail::setLineIcon(*result.mpr.reset, QStringLiteral("sync-alt"));
     result.mpr.reset->setIconSize(QSize(20, 20));
     result.mpr.reset->setAccessibleName(QStringLiteral("复位全部视图"));
-    result.mpr.reset->setToolTip(QStringLiteral("复位切片定位、十字线、缩放平移和灰度。重建体在体模式下同时恢复到原始重建位姿；在十字线模式下保留体位姿。"));
+    result.mpr.reset->setToolTip(QStringLiteral("复位切片定位、十字线、缩放平移和灰度。"));
     result.mpr.reset->setFocusPolicy(Qt::StrongFocus);
     result.mpr.reset->setEnabled(false);
     volumeCommandRow->addWidget(result.mpr.reset);
@@ -240,7 +242,6 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     viewCommandRow->addStretch(1);
     viewCommandRow->addWidget(shell.loadData);
     viewCommandRow->addWidget(shell.appearanceNavigation);
-    result.dataTabs->setCornerWidget(viewCommands, Qt::TopRightCorner);
     result.dataTabs->addTab(result.mpr.page, QStringLiteral("体数据"));
 
     result.projectionPage = new ProjectionPreviewPage(instance, footer);
@@ -249,7 +250,17 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     result.dataTabs->addTab(calibrationPage, QStringLiteral("标定"));
     QObject::connect(result.dataTabs, &QTabWidget::currentChanged, viewCommands,
         [volumeCommands](int index) { volumeCommands->setVisible(index == 0); });
-    result.splitter->addWidget(result.dataTabs);
+    result.dataTabs->tabBar()->hide();
+    auto* workspacePage = new QWidget;
+    auto* workspaceLayout = new QVBoxLayout(workspacePage);
+    workspaceLayout->setContentsMargins(0, 0, 0, 0);
+    workspaceLayout->setSpacing(8);
+    auto* header = new QHBoxLayout;
+    header->addWidget(pageNavigation);
+    header->addWidget(viewCommands, 1);
+    workspaceLayout->addLayout(header);
+    workspaceLayout->addWidget(result.dataTabs, 1);
+    result.splitter->addWidget(workspacePage);
     return result;
 }
 

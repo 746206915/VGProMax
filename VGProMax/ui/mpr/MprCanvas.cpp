@@ -1117,6 +1117,32 @@ void MprCanvas::resetZoomToFit() {
         view_ = {};
     }
     requestSliceRedraw();
+    if (onZoomChanged) onZoomChanged(1.0);
+}
+
+double MprCanvas::zoomFactor() const {
+    QMutexLocker locker(&sliceMutex_);
+    return view_.zoom;
+}
+
+void MprCanvas::zoomBy(double factor) {
+    if (!std::isfinite(factor) || factor <= 0.0) return;
+    bool changed = false;
+    double zoom = 1.0;
+    {
+        QMutexLocker locker(&sliceMutex_);
+        if (slice_.empty() || inputViewport_.framebuffer.isEmpty()) return;
+        const auto current = std::min(view_.zoom, inputViewport_.maxZoom);
+        zoom = std::clamp(current * factor, 1.0, inputViewport_.maxZoom);
+        if (zoom != current) {
+            const auto image = zoomedImageRect(inputViewport_.fit, inputViewport_.framebuffer, current, view_.centerUv);
+            const QPointF center(inputViewport_.framebuffer.width() * 0.5, inputViewport_.framebuffer.height() * 0.5);
+            view_ = {zoom, zoomCenterAt(inputViewport_.fit, inputViewport_.framebuffer, image, center, zoom)};
+            changed = true;
+        }
+    }
+    if (changed && isExposed()) requestUpdate();
+    if (onZoomChanged) onZoomChanged(zoom);
 }
 
 void MprCanvas::setReferenceFrameSizeMm(double width, double height) {
@@ -1254,6 +1280,7 @@ void MprCanvas::wheelEvent(QWheelEvent* event) {
     event->accept();
     if (changed && isExposed())
         requestUpdate(); // Already on the window thread, no new slice generation.
+    if (changed && onZoomChanged) onZoomChanged(zoomFactor());
 }
 
 void MprCanvas::mousePressEvent(QMouseEvent* event) {

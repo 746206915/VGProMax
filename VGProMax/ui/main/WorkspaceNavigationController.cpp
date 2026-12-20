@@ -28,9 +28,14 @@ using DropKind = FileDropRouter::Kind;
 WorkspaceNavigationController::WorkspaceNavigationController(QMainWindow& window, const MainWindowShellBundle& shell,
     const MainWindowWorkspaceBundle& workspace, const MainWindowInspectorBundle& panels,
     ImportWorkflowController& imports, std::function<bool()> canBeginImport)
-    : dataTabs_(*workspace.dataTabs), inspector_(*panels.side), loadData_(*shell.loadData),
+    : dataTabs_(*workspace.dataTabs), loadData_(*shell.loadData),
       footer_(*window.statusBar()), imports_(imports) {
-    connect(panels.modes, &QButtonGroup::idClicked, this, &WorkspaceNavigationController::selectInspectorMode);
+    connect(panels.pages, &QButtonGroup::idClicked, this, &WorkspaceNavigationController::selectPage);
+    connect(&dataTabs_, &QTabWidget::currentChanged, panels.pages, [pages = panels.pages](int index) {
+        if (auto* button = pages->button(index)) button->setChecked(true);
+    });
+    connect(&dataTabs_, &QTabWidget::currentChanged, panels.parameterPages,
+        [pages = panels.parameterPages](int index) { pages->setCurrentIndex(index == 2 ? 1 : 0); });
     connect(&loadData_, &QPushButton::clicked, this, &WorkspaceNavigationController::openDataImport);
 
     dropRouter_ = std::make_unique<FileDropRouter>(window,
@@ -50,17 +55,16 @@ void WorkspaceNavigationController::setImportAllowed(bool allowed) {
         : busyTip);
 }
 
-void WorkspaceNavigationController::selectInspectorMode(int mode) {
-    inspector_.setCurrentIndex(mode);
+void WorkspaceNavigationController::selectPage(int page) {
+    dataTabs_.setCurrentIndex(page);
 }
 
 void WorkspaceNavigationController::openDataImport() {
-    dataTabs_.setCurrentIndex(inspector_.currentIndex() == 1 ? 1 : 0);
     beginImport(defaultDropKind(), {});
 }
 
 DropKind WorkspaceNavigationController::defaultDropKind() const {
-    return inspector_.currentIndex() == 1 ? DropKind::Projection : DropKind::Volume;
+    return dataTabs_.currentIndex() == 0 ? DropKind::Volume : DropKind::Projection;
 }
 
 void WorkspaceNavigationController::beginImport(DropKind kind, const QString& path) {

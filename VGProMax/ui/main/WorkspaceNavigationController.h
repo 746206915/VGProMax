@@ -28,14 +28,13 @@ public:
     void setImportAllowed(bool allowed);
 
 private:
-    void selectInspectorMode(int mode);
+    void selectPage(int page);
     void openDataImport();
     FileDropRouter::Kind defaultDropKind() const;
     void beginImport(FileDropRouter::Kind kind, const QString& path);
     void reportDropError(const QString& error);
 
     QTabWidget& dataTabs_;
-    QStackedWidget& inspector_;
     QPushButton& loadData_;
     QStatusBar& footer_;
     ImportWorkflowController& imports_;

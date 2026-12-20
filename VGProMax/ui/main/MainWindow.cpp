@@ -4,6 +4,7 @@
 
 #include "../../app/StartupLog.h"
 #include "../calibration/CalibrationWorkflowController.h"
+#include "../calibration/CalibPage.h"
 #include "../import/ImportWorkflowController.h"
 #include "../mpr/MprCanvas.h"
 #include "../mpr/MprWorkspaceController.h"
@@ -16,6 +17,7 @@
 
 #include <QCloseEvent>
 #include <QCoreApplication>
+#include <QFontMetrics>
 #include <QMessageBox>
 #include <QScreen>
 #include <QStatusBar>
@@ -57,14 +59,15 @@ MainWindow::MainWindow() {
     const auto shell = vg::ui::makeMainWindowShell(footer, QString::fromWCharArray(productLog::locationNotice()));
     const auto panels = vg::ui::makeMainWindowInspector(shell.central, &vulkanInstance_);
     const auto workspace = vg::ui::makeMainWindowWorkspace(
-        shell, panels.calibPage, &vulkanInstance_, ReconParam{}.deviceId, footer);
+        shell, panels.calibPage, panels.pageNavigation, &vulkanInstance_, ReconParam{}.deviceId, footer);
     projectionInfo_ = shell.projectionInfo;
+    workspaceStatus_ = shell.workspaceStatus;
     dataTabs_ = workspace.dataTabs;
     projectionPage_ = workspace.projectionPage;
     reconPanel_ = panels.reconPanel;
 
     importController_ = new ImportWorkflowController(this, shell.importProgress, shell.importCancel, this);
-    calibration_ = std::make_unique<CalibrationWorkflowController>(*panels.calibPage, *reconPanel_, footer);
+    calibration_ = std::make_unique<CalibrationWorkflowController>(*panels.calibPage, *reconPanel_);
     grayWindow_ = std::make_unique<vg::ui::GrayscaleWindowController>(
         *panels.grayPanel, *panels.graySource, *dataTabs_, workspace.mpr.canvases, *projectionPage_);
     volumeDisplay_ = std::make_unique<VolumeDisplayController>(*workspace.volume3DCanvas, *workspace.volume3DSurface,
@@ -92,7 +95,35 @@ MainWindow::MainWindow() {
 
     connectImportWorkflow(footer);
     updateVolumeActions();
-    footer.showMessage(QStringLiteral("应用初始化中  |  数据尚未加载"));
+    footer.clearMessage();
+    connect(panels.calibPage, &CalibPage::statusMessage, this,
+        [this, page = panels.calibPage](const QString& message) { setPageStatus(page, message); });
+    connect(&footer, &QStatusBar::messageChanged, this, [this](const QString& message) {
+        if (message.isEmpty() || !dataTabs_) return;
+        setPageStatus(dataTabs_->currentWidget(), message);
+        statusBar()->clearMessage();
+    });
+    connect(dataTabs_, &QTabWidget::currentChanged, this, [this, &footer](int) {
+        footer.clearMessage();
+        showCurrentPageStatus();
+    });
+    panels.calibPage->showStatusMessage(QStringLiteral("加载 UInt16 投影后显示检测结果。"));
+}
+
+void MainWindow::setPageStatus(QWidget* page, const QString& message) {
+    if (!page || !dataTabs_ || !workspaceStatus_) return;
+    if (message.isEmpty()) pageStatusMessages_.remove(page);
+    else pageStatusMessages_.insert(page, message);
+    if (dataTabs_->currentWidget() == page) showCurrentPageStatus();
+}
+
+void MainWindow::showCurrentPageStatus() {
+    if (!dataTabs_ || !workspaceStatus_) return;
+    const auto message = pageStatusMessages_.value(dataTabs_->currentWidget());
+    workspaceStatus_->setText(QFontMetrics(workspaceStatus_->font()).elidedText(
+        message, Qt::ElideMiddle, workspaceStatus_->maximumWidth()));
+    workspaceStatus_->setToolTip(message);
+    workspaceStatus_->setVisible(!message.isEmpty());
 }
 
 MainWindow::~MainWindow() {

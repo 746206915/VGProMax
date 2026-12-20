@@ -16,6 +16,7 @@
 #include <vector>
 
 class QLabel;
+class QString;
 class QSpinBox;
 class QDoubleSpinBox;
 class QSlider;
@@ -24,6 +25,8 @@ class QComboBox;
 class QThread;
 class QProgressBar;
 class QTimer;
+class QScrollArea;
+class QHBoxLayout;
 
 class CalibPreviewCanvas;
 struct BallInferenceResult;
@@ -39,9 +42,12 @@ public:
     // Borrows the MainWindow-owned projection. Any active worker is joined
     // before this pointer is replaced.
     void setProjection(vg::app::AppProjectionInput::Ptr projection);
+    void showStatusMessage(const QString& message);
+    QScrollArea* takeCalibrationOptionsScroll();
 
 Q_SIGNALS:
     void applyGeometryRequested(const CalibResult& result, const CalibConfig& config);
+    void statusMessage(const QString& message);
 
 private:
     friend struct CalibPageDetectionSmokeAccess;
@@ -92,13 +98,13 @@ private:
     QTimer* detectionProgressTimer_ = nullptr;
     double canvasZoom_ = 1.0;
     CalibPreviewCanvas* canvas_ = nullptr;
+    QHBoxLayout* contentLayout_ = nullptr;
+    QScrollArea* optionsScroll_ = nullptr;
     QSpinBox* frame_ = nullptr;
     QSlider* frameSlider_ = nullptr;
     QLabel* frameCount_ = nullptr;
-    QLabel* status_ = nullptr;
     QDoubleSpinBox* minimumRadius_ = nullptr;
     QDoubleSpinBox* maximumRadius_ = nullptr;
-    QDoubleSpinBox* maximumEdgeRms_ = nullptr;
     QSpinBox* maximumCandidates_ = nullptr;
     QSpinBox* roiLeft_ = nullptr;
     QSpinBox* roiTop_ = nullptr;

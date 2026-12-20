@@ -35,6 +35,7 @@ struct MainWindowShellBundle {
     QWidget* statusCapsule = nullptr;
     QLabel* volumeInfo = nullptr;
     QLabel* projectionInfo = nullptr;
+    QLabel* workspaceStatus = nullptr;
 };
 
 MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& logNotice);
@@ -54,6 +55,7 @@ struct MainWindowWorkspaceBundle {
 
 MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& shell,
                                                   CalibPage* calibrationPage,
+                                                  QWidget* pageNavigation,
                                                   QVulkanInstance* instance, int cudaOrdinal,
                                                   QStatusBar& footer);
 
@@ -61,12 +63,12 @@ struct MainWindowInspectorBundle {
     QWidget* inspector = nullptr;
     ReconPanel* reconPanel = nullptr;
     CalibPage* calibPage = nullptr;
-    QButtonGroup* modes = nullptr;
-    QPushButton* sliceMode = nullptr;
-    QPushButton* reconMode = nullptr;
+    QWidget* pageNavigation = nullptr;
+    QStackedWidget* parameterPages = nullptr;
+    QButtonGroup* pages = nullptr;
+    std::array<QPushButton*, 3> pageButtons{};
     GrayscaleWindowPanel* grayPanel = nullptr;
     QLabel* graySource = nullptr;
-    QStackedWidget* side = nullptr;
     MprWorkspaceInputWidgets mpr;
 };
 

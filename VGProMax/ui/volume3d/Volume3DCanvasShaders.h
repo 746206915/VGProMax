@@ -15,4 +15,10 @@ inline constexpr std::uint32_t kCompositeVertex[] =
 inline constexpr std::uint32_t kCompositeFragment[] =
 #include "Volume3DCompositeFragmentSpv.inc"
 ;
+inline constexpr std::uint32_t kSlicePlaneVertex[] =
+#include "Volume3DSlicePlaneVertexSpv.inc"
+;
+inline constexpr std::uint32_t kSlicePlaneFragment[] =
+#include "Volume3DSlicePlaneFragmentSpv.inc"
+;
 } // namespace volume_3d_shader

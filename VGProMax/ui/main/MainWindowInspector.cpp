@@ -42,13 +42,11 @@ QVBoxLayout* addInspectorCard(QVBoxLayout* parent, const QString& title) {
     return layout;
 }
 
-QVBoxLayout* addInspectorCard(QHBoxLayout* parent, const QString& title) {
-    auto* card = fluentRole(new QFrame, "card");
-    auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(4, 4, 4, 4);
+QVBoxLayout* addParameterColumn(QHBoxLayout* parent, const QString& title) {
+    auto* layout = new QVBoxLayout;
     layout->setSpacing(8);
-    layout->addWidget(fluentRole(new QLabel(title), "section"));
-    parent->addWidget(card, 1);
+    layout->addWidget(fluentRole(new QLabel(title), "caption"));
+    parent->addLayout(layout, 1);
     return layout;
 }
 
@@ -77,13 +75,13 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     inspectorLayout->setContentsMargins(8, 8, 8, 8);
     inspectorLayout->setSpacing(16);
 
-    auto* modeBar = fluentRole(new QWidget, "segmentedControl");
+    auto* modeBar = result.pageNavigation = fluentRole(new QWidget, "segmentedControl");
     modeBar->setObjectName(QStringLiteral("workspaceModeSwitch"));
     auto* modeRow = new QHBoxLayout(modeBar);
     modeRow->setContentsMargins(4, 4, 4, 4);
     modeRow->setSpacing(4);
-    result.modes = new QButtonGroup(modeBar);
-    const auto addModeButton = [group = result.modes, modeRow](const QString& text, const char* name, int index) {
+    result.pages = new QButtonGroup(modeBar);
+    const auto addModeButton = [group = result.pages, modeRow](const QString& text, const char* name, int index) {
         auto* button = fluentRole(new QPushButton(text), "segment");
         button->setObjectName(QString::fromLatin1(name));
         button->setAccessibleName(text);
@@ -93,10 +91,10 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
         modeRow->addWidget(button, 1);
         return button;
     };
-    result.sliceMode = addModeButton(QStringLiteral("切片模式"), "workspaceSliceMode", 0);
-    result.reconMode = addModeButton(QStringLiteral("重建模式"), "workspaceReconMode", 1);
-    result.sliceMode->setChecked(true);
-    inspectorLayout->addWidget(modeBar);
+    result.pageButtons[0] = addModeButton(QStringLiteral("体数据"), "workspaceVolumePage", 0);
+    result.pageButtons[1] = addModeButton(QStringLiteral("投影预览"), "workspaceProjectionPage", 1);
+    result.pageButtons[2] = addModeButton(QStringLiteral("标定"), "workspaceCalibrationPage", 2);
+    result.pageButtons[0]->setChecked(true);
 
     result.grayPanel = new vg::ui::GrayscaleWindowPanel(instance, result.inspector);
     inspectorLayout->addWidget(result.grayPanel);
@@ -105,21 +103,46 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     result.graySource->setWordWrap(true);
     inspectorLayout->addWidget(result.graySource);
 
-    result.side = new QStackedWidget;
-    result.side->setObjectName(QStringLiteral("workspaceInspectorPages"));
-    result.mpr.inspectorPages = result.side;
-    inspectorLayout->addWidget(result.side, 1);
-
     auto* sliceParams = fluentRole(new QWidget, "page");
-    auto* sliceLayout = new QVBoxLayout(sliceParams);
-    sliceLayout->setContentsMargins(0, 0, 0, 0);
-    sliceLayout->setSpacing(16);
-    auto* sliceTitle = fluentRole(new QLabel(QStringLiteral("切片参数")), "title");
-    sliceTitle->setObjectName(QStringLiteral("sectionTitle"));
-    sliceLayout->addWidget(sliceTitle, 0, Qt::AlignLeft);
-    auto* viewHelp = fluentRole(new QLabel(QStringLiteral("滚轮缩放；左拖平移画面或交点；Ctrl+左键等同右键拖动。")), "caption");
-    viewHelp->setWordWrap(true);
-    sliceLayout->addWidget(viewHelp);
+    auto* parameterLayout = new QVBoxLayout(sliceParams);
+    parameterLayout->setContentsMargins(0, 0, 0, 0);
+    parameterLayout->setSpacing(16);
+    auto* parameterModeSwitch = fluentRole(new QWidget, "segmentedControl");
+    parameterModeSwitch->setObjectName(QStringLiteral("parameterModeSwitch"));
+    auto* parameterModeRow = new QHBoxLayout(parameterModeSwitch);
+    parameterModeRow->setContentsMargins(4, 4, 4, 4);
+    parameterModeRow->setSpacing(4);
+    result.mpr.parameterModes = new QButtonGroup(parameterModeSwitch);
+    result.mpr.parameterModePages = new QStackedWidget(sliceParams);
+    result.mpr.parameterModePages->setObjectName(QStringLiteral("parameterModePages"));
+    const auto addParameterMode = [group = result.mpr.parameterModes, parameterModeRow](const QString& text, const char* name, int index) {
+        auto* button = fluentRole(new QPushButton(text), "segment");
+        button->setObjectName(QString::fromLatin1(name));
+        button->setAccessibleName(text);
+        button->setCheckable(true);
+        button->setDefault(false);
+        group->addButton(button, index);
+        parameterModeRow->addWidget(button, 1);
+        return button;
+    };
+    auto* sliceModeButton = addParameterMode(QStringLiteral("切片定位"), "slicePositionMode", 0);
+    addParameterMode(QStringLiteral("体数据摆正"), "reconstructionGridMode", 1);
+    sliceModeButton->setChecked(true);
+    parameterLayout->addWidget(parameterModeSwitch);
+    auto* sliceModePage = new QWidget(result.mpr.parameterModePages);
+    auto* sliceModeLayout = new QVBoxLayout(sliceModePage);
+    sliceModeLayout->setContentsMargins(0, 0, 0, 0);
+    sliceModeLayout->setSpacing(16);
+    auto* reconstructionModePage = new QWidget(result.mpr.parameterModePages);
+    auto* reconstructionModeLayout = new QVBoxLayout(reconstructionModePage);
+    reconstructionModeLayout->setContentsMargins(0, 0, 0, 0);
+    reconstructionModeLayout->setSpacing(16);
+    result.mpr.parameterModePages->addWidget(sliceModePage);
+    result.mpr.parameterModePages->addWidget(reconstructionModePage);
+    QObject::connect(result.mpr.parameterModes, &QButtonGroup::idClicked, result.mpr.parameterModePages,
+                     &QStackedWidget::setCurrentIndex);
+    parameterLayout->addWidget(result.mpr.parameterModePages, 1);
+    auto* sliceLayout = addInspectorCard(sliceModeLayout, QStringLiteral("切片参数"));
 
     result.mpr.rotationControls = new QWidget;
     auto* rotationInput = new QHBoxLayout(result.mpr.rotationControls);
@@ -127,13 +150,13 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     rotationInput->setSpacing(16);
     const std::array<QString, 3> rotationAxes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
     const std::array<QString, 3> axes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
-    auto* sliceOffsetCard = addInspectorCard(rotationInput, QStringLiteral("偏移"));
-    auto* sliceAngleCard = addInspectorCard(rotationInput, QStringLiteral("角度"));
+    auto* sliceOffsetCard = addParameterColumn(rotationInput, QStringLiteral("偏移"));
+    auto* sliceAngleCard = addParameterColumn(rotationInput, QStringLiteral("角度"));
     for (int i = 0; i < 3; ++i) {
         auto* offsetRow = new QHBoxLayout;
         offsetRow->setSpacing(4);
         auto* offsetLabel = vg::ui::inputUnitLabel(axes[i]);
-        offsetLabel->setFixedWidth(12);
+        offsetLabel->setFixedWidth(20);
         auto* offset = result.mpr.sliceCenterOffsets[i] = new vg::ui::ParameterDoubleSpinBox;
         offset->setRange(-std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
         offset->setDecimals(2);
@@ -150,7 +173,7 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
         auto* angleRow = new QHBoxLayout;
         angleRow->setSpacing(4);
         auto* angleLabel = vg::ui::inputUnitLabel(rotationAxes[i]);
-        angleLabel->setFixedWidth(12);
+        angleLabel->setFixedWidth(20);
         auto* angle = result.mpr.sliceRotationAngles[i] = new vg::ui::ParameterDoubleSpinBox;
         angle->setObjectName(QStringLiteral("mprSliceRotation%1Deg").arg(rotationAxes[i]));
         angle->setAccessibleName(QStringLiteral("切片 rotation%1Deg（°）").arg(rotationAxes[i]));
@@ -166,46 +189,33 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     }
     sliceLayout->addWidget(result.mpr.rotationControls);
 
-    auto* positionCard = addInspectorCard(sliceLayout, QStringLiteral("切片定位"));
-    result.mpr.sliceIndexLabel = fluentRole(new QLabel(QStringLiteral("未加载体数据")), "caption");
-    result.mpr.sliceIndexLabel->setObjectName(QStringLiteral("mprSlicePosition"));
-    result.mpr.sliceIndexLabel->setWordWrap(true);
-    positionCard->addWidget(result.mpr.sliceIndexLabel);
-    result.mpr.outputSpacing = fluentRole(new QLabel, "caption");
-    result.mpr.outputSpacing->setObjectName(QStringLiteral("mprOutputSpacing"));
-    positionCard->addWidget(result.mpr.outputSpacing);
+    auto* sliceParameterActions = new QWidget;
+    auto* sliceParameterActionLayout = new QHBoxLayout(sliceParameterActions);
+    sliceParameterActionLayout->setContentsMargins(0, 0, 0, 0);
+    sliceParameterActionLayout->setSpacing(8);
+    result.mpr.importSliceParameters = new QPushButton(QStringLiteral("导入切片参数"));
+    result.mpr.importSliceParameters->setObjectName(QStringLiteral("workspaceImportSliceParameters"));
+    result.mpr.exportSliceParameters = new QPushButton(QStringLiteral("导出切片参数"));
+    result.mpr.exportSliceParameters->setObjectName(QStringLiteral("workspaceExportSliceParameters"));
+    sliceParameterActionLayout->addWidget(result.mpr.importSliceParameters, 1);
+    sliceParameterActionLayout->addWidget(result.mpr.exportSliceParameters, 1);
+    sliceLayout->addWidget(sliceParameterActions);
 
-    result.mpr.saveSlice = new QPushButton(QStringLiteral("保存当前切片参数"));
-    result.mpr.saveSlice->setObjectName(QStringLiteral("workspaceSaveSlice"));
-    positionCard->addWidget(result.mpr.saveSlice);
-
-    auto* reconPage = fluentRole(new QWidget, "page");
-    auto* reconLayout = new QVBoxLayout(reconPage);
-    reconLayout->setContentsMargins(0, 0, 0, 0);
-    reconLayout->setSpacing(16);
-    reconLayout->addWidget(result.reconPanel);
-    auto* bodyCard = new QFrame;
-    auto* bodyCardLayout = new QVBoxLayout(bodyCard);
-    bodyCardLayout->setContentsMargins(0, 0, 0, 0);
-    bodyCardLayout->setSpacing(16);
-    auto* bodyPoseControls = new QWidget(bodyCard);
-    auto* bodyPoseLayout = new QVBoxLayout(bodyPoseControls);
-    bodyPoseLayout->setContentsMargins(0, 0, 0, 0);
-    bodyPoseLayout->setSpacing(16);
+    auto* reconLayout = addInspectorCard(reconstructionModeLayout, QStringLiteral("重建网格"));
     const std::array<QString, 3> angleAxes{QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
     auto* bodyPoseCards = new QHBoxLayout;
     bodyPoseCards->setContentsMargins(0, 0, 0, 0);
     bodyPoseCards->setSpacing(16);
-    auto* bodyOffsetCard = addInspectorCard(bodyPoseCards, QStringLiteral("偏移"));
-    auto* bodyAngleCard = addInspectorCard(bodyPoseCards, QStringLiteral("角度"));
+    auto* bodyOffsetCard = addParameterColumn(bodyPoseCards, QStringLiteral("偏移"));
+    auto* bodyAngleCard = addParameterColumn(bodyPoseCards, QStringLiteral("角度"));
     for (int i = 0; i < 3; ++i) {
         auto* angleRow = new QHBoxLayout;
         angleRow->setSpacing(4);
         auto* angleLabel = vg::ui::inputUnitLabel(angleAxes[i]);
-        angleLabel->setFixedWidth(12);
+        angleLabel->setFixedWidth(20);
         auto* angle = result.mpr.bodyAngles[i] = new vg::ui::ParameterDoubleSpinBox;
         angle->setObjectName(QStringLiteral("mprBodyAngle%1").arg(angleAxes[i]));
-        angle->setAccessibleName(QStringLiteral("体数据 %1 轴角度（°）").arg(angleAxes[i]));
+        angle->setAccessibleName(QStringLiteral("重建 %1 轴角度（°）").arg(angleAxes[i]));
         angle->setRange(-360.0, 360.0);
         angle->setDecimals(8);
         angle->setKeyboardTracking(false);
@@ -223,68 +233,73 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
         offset->setDecimals(4);
         offset->setKeyboardTracking(false);
         offset->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-        auto* bodyOffset = result.mpr.bodyCenters[i] = new vg::ui::ParameterDoubleSpinBox;
-        bodyOffset->setObjectName(QStringLiteral("mprBodyCenterOffset%1").arg(axes[i]));
-        bodyOffset->setAccessibleName(QStringLiteral("体中心 %1 偏移（mm）").arg(axes[i]));
-        bodyOffset->setRange(-std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
-        bodyOffset->setDecimals(2);
-        bodyOffset->setKeyboardTracking(false);
-        bodyOffset->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-        auto* offsetStack = result.mpr.bodyOffsetStacks[i] = new QStackedWidget;
-        offsetStack->addWidget(vg::ui::withInputUnit(bodyOffset, QStringLiteral("mm")));
-        offsetStack->addWidget(vg::ui::withInputUnit(offset, QStringLiteral("mm")));
         auto* axis = vg::ui::inputUnitLabel(axes[i]);
-        axis->setFixedWidth(12);
-        axis->setBuddy(bodyOffset);
+        axis->setFixedWidth(20);
+        axis->setBuddy(offset);
         auto* row = new QHBoxLayout;
         row->setSpacing(4);
         row->addWidget(axis);
-        row->addWidget(offsetStack, 1);
+        row->addWidget(withInputUnit(offset, QStringLiteral("mm")), 1);
         bodyOffsetCard->addLayout(row);
     }
-    bodyPoseLayout->addLayout(bodyPoseCards);
+    reconLayout->addLayout(bodyPoseCards);
 
-    auto* roiTitle = fluentRole(new QLabel(QStringLiteral("ROI")), "section");
-    roiTitle->setToolTip(QStringLiteral("修改后同步重建参数与切片视图中的 ROI 框。"));
-    auto* roiCard = fluentRole(new QFrame, "card");
-    auto* roiLayout = new QVBoxLayout(roiCard);
-    roiLayout->setContentsMargins(4, 4, 4, 4);
-    roiLayout->setSpacing(4);
-    roiLayout->addWidget(roiTitle);
     result.mpr.bodyControls = new QWidget;
-    auto* bodyLayout = new QGridLayout(result.mpr.bodyControls);
+    auto* gridColumns = new QHBoxLayout(result.mpr.bodyControls);
+    gridColumns->setContentsMargins(0, 0, 0, 0);
+    gridColumns->setSpacing(16);
+    auto* roiLayout = addParameterColumn(gridColumns, QStringLiteral("ROI"));
+    auto* spacingLayout = addParameterColumn(gridColumns, QStringLiteral("体素间距"));
+    auto* bodyLayout = new QGridLayout;
+    roiLayout->addLayout(bodyLayout);
+    auto* spacingGrid = new QGridLayout;
+    spacingLayout->addLayout(spacingGrid);
     bodyLayout->setContentsMargins(0, 0, 0, 0);
     bodyLayout->setHorizontalSpacing(8);
     bodyLayout->setVerticalSpacing(4);
     for (int i = 0; i < 3; ++i) {
         auto* axis = vg::ui::inputUnitLabel(axes[i]);
-        axis->setFixedWidth(12);
+        axis->setFixedWidth(20);
         auto* count = result.mpr.bodyRoiCounts[i] = new vg::ui::ParameterSpinBox;
         count->setObjectName(QStringLiteral("mprBodyRoiCount%1").arg(axes[i]));
         count->setAccessibleName(QStringLiteral("重建 ROI %1 轴体素数").arg(axes[i]));
         count->setRange(1, 16384);
         count->setKeyboardTracking(false);
-        count->setValue(512);
-        count->setEnabled(false);
+        count->setValue(static_cast<int>(result.reconPanel->outputGridCounts()[i]));
+        count->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         axis->setBuddy(count);
         bodyLayout->addWidget(axis, i, 0);
         bodyLayout->addWidget(count, i, 1);
+        auto* step = result.mpr.voxelSpacing[i] = new ParameterDoubleSpinBox;
+        step->setObjectName(QStringLiteral("mprVoxelSpacing%1").arg(axes[i]));
+        step->setAccessibleName(QStringLiteral("重建 %1 方向体素间距（mm）").arg(axes[i]));
+        step->setDecimals(8);
+        step->setRange(0.00000001, 1000.0);
+        step->setSingleStep(0.0001);
+        step->setKeyboardTracking(false);
+        step->setValue(result.reconPanel->outputGridSpacing()[i]);
+        step->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        auto* spacingAxis = inputUnitLabel(axes[i]);
+        spacingAxis->setFixedWidth(20);
+        spacingAxis->setBuddy(step);
+        spacingGrid->addWidget(spacingAxis, i, 0);
+        spacingGrid->addWidget(withInputUnit(step, QStringLiteral("mm")), i, 1);
     }
     bodyLayout->setColumnStretch(1, 1);
-    roiLayout->addWidget(result.mpr.bodyControls);
-    bodyCardLayout->addWidget(bodyPoseControls);
-    bodyCardLayout->addWidget(roiCard);
-    reconLayout->addWidget(bodyCard);
-    reconLayout->addStretch();
-    sliceLayout->addStretch();
-
-    auto* sliceInspector = makeInspectorPage(sliceParams);
+    spacingGrid->setColumnStretch(1, 1);
+    reconLayout->addWidget(result.mpr.bodyControls);
+    sliceModeLayout->addStretch();
+    reconstructionModeLayout->addWidget(result.reconPanel);
+    reconstructionModeLayout->addStretch();
+    auto* inspectorScroll = makeInspectorPage(sliceParams);
+    inspectorScroll->setObjectName(QStringLiteral("workspaceParameters"));
     sliceParams->setProperty("vgFluentForm", true);
-    sliceInspector->setProperty("vgFluentForm", true);
-    auto* reconInspector = makeInspectorPage(reconPage);
-    reconInspector->setProperty("vgFluentForm", true);
-    result.side->addWidget(sliceInspector);
-    result.side->addWidget(reconInspector);
+    inspectorScroll->setProperty("vgFluentForm", true);
+    result.parameterPages = new QStackedWidget(result.inspector);
+    result.parameterPages->setObjectName(QStringLiteral("workspaceParameterPages"));
+    result.parameterPages->addWidget(inspectorScroll);
+    result.parameterPages->addWidget(result.calibPage->takeCalibrationOptionsScroll());
+    inspectorLayout->addWidget(result.parameterPages, 1);
     return result;
 }
 
