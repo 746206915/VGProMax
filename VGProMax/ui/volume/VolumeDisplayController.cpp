@@ -1,10 +1,12 @@
 #include "VolumeDisplayController.h"
 
 #include "../volume3d/Volume3DCanvas.h"
+#include "../volume3d/Volume3DCudaInterop.h"
 #include "../widgets/GrayscaleWindowController.h"
 
 #include <QLabel>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QLoggingCategory>
 #include <QThread>
 #include <QTimer>
@@ -122,6 +124,72 @@ QString VolumeDisplayController::sourceDirectory() const {
     if (sourcePath_.isEmpty()) return {};
     const QFileInfo info(sourcePath_);
     return info.isAbsolute() ? info.absolutePath() : QString{};
+}
+
+bool VolumeDisplayController::saveVolume(const QString& path, QString& error, const std::atomic_bool& cancelled,
+                                         std::function<void(std::uint64_t, std::uint64_t)> progress) const {
+    error.clear();
+    const RawVolumeData* host = hasHostVolume() ? &hostVolume_ : nullptr;
+    const auto* cuda = cudaVolume_.view();
+    const auto total = host ? static_cast<std::uint64_t>(host->bytes.size()) : cuda ? cuda->byteLength : 0;
+    if (!total) {
+        error = QStringLiteral("当前没有可保存的体数据。");
+        return false;
+    }
+    if (cancelled.load()) return false;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        error = QStringLiteral("无法写入体数据文件：%1\n%2").arg(path, file.errorString());
+        return false;
+    }
+    constexpr std::uint64_t chunkBytes = 16ull * 1024ull * 1024ull;
+    const char* hostData = host ? host->bytes.constData()
+        : cuda && cuda->systemMemory ? reinterpret_cast<const char*>(cuda->hostAddress) : nullptr;
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    std::unique_ptr<vg::volume3d::cuda::HostReadback> readback;
+    if (!hostData) {
+        readback = vg::volume3d::cuda::createHostReadback(cudaVolume_,
+            static_cast<std::size_t>(std::min(chunkBytes, total)));
+        if (!readback) {
+            error = QStringLiteral("无法创建 CUDA 分块回读缓冲区。");
+            return false;
+        }
+    }
+#else
+    if (!hostData) {
+        error = QStringLiteral("当前构建不支持 CUDA 分块回读。");
+        return false;
+    }
+#endif
+    std::uint64_t offset = 0;
+    while (offset < total) {
+        if (cancelled.load()) return false;
+        const auto size = std::min<std::uint64_t>(chunkBytes, total - offset);
+        const char* data = hostData ? hostData + offset : nullptr;
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+        if (readback) {
+            if (!readback->copy(offset, static_cast<std::size_t>(size))) {
+                error = QStringLiteral("CUDA 体数据分块回读失败（字节偏移 %1）。").arg(offset);
+                return false;
+            }
+            data = readback->data();
+        }
+#endif
+        if (cancelled.load()) return false;
+        if (file.write(data, static_cast<qint64>(size)) != static_cast<qint64>(size)) {
+            error = QStringLiteral("写入体数据文件失败：%1\n%2").arg(path, file.errorString());
+            return false;
+        }
+        offset += size;
+        if (progress) progress(offset, total);
+    }
+    if (cancelled.load()) return false;
+    if (!file.commit()) {
+        error = QStringLiteral("无法完成体数据文件写入：%1\n%2").arg(path, file.errorString());
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 app::SharedVolumeOutput VolumeDisplayController::createSharedOutput(std::uint64_t byteLength, QString& error) {

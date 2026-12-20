@@ -15,6 +15,7 @@
 class QDialog;
 class QLabel;
 class QProgressBar;
+class QStackedWidget;
 class QPushButton;
 class QComboBox;
 
@@ -161,6 +162,7 @@ private:
     QLabel* fallbackReason_ = nullptr;
     QLabel* error_ = nullptr;
     QProgressBar* progress_ = nullptr;
+    QStackedWidget* startAction_ = nullptr;
     QPushButton* parametersButton_ = nullptr;
     QPushButton* importParametersButton_ = nullptr;
     QPushButton* exportParametersButton_ = nullptr;

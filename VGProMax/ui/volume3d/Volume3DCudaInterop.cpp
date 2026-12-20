@@ -22,6 +22,7 @@ namespace {
     X(primaryContextRetain, cuDevicePrimaryCtxRetain) X(primaryContextRelease, cuDevicePrimaryCtxRelease) \
     X(hostRegister, cuMemHostRegister) X(hostUnregister, cuMemHostUnregister) X(hostGetDevicePointer, cuMemHostGetDevicePointer) \
     X(streamCreate, cuStreamCreate) X(streamSync, cuStreamSynchronize) X(streamDestroy, cuStreamDestroy) \
+    X(hostAlloc, cuMemHostAlloc) X(hostFree, cuMemFreeHost) X(copyDtoH, cuMemcpyDtoHAsync) \
     X(importMemory, cuImportExternalMemory) X(destroyMemory, cuDestroyExternalMemory) X(memoryFree, cuMemFree) \
     X(mapBuffer, cuExternalMemoryGetMappedBuffer) \
     X(importSemaphore, cuImportExternalSemaphore) X(destroySemaphore, cuDestroyExternalSemaphore) \
@@ -81,6 +82,50 @@ public:
     explicit operator bool() const noexcept { return pushed_; }
 private:
     bool pushed_;
+};
+
+class VolumeHostReadback final : public HostReadback {
+public:
+    explicit VolumeHostReadback(const app::CudaVolumeView& view) noexcept : view_(view) {}
+
+    ~VolumeHostReadback() override {
+        if (!buffer_ && !stream_) return;
+        const ContextScope scope(static_cast<CUcontext>(view_.context));
+        if (!scope) return;
+        if (stream_) {
+            check(driver().streamSync(stream_), "join volume save readback");
+            check(driver().streamDestroy(stream_), "destroy volume save stream");
+        }
+        if (buffer_) check(driver().hostFree(buffer_), "free volume save buffer");
+    }
+
+    bool initialize(std::size_t capacity) noexcept {
+        if (!driver().available || !view_.context || !view_.deviceAddress || !capacity) return false;
+        const ContextScope scope(static_cast<CUcontext>(view_.context));
+        if (!scope) return false;
+        capacity_ = capacity;
+        return check(driver().hostAlloc(&buffer_, capacity_, 0), "allocate volume save buffer") &&
+               check(driver().streamCreate(&stream_, CU_STREAM_NON_BLOCKING), "create volume save stream");
+    }
+
+    const char* data() const noexcept override { return static_cast<const char*>(buffer_); }
+
+    bool copy(std::uint64_t offset, std::size_t byteLength) noexcept override {
+        if (offset > view_.byteLength || byteLength > view_.byteLength - offset ||
+            byteLength > capacity_) return false;
+        const ContextScope scope(static_cast<CUcontext>(view_.context));
+        if (!scope) return false;
+        const bool copied = check(driver().copyDtoH(buffer_,
+            static_cast<CUdeviceptr>(view_.deviceAddress + offset), byteLength, stream_), "read volume save chunk");
+        const bool joined = check(driver().streamSync(stream_), "wait for volume save chunk");
+        return copied && joined;
+    }
+
+private:
+    app::CudaVolumeView view_;
+    void* buffer_ = nullptr;
+    CUstream stream_ = nullptr;
+    std::size_t capacity_ = 0;
 };
 
 class BufferImportMapping final : public BufferMapping {
@@ -382,6 +427,13 @@ bool deviceId(int ordinal, DeviceId& id) noexcept {
     static_assert(sizeof(uuid.bytes) == std::tuple_size_v<decltype(id.uuid)>);
     std::memcpy(id.uuid.data(), uuid.bytes, sizeof(uuid.bytes));
     return id.nodeMask != 0 && (id.nodeMask & (id.nodeMask - 1)) == 0;
+}
+
+std::unique_ptr<HostReadback> createHostReadback(app::CudaVolumeRef volume, std::size_t capacity) {
+    if (!volume) return {};
+    auto readback = std::make_unique<VolumeHostReadback>(*volume.view());
+    if (!readback->initialize(capacity)) return {};
+    return readback;
 }
 
 std::unique_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,

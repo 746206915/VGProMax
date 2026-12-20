@@ -268,7 +268,7 @@ void ReconController::start() {
         return;
     }
     if (!projection_) {
-        fail(QStringLiteral("请先加载 UInt16 投影数据。"));
+        fail(QStringLiteral("当前没有可用的投影数据，无法开始重建。"));
         return;
     }
     const QString validationError = CheckSubmission(request_, *projection_);

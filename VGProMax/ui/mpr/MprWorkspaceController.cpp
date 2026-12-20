@@ -366,6 +366,7 @@ void MprWorkspaceController::setEditingAllowed(bool allowed) {
     }
     inputs_.importSliceParameters->setEnabled(enabled);
     inputs_.exportSliceParameters->setEnabled(enabled);
+    inputs_.saveVolume->setEnabled(enabled);
     views_.reset->setEnabled(enabled && tabs_.currentWidget() == views_.page);
 }
 

@@ -8,12 +8,14 @@
 #include <QVulkanInstance>
 
 #include <memory>
+#include <atomic>
 
 class QCloseEvent;
 class QStatusBar;
 class QTabWidget;
 class QLabel;
 class QWidget;
+class QThread;
 class ImportWorkflowController;
 class ReconPanel;
 
@@ -43,6 +45,7 @@ private:
     void setProjectionIndicator(bool loaded);
     void connectImportWorkflow(QStatusBar& footer);
     bool canBeginImport() const noexcept;
+    bool canEditVolume() const noexcept;
     bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection, QString& error);
     void updateVolumeActions();
     void setPageStatus(QWidget* page, const QString& message);
@@ -65,6 +68,9 @@ private:
     std::unique_ptr<vg::ui::ReconstructionWorkflowController> reconstruction_;
     std::unique_ptr<vg::ui::WorkspaceNavigationController> navigation_;
     ImportWorkflowController* importController_ = nullptr;
+    QThread* volumeSaveThread_ = nullptr;
+    std::atomic_bool cancelVolumeSave_{false};
+    bool closeAfterVolumeSave_ = false;
     bool closing_ = false;
     bool vulkanReady_ = false;
     bool vulkanFailureReported_ = false;

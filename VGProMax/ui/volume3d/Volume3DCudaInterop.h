@@ -18,6 +18,17 @@ struct DeviceId {
 
 bool deviceId(int ordinal, DeviceId& id) noexcept;
 
+// Borrows a completed volume and owns only a bounded pinned host buffer and
+// a private nonblocking stream. Create, copy and destroy on the saving thread.
+class HostReadback {
+public:
+    virtual ~HostReadback() = default;
+    virtual const char* data() const noexcept = 0;
+    virtual bool copy(std::uint64_t offset, std::size_t byteLength) noexcept = 0;
+};
+
+std::unique_ptr<HostReadback> createHostReadback(app::CudaVolumeRef volume, std::size_t capacity);
+
 class BufferMapping {
 public:
     virtual ~BufferMapping() = default;

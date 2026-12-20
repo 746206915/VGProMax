@@ -13,6 +13,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QProgressBar>
 #include <QScrollArea>
 #include <QStackedWidget>
 #include <QSizePolicy>
@@ -126,7 +127,7 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
         return button;
     };
     auto* sliceModeButton = addParameterMode(QStringLiteral("切片定位"), "slicePositionMode", 0);
-    addParameterMode(QStringLiteral("体数据摆正"), "reconstructionGridMode", 1);
+    addParameterMode(QStringLiteral("重建摆正"), "reconstructionGridMode", 1);
     sliceModeButton->setChecked(true);
     parameterLayout->addWidget(parameterModeSwitch);
     auto* sliceModePage = new QWidget(result.mpr.parameterModePages);
@@ -290,6 +291,20 @@ MainWindowInspectorBundle makeMainWindowInspector(QWidget* parent, QVulkanInstan
     reconLayout->addWidget(result.mpr.bodyControls);
     sliceModeLayout->addStretch();
     reconstructionModeLayout->addWidget(result.reconPanel);
+    result.mpr.saveVolume = new QPushButton(QStringLiteral("保存体数据"), reconstructionModePage);
+    result.mpr.saveVolume->setObjectName(QStringLiteral("saveVolumeData"));
+    result.mpr.saveVolume->setToolTip(QStringLiteral("将当前体数据保存为无头 RAW 文件"));
+    result.mpr.saveVolumeAction = new QStackedWidget(reconstructionModePage);
+    result.mpr.saveVolumeAction->setObjectName(QStringLiteral("saveVolumeAction"));
+    result.mpr.saveVolumeProgress = new QProgressBar(result.mpr.saveVolumeAction);
+    result.mpr.saveVolumeProgress->setObjectName(QStringLiteral("saveVolumeProgress"));
+    result.mpr.saveVolumeProgress->setRange(0, 100);
+    result.mpr.saveVolumeProgress->setTextVisible(true);
+    result.mpr.saveVolumeProgress->setFormat(QStringLiteral("正在保存体数据… %p%"));
+    result.mpr.saveVolumeAction->addWidget(result.mpr.saveVolume);
+    result.mpr.saveVolumeAction->addWidget(result.mpr.saveVolumeProgress);
+    result.mpr.saveVolumeAction->setCurrentWidget(result.mpr.saveVolume);
+    reconstructionModeLayout->addWidget(result.mpr.saveVolumeAction);
     reconstructionModeLayout->addStretch();
     auto* inspectorScroll = makeInspectorPage(sliceParams);
     inspectorScroll->setObjectName(QStringLiteral("workspaceParameters"));

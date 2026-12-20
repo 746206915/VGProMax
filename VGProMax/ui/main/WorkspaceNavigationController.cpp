@@ -48,7 +48,7 @@ WorkspaceNavigationController::WorkspaceNavigationController(QMainWindow& window
 }
 
 void WorkspaceNavigationController::setImportAllowed(bool allowed) {
-    const auto busyTip = allowed ? QString() : QStringLiteral("请等待当前导入或重建结束。");
+    const auto busyTip = allowed ? QString() : QStringLiteral("请等待当前导入、重建或体数据保存结束。");
     loadData_.setEnabled(allowed);
     loadData_.setToolTip(busyTip.isEmpty()
         ? QStringLiteral("加载 RAW / TIFF 数据，可在对话框中选择体数据或投影图")

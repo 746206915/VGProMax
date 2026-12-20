@@ -61,7 +61,7 @@ void ImportWorkflowController::setRefreshActionsCallback(std::function<void()> c
 void ImportWorkflowController::beginImport(int kind, const QString& path) {
     if (shuttingDown_) return;
     if (!canBegin_ || !canBegin_()) {
-        Q_EMIT statusMessage(QStringLiteral("请等待当前导入或重建结束。"), 4000);
+        Q_EMIT statusMessage(QStringLiteral("请等待当前导入、重建或体数据保存结束。"), 4000);
         return;
     }
 

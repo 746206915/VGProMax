@@ -23,10 +23,18 @@
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QVersionNumber>
+#include <QFileDialog>
+#include <QDir>
+#include <QProgressBar>
+#include <QStackedWidget>
+#include <QThread>
+#include <QTimer>
 #include <QVulkanFunctions>
 
 #include <functional>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 namespace productLog = vg::startup;
@@ -82,11 +90,94 @@ MainWindow::MainWindow() {
         *this, footer, *dataTabs_, workspace.mpr, panels.mpr, volumeDisplay_->sliceSession(), *reconPanel_,
         workspace.volume3DCanvas, *grayWindow_,
         std::bind_front(&VolumeDisplayController::currentGeometry, volumeDisplay_.get()),
-        std::bind_front(&MainWindow::canBeginImport, this),
+        std::bind_front(&MainWindow::canEditVolume, this),
         [this] {
             const QString volumeDirectory = volumeDisplay_->sourceDirectory();
             return volumeDirectory.isEmpty() ? projectionPage_->sourceDirectory() : volumeDirectory;
         });
+    connect(panels.mpr.saveVolume, &QPushButton::clicked, this,
+            [this, button = panels.mpr.saveVolume, action = panels.mpr.saveVolumeAction,
+             saveProgress = panels.mpr.saveVolumeProgress] {
+        if (!canBeginImport()) return;
+        const auto directory = projectionPage_->sourceDirectory().isEmpty()
+            ? volumeDisplay_->sourceDirectory() : projectionPage_->sourceDirectory();
+        const auto geometry = volumeDisplay_->currentGeometry();
+        if (!geometry) return;
+        const auto scalarName = volumeDisplay_->volumeScalarType() == RawScalarType::UInt16
+            ? QStringLiteral("u16") : volumeDisplay_->volumeScalarType() == RawScalarType::Float32
+                ? QStringLiteral("f32") : RawScalarTypeName(volumeDisplay_->volumeScalarType()).toLower();
+        const auto name = QStringLiteral("%1_%2x%3x%4.raw").arg(scalarName)
+            .arg(geometry->sizeXYZ[0]).arg(geometry->sizeXYZ[1]).arg(geometry->sizeXYZ[2]);
+        const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("保存体数据"),
+            QDir(directory).filePath(name), QStringLiteral("RAW 体数据 (*.raw);;所有文件 (*.*)"));
+        if (path.isEmpty()) return;
+        if (!canBeginImport()) return;
+        auto* progress = saveProgress;
+        action->setCurrentWidget(progress);
+        progress->setValue(0);
+        const auto display = volumeDisplay_.get();
+        struct SaveResult {
+            std::mutex mutex;
+            bool success = false;
+            QString error;
+            std::atomic_int percent{0};
+        };
+        const auto result = std::make_shared<SaveResult>();
+        cancelVolumeSave_.store(false);
+        volumeSaveThread_ = QThread::create([this, display, path, result] {
+            bool success = false;
+            QString error;
+            try {
+                success = display->saveVolume(path, error, cancelVolumeSave_,
+                    [result](std::uint64_t done, std::uint64_t total) {
+                        result->percent.store(total ? static_cast<int>(100.0 * done / total) : 0);
+                    });
+            } catch (const std::exception& exception) {
+                error = QStringLiteral("保存体数据失败：%1").arg(QString::fromUtf8(exception.what()));
+            } catch (...) {
+                error = QStringLiteral("保存体数据时发生未知错误。");
+            }
+            const std::lock_guard lock(result->mutex);
+            result->success = success;
+            result->error = std::move(error);
+        });
+        auto* timer = new QTimer(progress);
+        connect(timer, &QTimer::timeout, progress, [progress, result] {
+            const int percent = result->percent.load();
+            progress->setValue(percent);
+        });
+        timer->start(100);
+        connect(volumeSaveThread_, &QThread::finished, this, [this, progress, result, path, button, timer, action] {
+            if (closing_) return;
+            volumeSaveThread_->wait();
+            bool success = false;
+            QString error;
+            {
+                const std::lock_guard lock(result->mutex);
+                success = result->success;
+                error = result->error;
+            }
+            volumeSaveThread_->deleteLater();
+            volumeSaveThread_ = nullptr;
+            timer->stop();
+            timer->deleteLater();
+            action->setCurrentWidget(button);
+            progress->setValue(0);
+            updateVolumeActions();
+            if (closeAfterVolumeSave_) { close(); return; }
+            if (success) {
+                statusBar()->showMessage(QStringLiteral("体数据已保存：%1").arg(path), 5000);
+                button->setFocus();
+            } else if (error.isEmpty()) {
+                statusBar()->showMessage(QStringLiteral("已取消保存体数据。"), 5000);
+            } else {
+                QMessageBox::warning(this, QStringLiteral("保存失败"), error);
+            }
+        }, Qt::QueuedConnection);
+        updateVolumeActions();
+        button->setEnabled(false);
+        volumeSaveThread_->start();
+    });
     reconstruction_ = std::make_unique<ReconstructionWorkflowController>(
         *reconPanel_, *importController_, *volumeDisplay_, *mprWorkspace_,
         std::bind_front(&MainWindow::updateVolumeActions, this));
@@ -188,15 +279,21 @@ void MainWindow::connectImportWorkflow(QStatusBar& footer) {
 }
 
 bool MainWindow::canBeginImport() const noexcept {
-    return importController_ && !closing_ && !importController_->hasDialog() && !importController_->isActive() &&
+    return !volumeSaveThread_ && canEditVolume();
+}
+
+bool MainWindow::canEditVolume() const noexcept {
+    return importController_ && !closing_ && !closeAfterVolumeSave_ &&
+           !importController_->hasDialog() && !importController_->isActive() &&
            (!reconstruction_ || !reconstruction_->isActive());
 }
 
 void MainWindow::updateVolumeActions() {
     const bool canImport = canBeginImport();
     navigation_->setImportAllowed(canImport);
-    reconPanel_->setEnabled(!closing_ && !importController_->hasDialog() && !importController_->isActive());
-    mprWorkspace_->setEditingAllowed(canImport);
+    reconPanel_->setEnabled(!closing_ && !closeAfterVolumeSave_ && !volumeSaveThread_ &&
+                           !importController_->hasDialog() && !importController_->isActive());
+    mprWorkspace_->setEditingAllowed(canEditVolume());
 }
 
 bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection,
@@ -233,12 +330,22 @@ bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectio
 }
 
 bool MainWindow::retireDisplayedVolume(QString& error) {
+    if (volumeSaveThread_) {
+        error = QStringLiteral("体数据正在保存，请等待保存完成或取消保存。");
+        return false;
+    }
     return volumeDisplay_->retire(*mprWorkspace_, error);
 }
 
 void MainWindow::stopVolumeOperations() {
     if (closing_) return;
     closing_ = true;
+    if (volumeSaveThread_) {
+        cancelVolumeSave_.store(true);
+        volumeSaveThread_->wait();
+        delete volumeSaveThread_;
+        volumeSaveThread_ = nullptr;
+    }
     if (volumeDisplay_) volumeDisplay_->stopForShutdown();
     if (grayWindow_) grayWindow_->stopEditing();
     if (mprWorkspace_) mprWorkspace_->setEditingAllowed(false);
@@ -255,6 +362,13 @@ void MainWindow::stopVolumeOperations() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (volumeSaveThread_) {
+        closeAfterVolumeSave_ = true;
+        cancelVolumeSave_.store(true);
+        updateVolumeActions();
+        event->ignore();
+        return;
+    }
     stopVolumeOperations();
     QMainWindow::closeEvent(event);
 }

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <atomic>
 #include <QString>
 
 class QLabel;
@@ -29,6 +30,14 @@ public:
     bool hasHostVolume() const noexcept;
     bool hasVolumeLease() const noexcept;
     QString sourceDirectory() const;
+    // Called on the saving thread. The caller prevents volume retirement
+    // until this returns. An empty error on failure indicates cancellation.
+    bool saveVolume(const QString& path, QString& error, const std::atomic_bool& cancelled,
+                    std::function<void(std::uint64_t, std::uint64_t)> progress) const;
+    RawScalarType volumeScalarType() const noexcept {
+        const auto* cuda = cudaVolume_.view();
+        return cuda ? cuda->scalarType : hostVolume_.type;
+    }
 
     bool installHost(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error,
                      const MprWorkspaceController::ReferenceSnapshot* reference = nullptr,

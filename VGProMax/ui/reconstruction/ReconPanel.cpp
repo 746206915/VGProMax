@@ -17,6 +17,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QProgressBar>
+#include <QStackedWidget>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QMessageBox>
@@ -661,16 +662,18 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     fallbackReason_->setObjectName(QStringLiteral("reconFallbackReason"));
     fallbackReason_->hide();
 
-    status_ = role(new QLabel(QStringLiteral("等待投影数据和重建参数。"), this), "caption");
+    status_ = role(new QLabel(this), "caption");
     status_->setWordWrap(true);
     status_->setObjectName(QStringLiteral("reconStatus"));
+    status_->hide();
     root->addWidget(status_);
     progress_ = new QProgressBar(this);
     progress_->setObjectName(QStringLiteral("reconProgress"));
     progress_->setRange(0, 100);
+    progress_->setFormat(QStringLiteral("%p%"));
+    progress_->setTextVisible(true);
     resetProgress();
     progress_->hide();
-    root->addWidget(progress_);
     error_ = new QLabel(this);
     error_->setObjectName(QStringLiteral("reconError"));
     error_->setTextFormat(Qt::PlainText);
@@ -683,6 +686,11 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     startButton_->setObjectName(QStringLiteral("startReconstruction"));
     vg::ui::fluent_detail::setLineIcon(*startButton_, QStringLiteral("play-circle"));
     startButton_->setProperty("vgPrimaryAction", true);
+    startAction_ = new QStackedWidget(footer);
+    startAction_->setObjectName(QStringLiteral("startReconstructionAction"));
+    startAction_->addWidget(startButton_);
+    startAction_->addWidget(progress_);
+    startAction_->setCurrentWidget(startButton_);
     cancelButton_ = new QPushButton(QStringLiteral("取消重建"), footer);
     cancelButton_->setObjectName(QStringLiteral("cancelReconstruction"));
     vg::ui::fluent_detail::setLineIcon(*cancelButton_, QStringLiteral("stop-circle"));
@@ -691,7 +699,7 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     actions->setContentsMargins(0, 8, 0, 0);
     actions->setHorizontalSpacing(8);
     actions->setVerticalSpacing(8);
-    actions->addWidget(startButton_, 0, 0);
+    actions->addWidget(startAction_, 0, 0);
     actions->addWidget(cancelButton_, 0, 1);
     root->addWidget(footer);
 
@@ -1157,7 +1165,7 @@ void ReconPanel::setProjectionInput(const std::array<unsigned int, 3>& dimension
 
 QString ReconPanel::startError() const {
     if (!projectionError_.isEmpty()) return projectionError_;
-    if (!loadedProjectionDimensions_[0]) return QStringLiteral("请先加载 UInt16 投影数据。");
+    if (!loadedProjectionDimensions_[0]) return QStringLiteral("当前没有可用的投影数据，无法开始重建。");
     return parametersError(values_);
 }
 
@@ -1240,7 +1248,7 @@ void ReconPanel::publishParameters() {
 void ReconPanel::setRunning(bool running) {
     if (!running) activeReconRequestId_ = 0;
     running_ = running;
-    progress_->setVisible(running_);
+    startAction_->setCurrentWidget(running_ ? static_cast<QWidget*>(progress_) : static_cast<QWidget*>(startButton_));
     if (running_ && dialog_) dialog_->reject();
     parametersButton_->setEnabled(!running_ && !dialog_);
     importParametersButton_->setEnabled(!running_ && !dialog_);
@@ -1250,8 +1258,8 @@ void ReconPanel::setRunning(bool running) {
     updateBackendObservation();
     startButton_->setEnabled(!running_ && !dialog_ && startError().isEmpty());
 }
-void ReconPanel::setStatusText(const QString& text) { status_->setText(text); }
-void ReconPanel::setProgress(int percent, const QString& text) { progress_->setValue(qBound(0, percent, 100)); if (!text.isEmpty()) status_->setText(text); }
+void ReconPanel::setStatusText(const QString& text) { status_->setText(text); status_->setVisible(!text.isEmpty()); }
+void ReconPanel::setProgress(int percent, const QString& text) { progress_->setValue(qBound(0, percent, 100)); if (!text.isEmpty()) setStatusText(text); }
 void ReconPanel::resetProgress() { progress_->setValue(0); }
 void ReconPanel::beginReconRequest(quint64 requestId) {
     if (!requestId || requestId <= lastReconRequestId_) return;
@@ -1310,7 +1318,7 @@ bool ReconPanel::emitValidationState() {
     const QString message = startError();
     const bool valid = message.isEmpty();
     startButton_->setEnabled(valid && !running_ && !dialog_);
-    if (!running_) setErrorText(message);
+    if (!running_) setErrorText(loadedProjectionDimensions_[0] ? message : QString{});
     Q_EMIT validationChanged(valid, message);
     return valid;
 }

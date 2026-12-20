@@ -11,6 +11,7 @@ class QColor;
 class QComboBox;
 class QLabel;
 class QPushButton;
+class QProgressBar;
 class QSlider;
 class QSpinBox;
 class QSplitter;
@@ -53,6 +54,9 @@ struct MprWorkspaceInputWidgets {
     std::array<ParameterDoubleSpinBox*, 3> sliceCenterOffsets{};
     QPushButton* importSliceParameters = nullptr;
     QPushButton* exportSliceParameters = nullptr;
+    QPushButton* saveVolume = nullptr;
+    QStackedWidget* saveVolumeAction = nullptr;
+    QProgressBar* saveVolumeProgress = nullptr;
 };
 
 QColor mprPlaneColor(mpr::interaction::Plane plane);
