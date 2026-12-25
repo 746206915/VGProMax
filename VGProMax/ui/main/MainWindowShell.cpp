@@ -42,8 +42,10 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     MainWindowShellBundle result;
     result.central = fluentRole(new QWidget, "shell");
     result.loadData = fluentRole(new QPushButton(QStringLiteral("加载数据")), "command");
+    result.releaseData = fluentRole(new QPushButton(QStringLiteral("释放数据")), "command");
     result.appearanceNavigation = fluentRole(new QToolButton, "nav");
     result.loadData->setObjectName(QStringLiteral("loadData"));
+    result.releaseData->setObjectName(QStringLiteral("releaseData"));
     result.appearanceNavigation->setObjectName(QStringLiteral("appearanceNavigation"));
     result.appearanceNavigation->setPopupMode(QToolButton::InstantPopup);
     result.appearanceNavigation->setAccessibleName(QStringLiteral("界面外观"));
@@ -77,6 +79,11 @@ MainWindowShellBundle makeMainWindowShell(QStatusBar& footer, const QString& log
     result.loadData->setIconSize(QSize(20, 20));
     result.loadData->setAccessibleName(QStringLiteral("加载数据"));
     result.loadData->setToolTip(QStringLiteral("加载 RAW / TIFF 数据，可在对话框中选择体数据或投影图"));
+    fluent_detail::setLineIcon(*result.releaseData, QStringLiteral("trash"));
+    result.releaseData->setIconSize(QSize(20, 20));
+    result.releaseData->setAccessibleName(QStringLiteral("释放数据"));
+    result.releaseData->setToolTip(QStringLiteral("释放当前已加载的体数据和投影数据"));
+    result.releaseData->setEnabled(false);
     result.appearanceNavigation->setIconSize(QSize(20, 20));
 
     fluentRole(&footer, "footer");

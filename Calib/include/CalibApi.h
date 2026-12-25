@@ -90,6 +90,14 @@ typedef struct CalibMultiResult {
   double distanceMaxAbsMm;
 } CalibMultiResult;
 
+// Extended sparse-observation result. The targetSampleCounts array reports
+// measured samples for each original target ID, including zeros for target
+// points that never enter the detector field of view.
+typedef struct CalibSparseMultiResult {
+  CalibMultiResult calibration;
+  uint32_t targetSampleCounts[CALIB_MAX_TARGETS];
+} CalibSparseMultiResult;
+
 CALIB_API CalibStatus CALIB_CALL Calib_Run(const CalibConfig *config,
                                            double ballCenterDistanceMm,
                                            const CalibCenterSample *samples,
@@ -105,6 +113,16 @@ Calib_RunMulti(const CalibConfig *config, const CalibTargetPoint *targets,
                size_t targetCount, const CalibCenterSample *samples,
                size_t sampleCount, CalibMultiResult *outResult);
 
+// Sparse-observation variant for a known rigid target whose points can enter
+// and leave the field of view. The complete geometry remains in targets, while
+// each nonempty sample frame may contain any subset of the original target IDs.
+// Each observed ID needs at least 8 samples. Original frame indices preserve
+// scan-angle timing when a target is absent from a frame.
+CALIB_API CalibStatus CALIB_CALL Calib_RunMultiSparse(
+    const CalibConfig *config, const CalibTargetPoint *targets,
+    size_t targetCount, const CalibCenterSample *samples,
+    size_t sampleCount, CalibSparseMultiResult *outResult);
+
 // Row-major, symmetric ballCount x ballCount distance matrix in mm.
 // Requires 4..CALIB_MAX_TARGETS non-collinear targets. toleranceMm = 0 uses
 // 0.01 mm as the maximum distance reconstruction error. Matrix row order must
@@ -113,6 +131,13 @@ CALIB_API CalibStatus CALIB_CALL Calib_RunMultiDistances(
     const CalibConfig *config, const double *distancesMm, uint32_t ballCount,
     double toleranceMm, const CalibCenterSample *samples, size_t sampleCount,
     CalibMultiResult *outResult);
+
+// Sparse-observation variant for a complete distance matrix in original target
+// ID order. Unobserved points remain part of the supplied rigid target geometry.
+CALIB_API CalibStatus CALIB_CALL Calib_RunMultiDistancesSparse(
+    const CalibConfig *config, const double *distancesMm, uint32_t ballCount,
+    double toleranceMm, const CalibCenterSample *samples, size_t sampleCount,
+    CalibSparseMultiResult *outResult);
 
 CALIB_API const char *CALIB_CALL Calib_GetLastError(void);
 

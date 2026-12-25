@@ -28,9 +28,9 @@ bool fail(QString* error, const QString& message) {
 }
 
 bool validateImage(const MprTiffImageView& image, MprTiffMode mode, double low, double high,
-                   std::uint16_t& bitsPerSample, std::uint16_t& sampleFormat,
-                   std::size_t& sourcePixelBytes, std::size_t& outputWidth,
-                   std::size_t& outputHeight, double& outputSpacingX,
+                   std::size_t& sourcePixelBytes, std::uint16_t& outputBits,
+                   std::uint16_t& outputSampleFormat, std::size_t& outputPixelBytes,
+                   std::size_t& outputWidth, std::size_t& outputHeight, double& outputSpacingX,
                    double& outputSpacingY, QString* error) {
     if (mode != MprTiffMode::FullRange && mode != MprTiffMode::CurrentWindow)
         return fail(error, QStringLiteral("TIFF 导出模式无效。"));
@@ -43,12 +43,8 @@ bool validateImage(const MprTiffImageView& image, MprTiffMode mode, double low, 
         return fail(error, QStringLiteral("切片尺寸无效，无法写入 TIFF。"));
 
     if (image.scalarType == ScalarType::UInt16) {
-        bitsPerSample = 16;
-        sampleFormat = SAMPLEFORMAT_UINT;
         sourcePixelBytes = sizeof(std::uint16_t);
     } else if (image.scalarType == ScalarType::Float32) {
-        bitsPerSample = 32;
-        sampleFormat = SAMPLEFORMAT_IEEEFP;
         sourcePixelBytes = sizeof(float);
     } else {
         return fail(error, QStringLiteral("MPR TIFF 仅支持 UInt16 或 Float32 切片。"));
@@ -73,6 +69,32 @@ bool validateImage(const MprTiffImageView& image, MprTiffMode mode, double low, 
     if (mode == MprTiffMode::CurrentWindow &&
         (!std::isfinite(low) || !std::isfinite(high) || !(low < high)))
         return fail(error, QStringLiteral("当前灰度范围无效，无法导出窗宽窗位图像。"));
+
+    // CurrentWindow always writes an 8-bit display image. FullRange keeps the
+    // caller-requested scalar type (or the source type when none is given) so
+    // the saved slice matches the volume's data type.
+    if (mode == MprTiffMode::CurrentWindow) {
+        outputBits = 8;
+        outputSampleFormat = SAMPLEFORMAT_UINT;
+        outputPixelBytes = 1;
+    } else {
+        switch (image.outputType.value_or(image.scalarType)) {
+        case ScalarType::UInt8:
+            outputBits = 8; outputSampleFormat = SAMPLEFORMAT_UINT; outputPixelBytes = 1; break;
+        case ScalarType::Int8:
+            outputBits = 8; outputSampleFormat = SAMPLEFORMAT_INT; outputPixelBytes = 1; break;
+        case ScalarType::UInt16:
+            outputBits = 16; outputSampleFormat = SAMPLEFORMAT_UINT; outputPixelBytes = 2; break;
+        case ScalarType::Int16:
+            outputBits = 16; outputSampleFormat = SAMPLEFORMAT_INT; outputPixelBytes = 2; break;
+        case ScalarType::Float16:
+            outputBits = 16; outputSampleFormat = SAMPLEFORMAT_IEEEFP; outputPixelBytes = 2; break;
+        case ScalarType::Float32:
+            outputBits = 32; outputSampleFormat = SAMPLEFORMAT_IEEEFP; outputPixelBytes = 4; break;
+        default:
+            return fail(error, QStringLiteral("MPR TIFF 全范围导出不支持该体数据类型。"));
+        }
+    }
     return true;
 }
 
@@ -92,17 +114,100 @@ std::uint8_t displayValue(const std::uint8_t* source, ScalarType scalarType,
     return static_cast<std::uint8_t>(std::lround(normalized * 255.0));
 }
 
+// Reads one source sample as a double. Non-finite floats become zero, matching
+// the display path and the integer-conversion rules of VolumeSlice.
+double scalarValue(const std::uint8_t* source, ScalarType sourceType) noexcept {
+    if (sourceType == ScalarType::UInt16) {
+        std::uint16_t sample = 0;
+        std::memcpy(&sample, source, sizeof(sample));
+        return static_cast<double>(sample);
+    }
+    float sample = 0.0f;
+    std::memcpy(&sample, source, sizeof(sample));
+    return std::isfinite(sample) ? static_cast<double>(sample) : 0.0;
+}
+
+// IEEE 754 binary32 to binary16 with round-to-nearest-even.
+std::uint16_t floatToHalf(float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+    const std::uint32_t exponent = (bits >> 23) & 0xffu;
+    std::uint32_t mantissa = bits & 0x7fffffu;
+    if (exponent == 0xffu) {
+        if (mantissa != 0) return static_cast<std::uint16_t>(sign | 0x7e00u | (mantissa >> 13));
+        return static_cast<std::uint16_t>(sign | 0x7c00u);
+    }
+    const int adjusted = static_cast<int>(exponent) - 127 + 15;
+    if (adjusted >= 0x1f) return static_cast<std::uint16_t>(sign | 0x7c00u);
+    if (adjusted <= 0) {
+        if (adjusted < -10) return sign;
+        mantissa |= 0x800000u;
+        const int shift = 14 - adjusted;
+        std::uint32_t half = mantissa >> shift;
+        const std::uint32_t remainder = mantissa & ((std::uint32_t{1} << shift) - 1);
+        const std::uint32_t halfway = std::uint32_t{1} << (shift - 1);
+        if (remainder > halfway || (remainder == halfway && (half & 1u))) ++half;
+        return static_cast<std::uint16_t>(sign | half);
+    }
+    std::uint32_t half = (static_cast<std::uint32_t>(adjusted) << 10) | (mantissa >> 13);
+    const std::uint32_t remainder = mantissa & 0x1fffu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (half & 1u))) ++half;
+    return static_cast<std::uint16_t>(sign | half);
+}
+
+void storeScalar(double value, ScalarType targetType, std::uint8_t* destination) noexcept {
+    const auto rounded = [](double v, double minimum, double maximum) {
+        return std::llround(std::clamp(v, minimum, maximum));
+    };
+    switch (targetType) {
+    case ScalarType::UInt8: {
+        const auto sample = static_cast<std::uint8_t>(rounded(value, 0.0, 255.0));
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    case ScalarType::Int8: {
+        const auto sample = static_cast<std::int8_t>(rounded(value, -128.0, 127.0));
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    case ScalarType::UInt16: {
+        const auto sample = static_cast<std::uint16_t>(rounded(value, 0.0, 65535.0));
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    case ScalarType::Int16: {
+        const auto sample = static_cast<std::int16_t>(rounded(value, -32768.0, 32767.0));
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    case ScalarType::Float32: {
+        const auto sample = static_cast<float>(value);
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    case ScalarType::Float16: {
+        const auto sample = floatToHalf(static_cast<float>(value));
+        std::memcpy(destination, &sample, sizeof(sample));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 bool writeTemporaryTiff(const QString& path, const MprTiffImageView& image, MprTiffMode mode,
                         double low, double high, QString* error) {
-    std::uint16_t bitsPerSample = 0;
-    std::uint16_t sampleFormat = 0;
     std::size_t sourcePixelBytes = 0;
+    std::uint16_t outputBits = 0;
+    std::uint16_t outputSampleFormat = 0;
+    std::size_t outputPixelBytes = 0;
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
     double outputSpacingX = 1.0;
     double outputSpacingY = 1.0;
-    if (!validateImage(image, mode, low, high, bitsPerSample, sampleFormat, sourcePixelBytes,
-                       outputWidth, outputHeight, outputSpacingX, outputSpacingY, error))
+    if (!validateImage(image, mode, low, high, sourcePixelBytes, outputBits, outputSampleFormat,
+                       outputPixelBytes, outputWidth, outputHeight, outputSpacingX, outputSpacingY, error))
         return false;
 
     const auto directory = QFileInfo(path).absolutePath();
@@ -118,8 +223,6 @@ bool writeTemporaryTiff(const QString& path, const MprTiffImageView& image, MprT
     if (!tiff) return fail(error, QStringLiteral("无法创建临时 TIFF 文件。"));
 
     const bool displayMode = mode == MprTiffMode::CurrentWindow;
-    const std::uint16_t outputBits = displayMode ? 8 : bitsPerSample;
-    const std::uint16_t outputSampleFormat = displayMode ? SAMPLEFORMAT_UINT : sampleFormat;
     const auto setField = [&](ttag_t tag, auto value) {
         return TIFFSetField(tiff.get(), tag, value) != 0;
     };
@@ -147,7 +250,6 @@ bool writeTemporaryTiff(const QString& path, const MprTiffImageView& image, MprT
     }
 
     std::vector<std::uint8_t> displayRow;
-    const auto outputPixelBytes = displayMode ? std::size_t{1} : sourcePixelBytes;
     if (outputWidth > std::numeric_limits<std::size_t>::max() / outputPixelBytes)
         return fail(error, QStringLiteral("TIFF 输出行尺寸超出可表示范围。"));
     try {
@@ -171,8 +273,11 @@ bool writeTemporaryTiff(const QString& path, const MprTiffImageView& image, MprT
             auto* destination = displayRow.data() + outputX * outputPixelBytes;
             if (displayMode) {
                 *destination = displayValue(source, image.scalarType, low, high);
-            } else {
+            } else if (image.outputType.value_or(image.scalarType) == image.scalarType) {
                 std::memcpy(destination, source, sourcePixelBytes);
+            } else {
+                storeScalar(scalarValue(source, image.scalarType),
+                            image.outputType.value_or(image.scalarType), destination);
             }
         }
         if (TIFFWriteScanline(tiff.get(), displayRow.data(), static_cast<std::uint32_t>(outputY), 0) < 0)

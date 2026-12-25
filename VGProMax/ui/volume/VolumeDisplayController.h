@@ -60,6 +60,10 @@ private:
     bool installHostVolume(RawVolumeData candidate, MprWorkspaceController& mpr, QString& error,
                            HostVolumeSource source, const MprWorkspaceController::ReferenceSnapshot* reference,
                            std::optional<MprWorkspaceController::BodyRotation> gridRotation);
+    // Imported UInt16/Float32 volumes go through one CUDA/Vulkan shared buffer
+    // shared by MPR slicing and the 3D view (single VRAM copy). False => fall
+    // back to the Host path without committing any state.
+    bool tryInstallImportedShared(RawVolumeData& candidate, MprWorkspaceController& mpr, QString& error);
     void installCuda3D(std::uint64_t revision, float low, float high, int retries);
 
     Volume3DCanvas& canvas3D_;

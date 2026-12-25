@@ -6,6 +6,7 @@
 #include "../projection/ProjectionPreviewPage.h"
 #include "../volume3d/Volume3DCanvas.h"
 #include "../widgets/FluentControlsStyle.h"
+#include "../widgets/RangeSlider.h"
 #include "../widgets/WheelNeutralEditors.h"
 #include <QCheckBox>
 #include <QComboBox>
@@ -35,24 +36,6 @@ template <typename Widget>
 Widget* fluentRole(Widget* widget, const char* role) {
     widget->setProperty("vgFluentRole", QString::fromLatin1(role));
     return widget;
-}
-
-void addViewHeader(QVBoxLayout* root, const QString& title, const QString& subtitle) {
-    auto* header = fluentRole(new QWidget, "command");
-    header->setObjectName(QStringLiteral("viewHeader"));
-    auto* headerLayout = new QHBoxLayout(header);
-    headerLayout->setContentsMargins(8, 4, 8, 4);
-    headerLayout->setSpacing(8);
-    auto* name = fluentRole(new QLabel(title), "section");
-    name->setObjectName(QStringLiteral("viewTitle"));
-    headerLayout->addWidget(name);
-    headerLayout->addStretch();
-    if (!subtitle.isEmpty()) {
-        auto* info = fluentRole(new QLabel(subtitle), "caption");
-        info->setObjectName(QStringLiteral("viewInfo"));
-        headerLayout->addWidget(info);
-    }
-    root->addWidget(header);
 }
 
 QWidget* makeMprView(const QString& title, QColor accent,
@@ -148,13 +131,64 @@ QWidget* makeVolume3DView(const QString& title, const QString& subtitle, QVulkan
     auto* root = new QVBoxLayout(frame);
     root->setContentsMargins(4, 4, 4, 4);
     root->setSpacing(0);
-    addViewHeader(root, title, subtitle);
     auto* window = new Volume3DCanvas(instance);
     // Only pin the 3D window, before its container can expose it. The MPR
     // windows continue to use their own existing Vulkan adapter selection.
     const bool pinned = window->configureCudaDevice(cudaOrdinal);
     const bool configured = pinned || window->configureHostRenderingDevice();
     qCDebug(volume3DAdapter) << "3D rendering device configuration" << cudaOrdinal << pinned << configured;
+
+    // 3D view top bar: title plus icon toggles for the slice indication planes
+    // and the volume bounding box.
+    auto* header = fluentRole(new QWidget, "command");
+    header->setObjectName(QStringLiteral("viewHeader"));
+    auto* headerRow = new QHBoxLayout(header);
+    headerRow->setContentsMargins(8, 4, 8, 4);
+    headerRow->setSpacing(6);
+    auto* name = fluentRole(new QLabel(title), "section");
+    name->setObjectName(QStringLiteral("viewTitle"));
+    headerRow->addWidget(name);
+    auto* sliceToggle = fluentRole(new QToolButton(header), "compactNav");
+    sliceToggle->setObjectName(QStringLiteral("volume3DSlicesToggle"));
+    sliceToggle->setCheckable(true);
+    sliceToggle->setChecked(true);
+    fluent_detail::setCompactLineIcon(*sliceToggle, QStringLiteral("layer-group"));
+    sliceToggle->setAccessibleName(QStringLiteral("3D 切片示意"));
+    sliceToggle->setToolTip(QStringLiteral("显示或隐藏三向切片在 3D 中的示意平面"));
+    headerRow->addWidget(sliceToggle);
+    auto* borderToggle = fluentRole(new QToolButton(header), "compactNav");
+    borderToggle->setObjectName(QStringLiteral("volume3DBorderToggle"));
+    borderToggle->setCheckable(true);
+    borderToggle->setChecked(true);
+    fluent_detail::setCompactLineIcon(*borderToggle, QStringLiteral("cube"));
+    borderToggle->setAccessibleName(QStringLiteral("3D 体数据边框"));
+    borderToggle->setToolTip(QStringLiteral("显示或隐藏体数据外包围盒"));
+    headerRow->addWidget(borderToggle);
+    for (auto* button : {sliceToggle, borderToggle}) {
+        button->setFixedSize(24, 24);
+        button->setIconSize(QSize(20, 20));
+    }
+    auto* windowRange = new vg::ui::RangeSlider(header);
+    windowRange->setObjectName(QStringLiteral("volume3DWindowRange"));
+    windowRange->setAccessibleName(QStringLiteral("3D 灰度范围下限上限"));
+    windowRange->setRange(0.0, 1.0);
+    windowRange->setValues(0.0, 1.0);
+    windowRange->setMinimumWidth(120);
+    windowRange->setMaximumWidth(220);
+    windowRange->onChanged = [window](double low, double high) {
+        window->setTransferWindow(static_cast<float>(low), static_cast<float>(high));
+    };
+    headerRow->addWidget(windowRange);
+    headerRow->addStretch(1);
+    if (!subtitle.isEmpty()) {
+        auto* info = fluentRole(new QLabel(subtitle), "caption");
+        info->setObjectName(QStringLiteral("viewInfo"));
+        headerRow->addWidget(info);
+    }
+    root->addWidget(header);
+    QObject::connect(sliceToggle, &QToolButton::toggled, window, &Volume3DCanvas::setShowSlicePlanes);
+    QObject::connect(borderToggle, &QToolButton::toggled, window, &Volume3DCanvas::setShowVolumeBorder);
+
     auto* surface = QWidget::createWindowContainer(window, frame);
     surface->setMinimumSize(230, 140);
     root->addWidget(surface, 1);
@@ -240,6 +274,7 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     volumeCommandRow->addWidget(result.mpr.showReconstructionRoi);
     viewCommandRow->addWidget(volumeCommands);
     viewCommandRow->addStretch(1);
+    viewCommandRow->addWidget(shell.releaseData);
     viewCommandRow->addWidget(shell.loadData);
     viewCommandRow->addWidget(shell.appearanceNavigation);
     result.dataTabs->addTab(result.mpr.page, QStringLiteral("体数据"));

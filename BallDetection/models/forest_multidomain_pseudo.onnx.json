@@ -1,0 +1,14 @@
+{
+  "model_name": "forest_multidomain_pseudo",
+  "format": "onnx",
+  "input": "contrast",
+  "output": "heatmap",
+  "output_activation": "sigmoid_in_graph",
+  "downsample_scale": 6,
+  "nms_size": 9,
+  "heat_threshold": 0.45,
+  "peak_center": "6 * (2 * peak + log-heat parabolic offset) + 2.5",
+  "radius": "adaptive local edge refinement",
+  "domains": ["ball", "target", "bstation"],
+  "onnx_sha256": "8CE8064F0173B9B16C751BE0CB679792CE48797D582F30F0EDEBEBACE506B38A"
+}

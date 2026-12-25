@@ -49,6 +49,10 @@ bool createSharedBuffer(int ordinal, std::uint64_t byteLength, bool permitSystem
                         app::SharedVolumeOutput& output) noexcept;
 void destroySharedBuffer(app::SharedVolumeOutput& output) noexcept;
 
+// Copy host voxels into a freshly created shared output and signal the Vulkan
+// ready semaphore. Synchronous; call on the thread that created `output`.
+bool uploadSharedHost(app::SharedVolumeOutput& output, const void* host, std::uint64_t byteLength) noexcept;
+
 // The caller owns the three NT handles. The imported image is never backed by
 // Host staging. Retain this transfer (and its CUDA owner) until drain succeeds.
 class Transfer {

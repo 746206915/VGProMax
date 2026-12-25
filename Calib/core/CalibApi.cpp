@@ -128,6 +128,36 @@ CALIB_API CalibStatus CALIB_CALL Calib_RunMulti(
   });
 }
 
+CALIB_API CalibStatus CALIB_CALL Calib_RunMultiSparse(
+    const CalibConfig* config, const CalibTargetPoint* targets,
+    size_t targetCount, const CalibCenterSample* samples, size_t sampleCount,
+    CalibSparseMultiResult* outResult) {
+  return runApi(outResult, [&] {
+    if (!config || !targets || !samples || !sampleCount || !outResult ||
+        targetCount < 3 || targetCount > CALIB_MAX_TARGETS)
+      return fail(CALIB_INVALID_ARGUMENT,
+                  "sparse multi-ball calibration requires config, 3 to 32 "
+                  "target points, samples, and result");
+    calib::Problem problem;
+    std::string error;
+    calib::ProblemBuildError buildStatus = calib::ProblemBuildError::None;
+    if (!calib::buildMultiProblemSparse(
+            *config, static_cast<uint32_t>(targetCount), samples, sampleCount,
+            problem, error, &buildStatus))
+      return fail(mapBuildError(buildStatus), error.c_str());
+    if (!calib::buildMultiShape(problem, targets, error))
+      return fail(CALIB_INVALID_ARGUMENT, error.c_str());
+    CalibMultiResult result{};
+    const CalibStatus status = runMultiProblem(problem, result);
+    if (status != CALIB_SUCCESS)
+      return status;
+    outResult->calibration = result;
+    for (const auto& sample : problem.samples)
+      ++outResult->targetSampleCounts[sample.ball];
+    return CALIB_SUCCESS;
+  });
+}
+
 CALIB_API CalibStatus CALIB_CALL Calib_RunMultiDistances(
     const CalibConfig* config, const double* distancesMm, uint32_t ballCount,
     double toleranceMm, const CalibCenterSample* samples, size_t sampleCount,
@@ -151,6 +181,35 @@ CALIB_API CalibStatus CALIB_CALL Calib_RunMultiDistances(
     if (status == CALIB_SUCCESS)
       *outResult = result;
     return status;
+  });
+}
+
+CALIB_API CalibStatus CALIB_CALL Calib_RunMultiDistancesSparse(
+    const CalibConfig* config, const double* distancesMm, uint32_t ballCount,
+    double toleranceMm, const CalibCenterSample* samples, size_t sampleCount,
+    CalibSparseMultiResult* outResult) {
+  return runApi(outResult, [&] {
+    if (!config || !distancesMm || !samples || !sampleCount || !outResult ||
+        ballCount < 4 || ballCount > CALIB_MAX_TARGETS)
+      return fail(CALIB_INVALID_ARGUMENT,
+                  "sparse distance-based calibration requires config, a 4 to "
+                  "32 ball matrix, samples, and result");
+    calib::Problem problem;
+    std::string error;
+    calib::ProblemBuildError buildStatus = calib::ProblemBuildError::None;
+    if (!calib::buildMultiProblemSparse(*config, ballCount, samples, sampleCount,
+                                        problem, error, &buildStatus))
+      return fail(mapBuildError(buildStatus), error.c_str());
+    if (!calib::buildDistanceShape(problem, distancesMm, toleranceMm, error))
+      return fail(CALIB_INVALID_ARGUMENT, error.c_str());
+    CalibMultiResult result{};
+    const CalibStatus status = runMultiProblem(problem, result);
+    if (status != CALIB_SUCCESS)
+      return status;
+    outResult->calibration = result;
+    for (const auto& sample : problem.samples)
+      ++outResult->targetSampleCounts[sample.ball];
+    return CALIB_SUCCESS;
   });
 }
 

@@ -82,6 +82,28 @@ public:
     const CudaVolumeView* view() const && = delete;
     void reset() noexcept { owner_.reset(); }
 
+    // Wrap an already-populated CUDA/Vulkan shared buffer into an owning volume.
+    // Used for imported Host volumes so MPR slicing and the 3D view share one
+    // device allocation instead of uploading the voxels twice.
+    static CudaVolume FromSharedOutput(SharedVolumeOutput output, const VolumeGeometry& geometry,
+                                       vg::imaging::ScalarType scalarType, std::uint64_t byteLength) {
+        auto resident = std::make_unique<ResidentVolume>();
+        auto& view = resident->view;
+        view.geometry = geometry;
+        view.scalarType = scalarType;
+        view.deviceAddress = reinterpret_cast<std::uintptr_t>(output.devicePointer);
+        view.byteLength = byteLength;
+        view.vulkanDeviceAddress = output.vulkanDeviceAddress;
+        view.vulkanReadySemaphore = output.vulkanReadySemaphore;
+        view.hostAddress = reinterpret_cast<std::uintptr_t>(output.hostPointer);
+        view.systemMemory = output.systemMemory;
+        view.deviceOrdinal = output.deviceOrdinal;
+        view.context = output.context;
+        resident->storage = std::move(output.owner);
+        view.sharedStorage = resident->storage.get();
+        return CudaVolume(std::move(resident));
+    }
+
 private:
     friend class ::ReconTask;
     explicit CudaVolume(std::unique_ptr<ResidentVolume> owner) noexcept : owner_(std::move(owner)) {}

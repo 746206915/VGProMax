@@ -24,6 +24,7 @@ struct Problem {
     double distanceRmsMm=0.0;
     double distanceMaxAbsMm=0.0;
     std::vector<double> angles;
+    std::vector<uint32_t> initializationBalls;
     std::vector<Sample> samples;
 };
 
@@ -70,6 +71,10 @@ bool buildMultiProblem(const CalibConfig& config,uint32_t ballCount,
                        const CalibCenterSample* samples,size_t sampleCount,
                        Problem& out,std::string& error,
                        ProblemBuildError* status=nullptr);
+bool buildMultiProblemSparse(const CalibConfig& config,uint32_t ballCount,
+                             const CalibCenterSample* samples,size_t sampleCount,
+                             Problem& out,std::string& error,
+                             ProblemBuildError* status=nullptr);
 bool buildMultiShape(Problem& problem,const CalibTargetPoint* targets,std::string& error);
 bool buildDistanceShape(Problem& problem,const double* distances,double toleranceMm,std::string& error);
 bool estimateInitialGeometry(const Problem& problem,InitialEstimate& out,std::string& error);

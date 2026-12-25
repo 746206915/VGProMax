@@ -225,6 +225,7 @@ bool ProjectionPreviewPage::setProjection(app::AppProjectionInput::Ptr projectio
 
 void ProjectionPreviewPage::releaseProjection() {
     projection_ = nullptr;
+    canvas_->setSlice({});
     {
         const QSignalBlocker frameBlocker(frame_);
         frame_->setRange(1, 1);

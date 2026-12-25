@@ -53,14 +53,22 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="include\BallDetectionApi.h" />
+    <ClInclude Include="src\BallAdaptiveRefiner.h" />
     <ClInclude Include="src\BallUInt16EdgeDetector.h" />
     <ClInclude Include="src\BallCircleFit.h" />
     <ClInclude Include="src\BallDetectionTypes.h" />
+    <ClInclude Include="src\ForestHybridDetector.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\BallAdaptiveRefiner.cpp" />
     <ClCompile Include="src\BallDetectionApi.cpp" />
     <ClCompile Include="src\BallUInt16EdgeDetector.cpp" />
     <ClCompile Include="src\BallCircleFit.cpp" />
+    <ClCompile Include="src\ForestHybridDetector.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="models\forest_multidomain_pseudo.onnx" />
+    <None Include="models\forest_multidomain_pseudo.onnx.json" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="CheckBallDetectionOpenCV" BeforeTargets="ClCompile">
@@ -75,10 +83,14 @@
     <Copy SourceFiles="$(OpenCVRoot)\bin\opencv_world4120.dll"
           DestinationFolder="$(TargetDir)"
           SkipUnchangedFiles="true" />
+    <MakeDir Directories="$(TargetDir)models" />
+    <Copy SourceFiles="$(ProjectDir)models\forest_multidomain_pseudo.onnx;$(ProjectDir)models\forest_multidomain_pseudo.onnx.json"
+          DestinationFolder="$(TargetDir)models"
+          SkipUnchangedFiles="true" />
   </Target>
   <Target Name="GetBallDetectionRuntime" Outputs="@(BallDetectionRuntime)">
     <ItemGroup>
-      <BallDetectionRuntime Include="$(TargetPath);$(TargetDir)opencv_world4120.dll" />
+      <BallDetectionRuntime Include="$(TargetPath);$(TargetDir)opencv_world4120.dll;$(TargetDir)models\forest_multidomain_pseudo.onnx;$(TargetDir)models\forest_multidomain_pseudo.onnx.json" />
     </ItemGroup>
   </Target>
 </Project>

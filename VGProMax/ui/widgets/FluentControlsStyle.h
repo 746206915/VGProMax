@@ -208,6 +208,42 @@ inline void drawLineIcon(QPainter& painter, const QString& requestedName) {
         arrow({52, 24}, false);
         painter.drawArc(QRectF(10, 12, 44, 40), 205 * 16, 210 * 16);
         arrow({12, 40}, true);
+    } else if (requestedName == QStringLiteral("trash")) {
+        line({16, 14}, {48, 14});
+        line({26, 14}, {28, 8});
+        line({38, 14}, {36, 8});
+        line({28, 8}, {36, 8});
+        QPainterPath can;
+        can.moveTo(18, 18);
+        can.lineTo(21, 54);
+        can.lineTo(43, 54);
+        can.lineTo(46, 18);
+        painter.drawPath(can);
+        line({27, 24}, {28, 48});
+        line({37, 24}, {36, 48});
+    } else if (requestedName == QStringLiteral("layer-group")) {
+        // Three stacked slice planes (3D slice indication).
+        for (int index = 0; index < 3; ++index) {
+            const qreal top = 12 + index * 10;
+            const QPointF a(12, top + 12);
+            const QPointF b(36, top + 12);
+            const QPointF c(50, top);
+            const QPointF d(26, top);
+            line(a, b);
+            line(b, c);
+            line(c, d);
+            line(d, a);
+        }
+    } else if (requestedName == QStringLiteral("cube")) {
+        // Volume bounding box wireframe.
+        const QRectF front(12, 24, 26, 26);
+        const QRectF back(24, 12, 26, 26);
+        painter.drawRect(front);
+        painter.drawRect(back);
+        line(front.topLeft(), back.topLeft());
+        line(front.topRight(), back.topRight());
+        line(front.bottomRight(), back.bottomRight());
+        line(front.bottomLeft(), back.bottomLeft());
     }
 }
 

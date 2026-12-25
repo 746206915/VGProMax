@@ -231,6 +231,15 @@ bool VolumeDisplayController::installHostVolume(RawVolumeData candidate, MprWork
         return false;
     }
 
+    // Imported UInt16/Float32 volumes prefer the single shared CUDA/Vulkan
+    // buffer so MPR slicing and the 3D view read one device copy. Anything that
+    // cannot use it falls through to the Host path below (still one VRAM copy
+    // for slicing, but a Host 3D buffer).
+    if (source == HostVolumeSource::Imported && tryInstallImportedShared(candidate, mpr, error))
+        return true;
+    if (source == HostVolumeSource::Imported)
+        error.clear();
+
     app::AppSliceSession session;
     const bool imported = source == HostVolumeSource::Imported;
     const bool sliceSessionReady = imported ? session.installImported(candidate, &error)
@@ -340,6 +349,92 @@ void VolumeDisplayController::installCuda3D(std::uint64_t revision, float low, f
     surface3D_.hide();
     unavailable3D_.setText(QStringLiteral("3D 不可用：%1。\nCUDA 体仍在显存，三向切片可用。").arg(reason));
     unavailable3D_.show();
+}
+
+bool VolumeDisplayController::tryInstallImportedShared(RawVolumeData& candidate, MprWorkspaceController& mpr,
+                                                       QString& error) {
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    if (candidate.type != RawScalarType::UInt16 && candidate.type != RawScalarType::Float32)
+        return false;
+    const std::size_t count = static_cast<std::size_t>(candidate.width) * candidate.height * candidate.depth;
+    const std::size_t scalarBytes = RawScalarSize(candidate.type);
+    if (count == 0 || scalarBytes == 0)
+        return false;
+    const std::uint64_t byteLength = static_cast<std::uint64_t>(count) * scalarBytes;
+    if (static_cast<std::uint64_t>(candidate.bytes.size()) < byteLength)
+        return false;
+
+    // One CUDA/Vulkan shared allocation serves both MPR slicing and the 3D view.
+    auto output = createSharedOutput(byteLength, error);
+    if (!output) {
+        error.clear();
+        return false;
+    }
+    if (!vg::volume3d::cuda::uploadSharedHost(output, candidate.bytes.constData(), byteLength)) {
+        error.clear();
+        return false;
+    }
+    const auto scalarType = candidate.type == RawScalarType::UInt16 ? vg::imaging::ScalarType::UInt16
+                                                                    : vg::imaging::ScalarType::Float32;
+    app::CudaVolume volume = app::CudaVolume::FromSharedOutput(std::move(output), hostGeometry(candidate),
+                                                               scalarType, byteLength);
+    if (!volume) {
+        error.clear();
+        return false;
+    }
+    app::AppSliceSession session;
+    if (!session.install(app::CudaVolumeRef(volume), &error)) {
+        error.clear();
+        return false;
+    }
+    auto prepared = mpr.prepareVolume(hostGeometry(candidate), session, error, nullptr, std::nullopt);
+    if (!prepared) {
+        error.clear();
+        return false;
+    }
+
+    const auto voxels = std::span(candidate.bytes.constData(), static_cast<std::size_t>(candidate.bytes.size()));
+    auto histogram = gray_sampling::sampleHistogram(candidate.type, std::array{std::as_bytes(voxels)});
+
+    float low = 0.0f;
+    float high = 1.0f;
+    if (scalarType == vg::imaging::ScalarType::Float32) {
+        const auto* values = reinterpret_cast<const float*>(candidate.bytes.constData());
+        double lo = std::numeric_limits<double>::infinity();
+        double hi = -lo;
+        for (std::size_t index = 0; index < count; ++index) {
+            const double value = static_cast<double>(values[index]);
+            if (std::isfinite(value)) {
+                lo = std::min(lo, value);
+                hi = std::max(hi, value);
+            }
+        }
+        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
+            low = static_cast<float>(lo);
+            high = static_cast<float>(hi);
+        } else {
+            low = -0.5f;
+            high = 0.5f;
+        }
+    }
+
+    sliceSession_ = std::move(session);
+    cudaVolume_ = std::move(volume);
+    hostVolume_ = {};
+    sourcePath_ = candidate.sourcePath;
+    grayWindow_.installMprHistogram(std::move(histogram),
+        QStringLiteral("三向 MPR 共用：从原始体素分段抽样，范围取自样本"));
+    mpr.installVolume(std::move(*prepared));
+    ++cudaVolumeRevision_;
+    installCuda3D(cudaVolumeRevision_, low, high, 25);
+    volumeInfo_.setText(QStringLiteral("体数据已加载到 CUDA（MPR 与 3D 共享显存）"));
+    return true;
+#else
+    Q_UNUSED(candidate);
+    Q_UNUSED(mpr);
+    Q_UNUSED(error);
+    return false;
+#endif
 }
 
 bool VolumeDisplayController::retire(MprWorkspaceController& mpr, QString& error) {

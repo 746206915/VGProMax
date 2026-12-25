@@ -6,7 +6,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QFileInfo>
+#include <QRegularExpression>
 #include <QString>
+#include <QStringList>
 #include <QVariant>
 #include <QVector>
 
@@ -315,6 +318,60 @@ inline bool parseCalibrationTargetJson(const QByteArray& jsonBytes, CalibrationT
     return true;
 }
 
+inline bool parseCalibrationTargetCsv(const QByteArray& csvBytes, CalibrationTargetConfig& output,
+    QString& error)
+{
+    output = CalibrationTargetConfig{};
+    error.clear();
+    const QString text = QString::fromUtf8(csvBytes);
+    const QStringList lines = text.split(QRegularExpression(QStringLiteral("[\\r\\n]+")),
+                                         Qt::SkipEmptyParts);
+    if (lines.size() != 3) {
+        error = QStringLiteral("标靶 CSV 必须是 3 行，依次为 x、y、z 坐标");
+        return false;
+    }
+
+    const QRegularExpression separator(QStringLiteral("[,;\\s]+"));
+    QStringList rows[3];
+    for (int rowIndex = 0; rowIndex < 3; ++rowIndex) {
+        rows[rowIndex] = lines.at(rowIndex).trimmed().split(separator, Qt::SkipEmptyParts);
+        if (rows[rowIndex].isEmpty()) {
+            error = QStringLiteral("标靶 CSV 第 %1 行不能为空").arg(rowIndex + 1);
+            return false;
+        }
+    }
+    const int targetCount = rows[0].size();
+    if (targetCount < 1 || targetCount > 32 || rows[1].size() != targetCount ||
+        rows[2].size() != targetCount) {
+        error = QStringLiteral("标靶 CSV 三行必须有相同数量的坐标，支持 1 至 32 个球");
+        return false;
+    }
+
+    CalibrationTargetConfig parsed;
+    parsed.sourceUnit = QStringLiteral("mm");
+    parsed.points.reserve(targetCount);
+    for (int index = 0; index < targetCount; ++index) {
+        bool xOk = false;
+        bool yOk = false;
+        bool zOk = false;
+        const double x = rows[0].at(index).toDouble(&xOk);
+        const double y = rows[1].at(index).toDouble(&yOk);
+        const double z = rows[2].at(index).toDouble(&zOk);
+        if (!xOk || !yOk || !zOk || !std::isfinite(x) || !std::isfinite(y) ||
+            !std::isfinite(z)) {
+            error = QStringLiteral("标靶 CSV 第 %1 列必须包含有限数值 x、y、z").arg(index + 1);
+            return false;
+        }
+        auto point = detail::makePoint(index);
+        point.xMm = x;
+        point.yMm = y;
+        point.zMm = z;
+        parsed.points.push_back(point);
+    }
+    output = parsed;
+    return true;
+}
+
 inline bool loadCalibrationTargetConfig(const QString& filePath, CalibrationTargetConfig& output,
     QString& error)
 {
@@ -331,6 +388,8 @@ inline bool loadCalibrationTargetConfig(const QString& filePath, CalibrationTarg
         error = QStringLiteral("读取标靶文件“%1”失败：%2").arg(filePath, file.errorString());
         return false;
     }
+    if (QFileInfo(filePath).suffix().compare(QStringLiteral("csv"), Qt::CaseInsensitive) == 0)
+        return parseCalibrationTargetCsv(bytes, output, error);
     return parseCalibrationTargetJson(bytes, output, error);
 }
 

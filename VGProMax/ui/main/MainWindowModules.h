@@ -29,6 +29,7 @@ class ProjectionPreviewPage;
 struct MainWindowShellBundle {
     QWidget* central = nullptr;
     QPushButton* loadData = nullptr;
+    QPushButton* releaseData = nullptr;
     QToolButton* appearanceNavigation = nullptr;
     QProgressBar* importProgress = nullptr;
     QPushButton* importCancel = nullptr;

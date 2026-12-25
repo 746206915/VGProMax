@@ -13,6 +13,7 @@
 #include <QVulkanInstance>
 #include <QVulkanWindow>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -109,6 +110,13 @@ public:
         QColor color;
     };
     void setSlicePlanes(const std::array<SlicePlane, 3>& planes);
+    // Show or hide the three MPR slice indication planes drawn inside the 3D view.
+    void setShowSlicePlanes(bool show);
+    // Show or hide the wireframe bounding box around the whole volume.
+    void setShowVolumeBorder(bool show);
+    // Manual 3D grayscale window as normalized fractions [0, 1] of the current
+    // full display domain (lower, upper). Use {0, 1} to show the full range.
+    void setTransferWindow(float lowNormalized, float highNormalized);
 
     // GUI thread only. Stop old volume producers before calling. True means all
     // canvas references and Vulkan allocations for the old volume are released
@@ -147,6 +155,9 @@ private:
         std::optional<vg::reconstruction_roi::VolumePose> roiPose;
         bool showReconstructionRoi = false;
         std::array<SlicePlane, 3> slicePlanes{};
+        bool showSlicePlanes = true;
+        bool showVolumeBorder = true;
+        std::optional<std::array<float, 2>> transferWindow;
     };
     struct InteractionState {
         vg::mpr::interaction::detail::Rotation rotation{};

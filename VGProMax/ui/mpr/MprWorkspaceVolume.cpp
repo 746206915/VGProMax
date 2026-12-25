@@ -44,8 +44,6 @@ std::optional<MprWorkspaceController::PreparedVolume> MprWorkspaceController::pr
     }
 
     PreparedVolume next;
-    if (!gridRotation)
-        gridRotation = recon_geometry::outputGridRotation(reconPanel_.reconstructionParameters());
     next.maxLayer_ = static_cast<int>(depth - 1);
     next.activeMode_ = view_.orientation.mode();
     next.crosshair_.layer = next.body_.layer = next.maxLayer_ / 2;

@@ -88,11 +88,13 @@ mprInput::Vec3 worldVector(const std::array<double, 3>& local,
 MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& footer, QTabWidget& tabs,
     MprWorkspaceViewWidgets views, MprWorkspaceInputWidgets inputs, const app::AppSliceSession& sliceSession,
     ReconPanel& reconPanel, Volume3DCanvas* volume3DCanvas, GrayscaleWindowController& grayWindow,
-    CurrentGeometry currentGeometry, CanEdit canEdit, DefaultSaveDirectory defaultSaveDirectory)
+    CurrentGeometry currentGeometry, CanEdit canEdit, DefaultSaveDirectory defaultSaveDirectory,
+    VolumeScalarType volumeScalarType)
     : window_(window), footer_(footer), tabs_(tabs), views_(views), inputs_(inputs), sliceSession_(sliceSession),
       reconPanel_(reconPanel), volume3DCanvas_(volume3DCanvas), grayWindow_(grayWindow),
       currentGeometry_(std::move(currentGeometry)), canEdit_(std::move(canEdit)),
-      defaultSaveDirectory_(std::move(defaultSaveDirectory)) {
+      defaultSaveDirectory_(std::move(defaultSaveDirectory)),
+      volumeScalarType_(std::move(volumeScalarType)) {
     view_.orientation.setMode(mprInput::Mode::RotateCrosshair);
     crosshairView_.orientation.setMode(mprInput::Mode::RotateCrosshair);
     bodyView_.orientation.setMode(mprInput::Mode::RotateVolume);
@@ -366,6 +368,10 @@ void MprWorkspaceController::setEditingAllowed(bool allowed) {
     }
     inputs_.importSliceParameters->setEnabled(enabled);
     inputs_.exportSliceParameters->setEnabled(enabled);
+    // The footer action reads as a disabled "保存数据" placeholder until a
+    // volume exists, then switches to the actionable "保存体数据" label.
+    inputs_.saveVolume->setText(sliceSession_.hasVolume() ? QStringLiteral("保存体数据")
+                                                          : QStringLiteral("保存数据"));
     inputs_.saveVolume->setEnabled(enabled);
     views_.reset->setEnabled(enabled && tabs_.currentWidget() == views_.page);
 }
@@ -1034,9 +1040,11 @@ void MprWorkspaceController::saveSliceTiff(std::size_t viewIndex, bool currentWi
     vg::imaging::MprTiffPlane plane = vg::imaging::MprTiffPlane::XY;
     if (snapshot.displayPlane == MprCanvas::DisplayPlane::XZ) plane = vg::imaging::MprTiffPlane::XZ;
     else if (snapshot.displayPlane == MprCanvas::DisplayPlane::YZ) plane = vg::imaging::MprTiffPlane::YZ;
-    const vg::imaging::MprTiffImageView image{
+    vg::imaging::MprTiffImageView image{
         snapshot.width, snapshot.height, snapshot.rowBytes, snapshot.pixels.size(), snapshot.scalarType, plane,
         snapshot.pixels.data(), snapshot.pixelSpacingX, snapshot.pixelSpacingY};
+    if (!currentWindow && volumeScalarType_)
+        image.outputType = volumeScalarType_();
     const auto endpoints = grayWindow_.mprWindowEndpoints();
     const auto mode = currentWindow ? vg::imaging::MprTiffMode::CurrentWindow
                                     : vg::imaging::MprTiffMode::FullRange;

@@ -7,6 +7,7 @@
 
 #include <QMetaType>
 #include <QImage>
+#include <QRect>
 #include <QWidget>
 
 #include <atomic>
@@ -27,6 +28,7 @@ class QProgressBar;
 class QTimer;
 class QScrollArea;
 class QHBoxLayout;
+class QLineEdit;
 
 class CalibPreviewCanvas;
 struct BallInferenceResult;
@@ -55,10 +57,22 @@ private:
     void updateFrame();
     void startInference(std::uint32_t frame);
     void finishInference(QThread* worker);
+    // True when the frame is on the detection grid for the current frame
+    // stride. Every frame is planned when the stride is 1 (default).
+    bool isPlannedFrame(std::size_t frameIndex) const;
+    std::size_t plannedFrameCount() const;
     void clearDetectionCache();
-    void updateDetectionOptions();
+    void updateCalibrationFilters();
+    QRect currentDetectionRoi() const;
+    std::vector<BallDetectionForestCandidate> filteredCandidates(
+        const std::vector<BallDetectionForestCandidate>& candidates) const;
     void updateCalibrationSamples();
     void loadCalibrationTarget();
+    bool parseTargetSubset(const QString& text, QVector<int>& targetIndices, QString& error) const;
+    std::vector<double> distanceMatrixForTargets(
+        const vg::calibration::CalibrationTargetConfig& target, const QVector<int>& targetIndices) const;
+    void updateTargetSubset();
+    void updateTargetSummary();
     void updateCalibrationMode();
     void updateRoiControls(bool reset);
     void toggleSequenceDetection();
@@ -70,17 +84,20 @@ private:
     void applyCalibrationResult();
 
     vg::app::AppProjectionInput::Ptr projection_ = nullptr;
-    std::vector<BallDetectionCandidate> candidates_;
+    std::vector<BallDetectionForestCandidate> candidates_;
     std::vector<CalibCenterSample> calibrationSamples_;
     vg::calibration::CalibrationTargetConfig calibrationTarget_;
+    QVector<int> selectedTargetIndices_;
+    bool targetSubsetValid_ = true;
+    QString calibrationTargetPath_;
     CalibResult calibrationResult_{};
+    std::array<std::uint32_t, CALIB_MAX_TARGETS> calibrationTargetSampleCounts_{};
     CalibConfig calibrationConfig_{};
     bool hasCalibrationResult_ = false;
     std::optional<std::size_t> sequenceStoppedFrame_;
-    std::vector<std::vector<BallDetectionCandidate>> frameCandidates_;
+    std::vector<std::vector<BallDetectionForestCandidate>> frameCandidates_;
     std::vector<bool> frameEvaluated_;
     vg::app::AppProjectionInput::Ptr frameCacheProjection_ = nullptr;
-    BallDetectionOptions detectionOptions_{};
     std::uint64_t detectionOptionsRevision_ = 0;
     std::uint64_t frameOptionsRevision_ = 0;
     std::uint64_t calibrationInputRevision_ = 0;
@@ -103,21 +120,23 @@ private:
     QSpinBox* frame_ = nullptr;
     QSlider* frameSlider_ = nullptr;
     QLabel* frameCount_ = nullptr;
+    QSpinBox* frameStride_ = nullptr;
     QDoubleSpinBox* minimumRadius_ = nullptr;
     QDoubleSpinBox* maximumRadius_ = nullptr;
-    QSpinBox* maximumCandidates_ = nullptr;
     QSpinBox* roiLeft_ = nullptr;
     QSpinBox* roiTop_ = nullptr;
     QSpinBox* roiWidth_ = nullptr;
     QSpinBox* roiHeight_ = nullptr;
+    QRect roiState_;
     QPushButton* selectRoi_ = nullptr;
     bool detectingSequence_ = false;
     bool runCalibrationAfterSequence_ = false;
     bool calibrationReady_ = false;
-    bool detectionOptionsDirty_ = false;
+    bool calibrationFiltersDirty_ = false;
     QComboBox* calibrationMode_ = nullptr;
     QPushButton* loadTarget_ = nullptr;
     QLabel* targetSummary_ = nullptr;
+    QLineEdit* targetSubset_ = nullptr;
     QDoubleSpinBox* pixelSizeX_ = nullptr;
     QDoubleSpinBox* pixelSizeY_ = nullptr;
     QDoubleSpinBox* ballDistance_ = nullptr;

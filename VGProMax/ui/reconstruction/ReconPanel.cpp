@@ -696,12 +696,14 @@ ReconPanel::ReconPanel(QWidget* parent) : QWidget(parent) {
     vg::ui::fluent_detail::setLineIcon(*cancelButton_, QStringLiteral("stop-circle"));
     cancelButton_->setEnabled(false);
     auto* actions = new QGridLayout(footer);
+    footerActions_ = actions;
     actions->setContentsMargins(0, 8, 0, 0);
     actions->setHorizontalSpacing(8);
     actions->setVerticalSpacing(8);
     actions->addWidget(startAction_, 0, 0);
     actions->addWidget(cancelButton_, 0, 1);
     root->addWidget(footer);
+    updateFooterState();
 
     connect(parametersButton_, &QPushButton::clicked, this, &ReconPanel::openParameters);
     connect(importParametersButton_, &QPushButton::clicked, this, [this] {
@@ -1126,6 +1128,23 @@ QLabel* ReconPanel::fallbackReasonLabel() const noexcept { return fallbackReason
 QLabel* ReconPanel::errorLabel() const noexcept { return error_; }
 QProgressBar* ReconPanel::progressBar() const noexcept { return progress_; }
 
+void ReconPanel::setFooterActionWidget(QWidget* widget) {
+    if (footerAction_ == widget) return;
+    if (footerAction_) footerAction_->hide();
+    footerAction_ = widget;
+    if (footerAction_ && footerActions_) footerActions_->addWidget(footerAction_, 0, 1);
+    updateFooterState();
+}
+
+void ReconPanel::updateFooterState() {
+    // The right footer slot is a single position: the cancel action while a
+    // reconstruction runs, otherwise the externally supplied action widget
+    // (e.g. save volume / the disabled "save data" placeholder).
+    cancelButton_->setVisible(running_);
+    cancelButton_->setEnabled(running_);
+    if (footerAction_) footerAction_->setVisible(!running_);
+}
+
 void ReconPanel::setBackendSelection(BackendSelection selection) {
     if (running_ || selection == values_.backend ||
         (selection != BackendSelection::Automatic && actualName(static_cast<ReconBackend>(selection)).isEmpty())) return;
@@ -1253,7 +1272,7 @@ void ReconPanel::setRunning(bool running) {
     parametersButton_->setEnabled(!running_ && !dialog_);
     importParametersButton_->setEnabled(!running_ && !dialog_);
     exportParametersButton_->setEnabled(!running_ && !dialog_);
-    cancelButton_->setEnabled(running_);
+    updateFooterState();
     updateBackendPolicy();
     updateBackendObservation();
     startButton_->setEnabled(!running_ && !dialog_ && startError().isEmpty());

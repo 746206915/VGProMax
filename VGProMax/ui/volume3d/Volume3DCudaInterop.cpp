@@ -22,7 +22,7 @@ namespace {
     X(primaryContextRetain, cuDevicePrimaryCtxRetain) X(primaryContextRelease, cuDevicePrimaryCtxRelease) \
     X(hostRegister, cuMemHostRegister) X(hostUnregister, cuMemHostUnregister) X(hostGetDevicePointer, cuMemHostGetDevicePointer) \
     X(streamCreate, cuStreamCreate) X(streamSync, cuStreamSynchronize) X(streamDestroy, cuStreamDestroy) \
-    X(hostAlloc, cuMemHostAlloc) X(hostFree, cuMemFreeHost) X(copyDtoH, cuMemcpyDtoHAsync) \
+    X(hostAlloc, cuMemHostAlloc) X(hostFree, cuMemFreeHost) X(copyDtoH, cuMemcpyDtoHAsync) X(copyHtoD, cuMemcpyHtoD_v2) \
     X(importMemory, cuImportExternalMemory) X(destroyMemory, cuDestroyExternalMemory) X(memoryFree, cuMemFree) \
     X(mapBuffer, cuExternalMemoryGetMappedBuffer) \
     X(importSemaphore, cuImportExternalSemaphore) X(destroySemaphore, cuDestroyExternalSemaphore) \
@@ -459,6 +459,33 @@ std::unique_ptr<Transfer> importImage(app::CudaVolumeRef volume, void* memory, v
     if (!transfer->open(memory, released, ready, allocationBytes))
         return {};
     return transfer;
+}
+
+bool uploadSharedHost(app::SharedVolumeOutput& output, const void* host, std::uint64_t byteLength) noexcept {
+    if (!host || !output.devicePointer || byteLength == 0 || byteLength > output.byteLength)
+        return false;
+    bool copied = false;
+    if (output.systemMemory) {
+        if (!output.hostPointer)
+            return false;
+        std::memcpy(output.hostPointer, host, static_cast<std::size_t>(byteLength));
+        copied = true;
+    } else {
+        const ContextScope scope(static_cast<CUcontext>(output.context));
+        if (!scope)
+            return false;
+        copied = check(driver().copyHtoD(
+                           static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(output.devicePointer)),
+                           host, static_cast<std::size_t>(byteLength)),
+                       "copy host volume into shared CUDA buffer");
+    }
+    if (!copied)
+        return false;
+    try {
+        return output.signalReady && output.signalReady();
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace vg::volume3d::cuda

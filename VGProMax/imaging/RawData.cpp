@@ -247,7 +247,7 @@ RawVolumeReadStatus ReadRawVolume(const QString& path, const RawVolumeLayout& la
     if (!AllocatePayload(total, candidate))
         return Fail(errorMessage, QStringLiteral("无法分配 RAW 体数据缓冲区。"));
     char* const destination = candidate.bytes.data();
-    const auto voxelBytes = vg::imaging::ScalarTypeSize(info.metadata.type);
+    const auto voxelBytes = RawScalarSize(info.metadata.type);
     uint64_t done = 0;
     for (uint32_t frame = 0; frame < info.metadata.depth; ++frame) {
         uint64_t remaining = info.frameBytes;

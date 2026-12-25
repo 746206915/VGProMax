@@ -14,6 +14,7 @@ class QCloseEvent;
 class QStatusBar;
 class QTabWidget;
 class QLabel;
+class QPushButton;
 class QWidget;
 class QThread;
 class ImportWorkflowController;
@@ -48,6 +49,8 @@ private:
     bool canEditVolume() const noexcept;
     bool installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection, QString& error);
     void updateVolumeActions();
+    bool hasLoadedData() const noexcept;
+    void releaseAllData();
     void setPageStatus(QWidget* page, const QString& message);
     void showCurrentPageStatus();
     bool retireDisplayedVolume(QString& error);
@@ -58,6 +61,7 @@ private:
     ReconPanel* reconPanel_ = nullptr;
     QLabel* projectionInfo_ = nullptr;
     QLabel* workspaceStatus_ = nullptr;
+    QPushButton* releaseData_ = nullptr;
     QTabWidget* dataTabs_ = nullptr;
     QHash<QWidget*, QString> pageStatusMessages_;
     vg::ui::ProjectionPreviewPage* projectionPage_ = nullptr;

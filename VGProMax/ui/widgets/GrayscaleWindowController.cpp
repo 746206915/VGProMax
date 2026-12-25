@@ -39,6 +39,11 @@ void GrayscaleWindowController::installProjectionHistogram(const app::AppProject
                            : QStringLiteral("投影专用：原始投影栈分段抽样，范围取自样本"));
 }
 
+void GrayscaleWindowController::clearProjectionHistogram() {
+    projection_ = WindowState{};
+    if (showingProjection()) refreshPanel();
+}
+
 void GrayscaleWindowController::resetMprWindow() {
     mpr_.resetEndpoints();
     applyEndpoints(mpr_);

@@ -41,7 +41,7 @@ bool getExtrema(const Problem &problem, double eta, Extrema &out) {
   out.sMid.resize(problem.ballCount);
   out.wAmp.resize(problem.ballCount);
   out.wMid.resize(problem.ballCount);
-  for (uint32_t ball = 0; ball < problem.ballCount; ++ball) {
+  for (uint32_t ball : problem.initializationBalls) {
     if (!std::isfinite(sMin[ball]) || !std::isfinite(wMin[ball]))
       return false;
     out.sAmp[ball] = (sMax[ball] - sMin[ball]) * 0.5;
@@ -54,7 +54,8 @@ bool getExtrema(const Problem &problem, double eta, Extrema &out) {
 
 bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
                           const CalibCenterSample *samples, size_t sampleCount,
-                          bool requireCompleteFrames, Problem &out,
+                          bool requireCompleteFrames, bool allowUnobservedTargets,
+                          Problem &out,
                           std::string &error, ProblemBuildError *status) {
   out = Problem{};
   error.clear();
@@ -75,6 +76,7 @@ bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
   }
   std::vector<uint32_t> perBall(ballCount, 0),
       perFrame(config.ImageQuantity, 0);
+  std::vector<std::vector<uint32_t>> perBallFrames(ballCount);
   std::unordered_set<uint64_t> identities;
   identities.reserve(sampleCount);
   out.config = config;
@@ -107,17 +109,72 @@ bool buildMeasuredProblem(const CalibConfig &config, uint32_t ballCount,
                            sample.centerXpx, sample.centerYpx});
     ++perBall[sample.ballIndex];
     ++perFrame[sample.frameIndex];
+    perBallFrames[sample.ballIndex].push_back(sample.frameIndex);
     out.angles[sample.frameIndex] =
         orderSign * static_cast<double>(sample.frameIndex) *
         config.AngleExtent * pi / (180.0 * config.ImageQuantity);
   }
-  for (uint32_t count : perBall)
+  for (uint32_t ball = 0; ball < ballCount; ++ball) {
+    const uint32_t count = perBall[ball];
+    if (count == 0 && allowUnobservedTargets)
+      continue;
     if (count < 8) {
       error = "each ball requires at least 8 measured frames";
       if (status)
         *status = ProblemBuildError::NotEnoughSamples;
       return false;
     }
+    out.initializationBalls.push_back(ball);
+  }
+  if (allowUnobservedTargets) {
+    out.initializationBalls.clear();
+    // Partial tracks contribute to the final reprojection fit, but their
+    // truncated arcs can bias the analytic trajectory initializer. Keep the
+    // initializer on tracks covering most of the scan with no large cyclic
+    // gap. The admissible gap is scaled by the observed sampling cadence, so a
+    // regular frame-skipping stride still counts as full coverage while a
+    // genuinely missing chunk of the scan stays rejected.
+    std::vector<uint32_t> observedFrames;
+    observedFrames.reserve(config.ImageQuantity);
+    for (uint32_t frame = 0; frame < config.ImageQuantity; ++frame)
+      if (perFrame[frame] > 0) observedFrames.push_back(frame);
+    double typicalGap = 1.0;
+    if (observedFrames.size() >= 2) {
+      std::vector<double> gaps;
+      gaps.reserve(observedFrames.size());
+      for (size_t index = 1; index < observedFrames.size(); ++index)
+        gaps.push_back(static_cast<double>(observedFrames[index] -
+                                           observedFrames[index - 1]));
+      const auto middle = gaps.begin() + static_cast<std::ptrdiff_t>(gaps.size() / 2);
+      std::nth_element(gaps.begin(), middle, gaps.end());
+      typicalGap = std::max(1.0, *middle);
+    }
+    const uint32_t expectedSamples = static_cast<uint32_t>(
+        std::max(1.0, std::ceil(config.ImageQuantity / typicalGap)));
+    const uint32_t highCoverageMinimum = std::max<uint32_t>(
+        8, static_cast<uint32_t>(std::ceil(expectedSamples * 0.75)));
+    const uint32_t maximumFrameGap = std::max<uint32_t>(
+        {8u, config.ImageQuantity / 20,
+         static_cast<uint32_t>(std::ceil(2.0 * typicalGap))});
+    for (uint32_t ball = 0; ball < ballCount; ++ball) {
+      auto &frames = perBallFrames[ball];
+      if (frames.size() < highCoverageMinimum)
+        continue;
+      std::sort(frames.begin(), frames.end());
+      uint32_t largestGap = frames.front() + config.ImageQuantity - frames.back();
+      for (size_t index = 1; index < frames.size(); ++index)
+        largestGap = std::max(largestGap, frames[index] - frames[index - 1]);
+      if (largestGap <= maximumFrameGap)
+        out.initializationBalls.push_back(ball);
+    }
+    if (out.initializationBalls.size() < 3) {
+      error = "sparse multi-ball calibration requires at least 3 target points "
+              "with high-coverage rotation tracks for initialization";
+      if (status)
+        *status = ProblemBuildError::NotEnoughSamples;
+      return false;
+    }
+  }
   if (requireCompleteFrames) {
     for (uint32_t count : perFrame)
       if (count != 0 && count != ballCount) {
@@ -162,7 +219,7 @@ bool physical(const Problem &problem, const double *p, int mirror) {
 bool buildProblem(const CalibConfig &config, const CalibCenterSample *samples,
                   size_t sampleCount, Problem &out, std::string &error,
                   ProblemBuildError *status) {
-  return buildMeasuredProblem(config, 2, samples, sampleCount, false, out,
+  return buildMeasuredProblem(config, 2, samples, sampleCount, false, false, out,
                               error, status);
 }
 
@@ -178,7 +235,23 @@ bool buildMultiProblem(const CalibConfig &config, uint32_t ballCount,
       *status = ProblemBuildError::InvalidArgument;
     return false;
   }
-  return buildMeasuredProblem(config, ballCount, samples, sampleCount, true,
+  return buildMeasuredProblem(config, ballCount, samples, sampleCount, true, false,
+                              out, error, status);
+}
+
+bool buildMultiProblemSparse(const CalibConfig &config, uint32_t ballCount,
+                             const CalibCenterSample *samples, size_t sampleCount,
+                             Problem &out, std::string &error,
+                             ProblemBuildError *status) {
+  if (status)
+    *status = ProblemBuildError::None;
+  if (ballCount < 3 || ballCount > CALIB_MAX_TARGETS) {
+    error = "sparse multi-ball calibration requires 3 to 32 target points";
+    if (status)
+      *status = ProblemBuildError::InvalidArgument;
+    return false;
+  }
+  return buildMeasuredProblem(config, ballCount, samples, sampleCount, false, true,
                               out, error, status);
 }
 
@@ -387,18 +460,18 @@ bool buildDistanceShape(Problem &problem, const double *distances,
     observations[sample.ball] += 1;
   }
   double averageHeight = 0;
-  for (uint32_t ball = 0; ball < count; ++ball) {
+  for (uint32_t ball : problem.initializationBalls) {
     if (observations[ball] == 0) {
-      error = "each target requires at least one measured frame";
+      error = "each initialization target requires at least one measured frame";
       return false;
     }
     meanHeight[ball] /= observations[ball];
-    averageHeight += meanHeight[ball] / count;
+    averageHeight += meanHeight[ball] / problem.initializationBalls.size();
   }
   Vec3 axis{};
   for (int dimension = 0; dimension < 3; ++dimension) {
     double variance = 0, covariance = 0;
-    for (uint32_t ball = 0; ball < count; ++ball) {
+    for (uint32_t ball : problem.initializationBalls) {
       variance +=
           problem.phantom[ball][dimension] * problem.phantom[ball][dimension];
       covariance +=
@@ -436,6 +509,11 @@ bool buildTwoBallShape(Problem& problem,double distanceMm,std::string& error){
 
 bool estimateInitialGeometry(const Problem &problem, InitialEstimate &out,
                              std::string &error) {
+  if (problem.ballCount != 2 && problem.initializationBalls.size() < 3) {
+    error = "at least 3 high-coverage target trajectories are required for "
+            "multi-ball initialization";
+    return false;
+  }
   constexpr int gridCount = 4001;
   const double span = pi / 6;
   double bestEta = 0, bestSpread = INFINITY;
@@ -445,8 +523,13 @@ bool estimateInitialGeometry(const Problem &problem, InitialEstimate &out,
     Extrema value{};
     if (!getExtrema(problem, eta, value))
       continue;
-    const auto mids = std::minmax_element(value.sMid.begin(), value.sMid.end());
-    const double spread = *mids.second - *mids.first;
+    double minimumMid = INFINITY;
+    double maximumMid = -INFINITY;
+    for (const uint32_t ball : problem.initializationBalls) {
+      minimumMid = std::min(minimumMid, value.sMid[ball]);
+      maximumMid = std::max(maximumMid, value.sMid[ball]);
+    }
+    const double spread = maximumMid - minimumMid;
     if (spread < bestSpread) {
       bestSpread = spread;
       bestEta = eta;
@@ -457,33 +540,39 @@ bool estimateInitialGeometry(const Problem &problem, InitialEstimate &out,
     error = "ball trajectories lack a measurable projected rotation axis";
     return false;
   }
-  const auto amplitudes =
-      std::minmax_element(best.sAmp.begin(), best.sAmp.end());
+  double minimumAmplitude = INFINITY;
+  double maximumAmplitude = -INFINITY;
+  for (const uint32_t ball : problem.initializationBalls) {
+    minimumAmplitude = std::min(minimumAmplitude, best.sAmp[ball]);
+    maximumAmplitude = std::max(maximumAmplitude, best.sAmp[ball]);
+  }
   if (bestSpread >
-      std::max(2.0, 0.08 * (*amplitudes.second - *amplitudes.first))) {
+      std::max(2.0, 0.08 * (maximumAmplitude - minimumAmplitude))) {
     error = "ball trajectories do not share a stable projected rotation axis";
     return false;
   }
   double u0 = 0, wMid = 0, zMean = 0;
-  for (uint32_t ball = 0; ball < problem.ballCount; ++ball) {
-    u0 += best.sMid[ball] / problem.ballCount;
-    wMid += best.wMid[ball] / problem.ballCount;
-    zMean += problem.phantom[ball].z / problem.ballCount;
+  for (const uint32_t ball : problem.initializationBalls) {
+    const double divisor = static_cast<double>(problem.initializationBalls.size());
+    u0 += best.sMid[ball] / divisor;
+    wMid += best.wMid[ball] / divisor;
+    zMean += problem.phantom[ball].z / divisor;
   }
   std::vector<double> dz(problem.ballCount);
   for (uint32_t ball = 0; ball < problem.ballCount; ++ball)
     dz[ball] = problem.phantom[ball].z - zMean;
   ResidualFunction equations = [&](const double *q, double *r) {
     const double sod = q[0], sdd = q[1], w0 = q[2], center = q[3];
-    for (uint32_t ball = 0; ball < problem.ballCount; ++ball) {
+    for (size_t index = 0; index < problem.initializationBalls.size(); ++index) {
+      const uint32_t ball = problem.initializationBalls[index];
       const double h = dz[ball] + center,
                    denom = std::abs(best.wMid[ball] - w0);
       double orbit = denom > 1e-9 ? sod * best.wAmp[ball] / denom : sod * .98;
       orbit = std::clamp(orbit, 1e-3, sod * .98);
       const double k2 = std::max(sod * sod - orbit * orbit, 1e-9),
                    k = std::sqrt(k2);
-      r[ball] = sdd * orbit / k - best.sAmp[ball];
-      r[problem.ballCount + ball] =
+      r[index] = sdd * orbit / k - best.sAmp[ball];
+      r[problem.initializationBalls.size() + index] =
           sdd * h * orbit / k2 - (h >= 0 ? 1 : -1) * best.wAmp[ball];
     }
   };
@@ -495,7 +584,8 @@ bool estimateInitialGeometry(const Problem &problem, InitialEstimate &out,
         LmOptions options;
         options.maxIterations = 300;
         const auto report = levenbergMarquardt(
-            equations, static_cast<int>(problem.ballCount) * 2, 4, q, options);
+            equations, static_cast<int>(problem.initializationBalls.size()) * 2,
+            4, q, options);
         if (report.cost < bestCost && q[0] > 0 && q[1] > q[0]) {
           bestCost = report.cost;
           std::copy(q, q + 4, bestParameters);

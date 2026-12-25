@@ -26,6 +26,7 @@
 #include <QFileDialog>
 #include <QDir>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QStackedWidget>
 #include <QThread>
 #include <QTimer>
@@ -70,6 +71,7 @@ MainWindow::MainWindow() {
         shell, panels.calibPage, panels.pageNavigation, &vulkanInstance_, ReconParam{}.deviceId, footer);
     projectionInfo_ = shell.projectionInfo;
     workspaceStatus_ = shell.workspaceStatus;
+    releaseData_ = shell.releaseData;
     dataTabs_ = workspace.dataTabs;
     projectionPage_ = workspace.projectionPage;
     reconPanel_ = panels.reconPanel;
@@ -94,7 +96,8 @@ MainWindow::MainWindow() {
         [this] {
             const QString volumeDirectory = volumeDisplay_->sourceDirectory();
             return volumeDirectory.isEmpty() ? projectionPage_->sourceDirectory() : volumeDirectory;
-        });
+        },
+        std::bind_front(&VolumeDisplayController::volumeScalarType, volumeDisplay_.get()));
     connect(panels.mpr.saveVolume, &QPushButton::clicked, this,
             [this, button = panels.mpr.saveVolume, action = panels.mpr.saveVolumeAction,
              saveProgress = panels.mpr.saveVolumeProgress] {
@@ -185,6 +188,8 @@ MainWindow::MainWindow() {
         *this, shell, workspace, panels, *importController_, std::bind_front(&MainWindow::canBeginImport, this));
 
     connectImportWorkflow(footer);
+    if (releaseData_)
+        connect(releaseData_, &QPushButton::clicked, this, &MainWindow::releaseAllData);
     updateVolumeActions();
     footer.clearMessage();
     connect(panels.calibPage, &CalibPage::statusMessage, this,
@@ -294,6 +299,52 @@ void MainWindow::updateVolumeActions() {
     reconPanel_->setEnabled(!closing_ && !closeAfterVolumeSave_ && !volumeSaveThread_ &&
                            !importController_->hasDialog() && !importController_->isActive());
     mprWorkspace_->setEditingAllowed(canEditVolume());
+    if (releaseData_) {
+        const bool loaded = hasLoadedData();
+        releaseData_->setEnabled(canImport && loaded);
+        releaseData_->setToolTip(loaded
+            ? QStringLiteral("释放当前已加载的体数据和投影数据")
+            : QStringLiteral("当前没有已加载的数据"));
+    }
+}
+
+bool MainWindow::hasLoadedData() const noexcept {
+    const bool volume = volumeDisplay_ &&
+        (volumeDisplay_->hasHostVolume() || volumeDisplay_->hasVolumeLease());
+    return volume || projectionOwner_ != nullptr;
+}
+
+void MainWindow::releaseAllData() {
+    if (!canBeginImport()) {
+        statusBar()->showMessage(QStringLiteral("请等待当前导入、重建或体数据保存结束后再释放数据。"), 6000);
+        return;
+    }
+    if (!hasLoadedData()) {
+        statusBar()->showMessage(QStringLiteral("当前没有已加载的数据。"), 5000);
+        return;
+    }
+    const bool hadVolume = volumeDisplay_ &&
+        (volumeDisplay_->hasHostVolume() || volumeDisplay_->hasVolumeLease());
+    if (hadVolume) {
+        QString error;
+        if (!volumeDisplay_->retire(*mprWorkspace_, error)) {
+            QMessageBox::warning(this, QStringLiteral("释放数据失败"),
+                error.isEmpty() ? QStringLiteral("无法释放体数据。") : error);
+            updateVolumeActions();
+            return;
+        }
+    }
+    if (projectionOwner_) {
+        // Detach every borrower before dropping the owning projection.
+        if (reconstruction_) reconstruction_->setProjection(nullptr);
+        if (calibration_) calibration_->setProjection(nullptr);
+        if (projectionPage_) projectionPage_->releaseProjection();
+        if (grayWindow_) grayWindow_->clearProjectionHistogram();
+        projectionOwner_.reset();
+        setProjectionIndicator(false);
+    }
+    updateVolumeActions();
+    statusBar()->showMessage(QStringLiteral("已释放已加载的体数据和投影数据。"), 5000);
 }
 
 bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectionInput::Owner projection,
@@ -315,6 +366,7 @@ bool MainWindow::installImportedData(RawVolumeData volume, vg::app::AppProjectio
             calibration_->setProjection(previous);
             reconstruction_->setProjection(previous);
             if (previous) grayWindow_->installProjectionHistogram(*previous);
+            else grayWindow_->clearProjectionHistogram();
             throw;
         }
         // Old borrowers have detached or joined before this replaces the

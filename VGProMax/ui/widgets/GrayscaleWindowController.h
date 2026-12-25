@@ -28,6 +28,7 @@ public:
 
     void installMprHistogram(gray_sampling::Histogram histogram, QString scope);
     void installProjectionHistogram(const app::AppProjectionInput& projection);
+    void clearProjectionHistogram();
     void resetMprWindow();
     std::array<double, 2> mprWindowEndpoints() const noexcept;
     void setMprWindowEndpoints(std::array<double, 2> endpoints);

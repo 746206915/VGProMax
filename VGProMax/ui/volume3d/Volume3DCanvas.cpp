@@ -51,6 +51,12 @@ constexpr double touchpadPixelsPerNotch = 80.0;
 constexpr double minVolume3DZoom = 1.0;
 constexpr double maxVolume3DZoom = 32.0;
 
+// Start slightly oblique so the volume and its wireframe read as 3D instead of
+// a flat head-on orthographic rectangle (a face-on box projects to a 2D square).
+interaction::detail::Rotation defaultVolumeViewRotation() {
+    return interaction::detail::Rotation::fromEulerDegrees({-18.0, 28.0, 0.0});
+}
+
 double wheelNotches(const QWheelEvent& event) {
     if (!event.pixelDelta().isNull())
         return event.pixelDelta().y() / touchpadPixelsPerNotch;
@@ -656,10 +662,12 @@ private:
     void recordUpload(VkCommandBuffer commandBuffer, const VkExtent3D& extent);
     void syncVolume(VkCommandBuffer commandBuffer);
     void drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area);
-    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
+    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera, const Camera& boxCamera,
                  const std::optional<roi::VolumePose>& pose, float width, float height);
     void drawSlicePlanes(VkCommandBuffer commandBuffer, const Camera& camera,
                          const std::array<Volume3DCanvas::SlicePlane, 3>& planes, float width, float height);
+    void drawVolumeBorder(VkCommandBuffer commandBuffer, const Camera& camera, const Camera& boxCamera,
+                          float width, float height);
     bool releaseVolumeAfterIdle();
     void destroyStaging();
     void destroyTexture();
@@ -1664,10 +1672,6 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     const auto status = functions_->vkFlushMappedMemoryRanges(device_, 1, &range);
     functions_->vkUnmapMemory(device_, renderMemory_);
     if (status != VK_SUCCESS) return;
-    volumeFrame_.camera.volumeInfo = {static_cast<std::uint32_t>(volume.sizeX),
-        static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ), 0u};
-    volumeFrame_.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
-        static_cast<std::uint32_t>(renderAddress_ >> 32)};
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1676,6 +1680,10 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     barrier.size = bufferBytes;
     functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    volumeFrame_.camera.volumeInfo = {static_cast<std::uint32_t>(volume.sizeX),
+        static_cast<std::uint32_t>(volume.sizeY), static_cast<std::uint32_t>(volume.sizeZ), 0u};
+    volumeFrame_.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
+        static_cast<std::uint32_t>(renderAddress_ >> 32)};
     volumeFrame_.camera.window = {0.0f, 1.0f, 0.0f, 0.0f};
     textureReady_ = true;
 }
@@ -1690,6 +1698,9 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     Camera fitted = original;
     if (display.pose && !applyDisplayPose(fitted, volumeFrame_, *display.pose))
         return;
+    // The wireframe/ROI box is fixed in world space; keep its unrotated basis
+    // so interaction rotation changes only the projection, not the box itself.
+    const Camera boxCamera = fitted;
     applyInteractionRotation(fitted, interactionState.rotation);
     fitted.projection[0] = std::max(projectedHalfSpan(fitted, 0),
                                     projectedHalfSpan(fitted, 1) * aspect) * 1.1f;
@@ -1720,6 +1731,19 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     fitted.projection[0] = static_cast<float>(fitted.projection[0] / interactionState.zoom);
     fitted.projection[1] = static_cast<float>(fitted.projection[1] / interactionState.zoom);
 
+    // Manual low/high window on top of the volume's native display domain. For
+    // CUDA Float32 volumes the base domain is the raw intensity range; otherwise
+    // values are already normalized to [0, 1], so the base is the unit range.
+    if (display.transferWindow) {
+        const auto& base = volumeFrame_.camera.window;
+        const float baseLow = base[2] != 0.0f ? base[0] : 0.0f;
+        const float baseSpan = base[2] != 0.0f ? base[1] : 1.0f;
+        const float low = std::clamp((*display.transferWindow)[0], 0.0f, 1.0f);
+        const float high = std::clamp((*display.transferWindow)[1], low, 1.0f);
+        const float span = std::max(high - low, 1e-4f);
+        fitted.window = {baseLow + low * baseSpan, span * baseSpan, 1.0f, 0.0f};
+    }
+
     VkViewport viewport{0.0f, 0.0f, width, height, 0.0f, 1.0f};
     functions_->vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
     functions_->vkCmdSetScissor(commandBuffer, 0, 1, &area);
@@ -1728,8 +1752,33 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     }
-    drawSlicePlanes(commandBuffer, fitted, display.slicePlanes, width, height);
-    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, roiPose, width, height);
+    if (display.showVolumeBorder) drawVolumeBorder(commandBuffer, fitted, boxCamera, width, height);
+    if (display.showSlicePlanes) drawSlicePlanes(commandBuffer, fitted, display.slicePlanes, width, height);
+    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, boxCamera, roiPose, width, height);
+}
+
+void Volume3DCanvasRenderer::drawVolumeBorder(VkCommandBuffer commandBuffer, const Camera& camera,
+                                              const Camera& boxCamera, float width, float height) {
+    // Wireframe of the whole volume: the camera axes already carry the half
+    // extent in w, so this box follows the data bounds under any rotation.
+    const auto halfAxis = [](const std::array<float, 4>& axis) {
+        return roi::Vec3{axis[0], axis[1], axis[2]} * axis[3];
+    };
+    const auto corners = roi::boxCorners({halfAxis(boxCamera.axisX), halfAxis(boxCamera.axisY),
+                                          halfAxis(boxCamera.axisZ)});
+    const auto pixel = [&](roi::Vec3 offset) -> roi::Vec2 {
+        const double x = roi::Dot(offset, {camera.axisX[0], camera.axisX[1], camera.axisX[2]});
+        const double y = roi::Dot(offset, {camera.axisY[0], camera.axisY[1], camera.axisY[2]});
+        return {0.5 * width * (1.0 + (x + camera.center[0]) / camera.projection[0]),
+                0.5 * height * (1.0 - (y + camera.center[1]) / camera.projection[1])};
+    };
+    const roi::ClipRect clip{0.0f, 0.0f, width, height};
+    std::array<roi::Segment, roi::BoxEdges.size()> segments;
+    std::size_t count = 0;
+    for (const auto& [first, second] : roi::BoxEdges)
+        if (const auto segment = roi::screenSegment(pixel(corners[first]), pixel(corners[second]), clip))
+            segments[count++] = *segment;
+    roiLines_.draw(*functions_, commandBuffer, width, height, clip, std::span(segments).first(count));
 }
 
 void Volume3DCanvasRenderer::drawSlicePlanes(VkCommandBuffer commandBuffer, const Camera& camera,
@@ -1812,17 +1861,20 @@ void Volume3DCanvasRenderer::drawSlicePlanes(VkCommandBuffer commandBuffer, cons
 }
 
 void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
-                                     const std::optional<roi::VolumePose>& pose, float width, float height) {
+                                     const Camera& boxCamera, const std::optional<roi::VolumePose>& pose,
+                                     float width, float height) {
     const auto halfAxis = [&](std::size_t index, const std::array<float, 4>& axis) {
         const double halfLength = pose && pose->halfLengthsMm
             ? (*pose->halfLengthsMm)[index] / volumeFrame_.unitMm : axis[3];
         return roi::Vec3{axis[0], axis[1], axis[2]} * halfLength;
     };
-    const auto corners = roi::boxCorners({halfAxis(0, camera.axisX), halfAxis(1, camera.axisY),
-                                          halfAxis(2, camera.axisZ)});
+    const auto corners = roi::boxCorners({halfAxis(0, boxCamera.axisX), halfAxis(1, boxCamera.axisY),
+                                          halfAxis(2, boxCamera.axisZ)});
     const auto pixel = [&](roi::Vec3 offset) -> roi::Vec2 {
-        return {0.5 * width * (1.0 + (offset.x + camera.center[0]) / camera.projection[0]),
-                0.5 * height * (1.0 - (offset.y + camera.center[1]) / camera.projection[1])};
+        const double x = roi::Dot(offset, {camera.axisX[0], camera.axisX[1], camera.axisX[2]});
+        const double y = roi::Dot(offset, {camera.axisY[0], camera.axisY[1], camera.axisY[2]});
+        return {0.5 * width * (1.0 + (x + camera.center[0]) / camera.projection[0]),
+                0.5 * height * (1.0 - (y + camera.center[1]) / camera.projection[1])};
     };
     const roi::ClipRect clip{0.0f, 0.0f, width, height};
     std::array<roi::Segment, roi::BoxEdges.size()> segments;
@@ -1950,6 +2002,7 @@ vg::mpr::VolumeView Volume3DSnapshot::view() const & noexcept {
 
 Volume3DCanvas::Volume3DCanvas(QVulkanInstance* instance, QColor background)
     : background_(background.isValid() ? std::move(background) : QColor(18, 18, 18)) {
+    interactionRotation_ = defaultVolumeViewRotation();
     setVulkanInstance(instance);
     setMinimumSize(QSize(180, 140));
 }
@@ -2051,6 +2104,38 @@ void Volume3DCanvas::setSlicePlanes(const std::array<SlicePlane, 3>& planes) {
     {
         QMutexLocker locker(&volumeMutex_);
         display_.slicePlanes = planes;
+    }
+    queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setShowSlicePlanes(bool show) {
+    {
+        QMutexLocker locker(&volumeMutex_);
+        display_.showSlicePlanes = show;
+    }
+    queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setShowVolumeBorder(bool show) {
+    {
+        QMutexLocker locker(&volumeMutex_);
+        display_.showVolumeBorder = show;
+    }
+    queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::setTransferWindow(float lowNormalized, float highNormalized) {
+    if (!(std::isfinite(lowNormalized) && std::isfinite(highNormalized)))
+        return;
+    if (lowNormalized > highNormalized)
+        std::swap(lowNormalized, highNormalized);
+    lowNormalized = std::clamp(lowNormalized, 0.0f, 1.0f);
+    highNormalized = std::clamp(highNormalized, lowNormalized, 1.0f);
+    if (highNormalized - lowNormalized < 1e-4f)
+        highNormalized = std::min(1.0f, lowNormalized + 1e-4f);
+    {
+        QMutexLocker locker(&volumeMutex_);
+        display_.transferWindow = std::array<float, 2>{lowNormalized, highNormalized};
     }
     queueCanvasUpdate(this);
 }
@@ -2208,7 +2293,7 @@ Volume3DCanvas::InteractionState Volume3DCanvas::interactionState() const {
 
 void Volume3DCanvas::resetInteractionLocked() noexcept {
     QMutexLocker locker(&volumeMutex_);
-    interactionRotation_ = {};
+    interactionRotation_ = defaultVolumeViewRotation();
     interactionZoom_ = minVolume3DZoom;
 }
 
@@ -2323,7 +2408,7 @@ Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(vg::app::Cuda
         if (status == DeviceVolumeStatus::Installed) {
             volume_.device = std::move(candidate);
             volume_.revision = revision;
-            interactionRotation_ = {};
+            interactionRotation_ = defaultVolumeViewRotation();
             interactionZoom_ = minVolume3DZoom;
         }
         volumeChangeInProgress_ = false;
@@ -2374,7 +2459,7 @@ bool Volume3DCanvas::storeVolume(const vg::mpr::VolumeView& volume, const QByteA
         retired = std::exchange(volume_.device, DeviceState{});
         volume_.snapshot = std::move(replacement);
         display_ = {};
-        interactionRotation_ = {};
+        interactionRotation_ = defaultVolumeViewRotation();
         interactionZoom_ = minVolume3DZoom;
         ++volume_.revision;
     }
@@ -2402,7 +2487,7 @@ bool Volume3DCanvas::retireVolume() {
             volume_.snapshot = {};
             oldSource = std::exchange(volume_.device, DeviceState{});
             display_ = {};
-            interactionRotation_ = {};
+            interactionRotation_ = defaultVolumeViewRotation();
             interactionZoom_ = minVolume3DZoom;
             ++volume_.revision;
         }
@@ -2428,7 +2513,7 @@ void Volume3DCanvas::clearVolume() {
             return;
         volume_.snapshot = {};
         retired = std::exchange(volume_.device, DeviceState{});
-        interactionRotation_ = {};
+        interactionRotation_ = defaultVolumeViewRotation();
         interactionZoom_ = minVolume3DZoom;
         ++volume_.revision;
     }

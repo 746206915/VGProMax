@@ -28,7 +28,7 @@ void installMainWindowModules(QMainWindow& window, const MainWindowShellBundle& 
     workspaceLayout->addWidget(workspace.splitter);
     window.setCentralWidget(shell.central);
 
-    QWidget::setTabOrder({shell.loadData, workspace.dataTabs, workspace.mpr.layouts,
+    QWidget::setTabOrder({shell.loadData, shell.releaseData, workspace.dataTabs, workspace.mpr.layouts,
                           workspace.mpr.reset, workspace.mpr.showReconstructionRoi, &workspace.projectionPage->frameEditor(),
                           panels.pageButtons[0], panels.pageButtons[1], panels.pageButtons[2],
                           panels.grayPanel->findChild<QWidget*>(QStringLiteral("grayMinSlider")),

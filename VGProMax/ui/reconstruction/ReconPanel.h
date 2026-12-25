@@ -18,6 +18,7 @@ class QProgressBar;
 class QStackedWidget;
 class QPushButton;
 class QComboBox;
+class QGridLayout;
 
 class ReconPanel final : public QWidget {
     Q_OBJECT
@@ -102,6 +103,10 @@ public:
     void setBackendSelection(BackendSelection selection);
     void setDebugBackendOverride(bool enabled);
     void setRunning(bool running);
+    // Install an externally owned widget into the footer's right-hand action
+    // slot. It shares that spot with cancelButton(): the action widget is shown
+    // when no reconstruction is running, the cancel button while it runs.
+    void setFooterActionWidget(QWidget* widget);
     void setStatusText(const QString& text);
     void setProgress(int percent, const QString& text = QString());
     void resetProgress();
@@ -148,6 +153,7 @@ private:
     QString parametersError(const ParameterValues& values) const;
     void updateBackendPolicy();
     void updateBackendObservation();
+    void updateFooterState();
     void openParameters();
     void publishParameters();
     void handleStartClicked();
@@ -163,6 +169,8 @@ private:
     QLabel* error_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QStackedWidget* startAction_ = nullptr;
+    QGridLayout* footerActions_ = nullptr;
+    QWidget* footerAction_ = nullptr;
     QPushButton* parametersButton_ = nullptr;
     QPushButton* importParametersButton_ = nullptr;
     QPushButton* exportParametersButton_ = nullptr;

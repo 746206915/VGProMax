@@ -109,6 +109,7 @@
     <ClInclude Include="recon\ReconPoseGeometry.h" />
     <ClInclude Include="ui\import\FileDropRouter.h" />
     <ClInclude Include="ui\widgets\FluentControlsStyle.h" />
+    <ClInclude Include="ui\widgets\RangeSlider.h" />
     <ClInclude Include="ui\widgets\GrayscaleWindowController.h" />
     <ClInclude Include="ui\widgets\GrayscaleWindowPanel.h" />
     <ClInclude Include="ui\widgets\ManualGraySampling.h" />
@@ -229,4 +230,3 @@
     <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(VGProMaxProjectRoot)scripts\Deploy-QtRelease.ps1&quot; -QtToolsPath &quot;$(QtToolsPath)/.&quot; -TargetPath &quot;$(TargetPath)&quot; -TargetDir &quot;$(TargetDir).&quot; -VCRedistRoot &quot;$(VCToolsRedistInstallDir)/.&quot; -PlatformToolset &quot;$(PlatformToolset)&quot; -QtPresentRuntime &quot;$(VGProMaxQtPresentRuntime)&quot;" />
   </Target>
 </Project>
-

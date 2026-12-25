@@ -95,13 +95,15 @@ public:
     using CurrentGeometry = std::function<std::optional<app::VolumeGeometry>()>;
     using CanEdit = std::function<bool()>;
     using DefaultSaveDirectory = std::function<QString()>;
+    using VolumeScalarType = std::function<vg::imaging::ScalarType()>;
 
     MprWorkspaceController(QWidget& window, QStatusBar& footer, QTabWidget& tabs,
                            MprWorkspaceViewWidgets views, MprWorkspaceInputWidgets inputs,
                            const app::AppSliceSession& sliceSession, ReconPanel& reconPanel,
                            Volume3DCanvas* volume3DCanvas, GrayscaleWindowController& grayWindow,
                            CurrentGeometry currentGeometry, CanEdit canEdit,
-                           DefaultSaveDirectory defaultSaveDirectory = {});
+                           DefaultSaveDirectory defaultSaveDirectory = {},
+                           VolumeScalarType volumeScalarType = {});
     ~MprWorkspaceController() override;
 
     static BodyRotation outputGridRotation(const ReconParam& parameters);
@@ -223,6 +225,7 @@ private:
     CurrentGeometry currentGeometry_;
     CanEdit canEdit_;
     DefaultSaveDirectory defaultSaveDirectory_;
+    VolumeScalarType volumeScalarType_;
 
     ViewState view_;
     ViewState crosshairView_;
