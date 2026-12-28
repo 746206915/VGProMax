@@ -30,6 +30,7 @@ struct MprWorkspaceViewWidgets {
     QWidget* page = nullptr;
     QSplitter* top = nullptr;
     QSplitter* bottom = nullptr;
+    std::array<QWidget*, 3> viewFrames{};
     std::array<MprCanvas*, 3> canvases{};
     std::array<ParameterComboBox*, 3> slabModes{};
     std::array<ParameterSpinBox*, 3> slabPixels{};
@@ -37,6 +38,8 @@ struct MprWorkspaceViewWidgets {
     std::array<QToolButton*, 3> saveWindowed{};
     std::array<QToolButton*, 3> crosshairToggles{};
     QComboBox* layouts = nullptr;
+    QComboBox* primaryView = nullptr;
+    QLabel* primaryViewLabel = nullptr;
     QToolButton* reset = nullptr;
     QCheckBox* showReconstructionRoi = nullptr;
 };

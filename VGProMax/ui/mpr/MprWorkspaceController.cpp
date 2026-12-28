@@ -128,6 +128,10 @@ MprWorkspaceController::MprWorkspaceController(QWidget& window, QStatusBar& foot
     connect(&tabs_, &QTabWidget::currentChanged, this, &MprWorkspaceController::tabChanged);
     tabs_.setCurrentIndex(0);
     connect(views_.layouts, &QComboBox::currentIndexChanged, this, &MprWorkspaceController::changeLayout);
+    connect(views_.primaryView, &QComboBox::currentIndexChanged, this, [this] {
+        changeLayout(views_.layouts->currentIndex());
+    });
+    changeLayout(views_.layouts->currentIndex());
     connect(views_.showReconstructionRoi, &QCheckBox::toggled, this, &MprWorkspaceController::roiToggled);
     connect(views_.reset, &QToolButton::clicked, this, &MprWorkspaceController::resetViews);
     connect(&reconPanel_, &ReconPanel::parametersChanged, this, &MprWorkspaceController::syncBodyRoiGrid);
@@ -384,10 +388,34 @@ void MprWorkspaceController::tabChanged() {
 }
 
 void MprWorkspaceController::changeLayout(int index) {
+    if (index < 0 || index > 3) index = 0;
+    const bool compactLayout = index >= 2;
+    views_.primaryView->setVisible(compactLayout);
+    views_.primaryViewLabel->setVisible(compactLayout);
+
+    if (compactLayout) {
+        const int primary = std::clamp(views_.primaryView->currentIndex(), 0, 2);
+        const int secondary = (primary + 1) % 3;
+        for (auto* frame : views_.viewFrames) frame->hide();
+        views_.top->insertWidget(0, views_.viewFrames[static_cast<std::size_t>(primary)]);
+        if (index == 2)
+            views_.top->insertWidget(1, views_.viewFrames[static_cast<std::size_t>(secondary)]);
+        views_.viewFrames[static_cast<std::size_t>(primary)]->show();
+        if (index == 2)
+            views_.viewFrames[static_cast<std::size_t>(secondary)]->show();
+        views_.top->show();
+        views_.bottom->hide();
+        return;
+    }
+
+    views_.top->insertWidget(0, views_.viewFrames[0]);
+    views_.top->insertWidget(1, views_.viewFrames[1]);
+    views_.bottom->insertWidget(0, views_.viewFrames[2]);
+    for (auto* frame : views_.viewFrames) frame->show();
     views_.top->setVisible(true);
     views_.bottom->setVisible(index <= 1);
     views_.top->widget(0)->setVisible(true);
-    views_.top->widget(1)->setVisible(index <= 2);
+    views_.top->widget(1)->setVisible(true);
     views_.bottom->widget(0)->setVisible(index <= 1);
     views_.bottom->widget(1)->setVisible(index == 0);
 }

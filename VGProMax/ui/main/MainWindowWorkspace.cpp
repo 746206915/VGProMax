@@ -223,12 +223,15 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     result.mpr.bottom = new QSplitter(Qt::Horizontal);
     result.mpr.top->setHandleWidth(1);
     result.mpr.bottom->setHandleWidth(1);
-    result.mpr.top->addWidget(makeMprView(QStringLiteral("XY 切面"), mprPlaneColor(Plane::XY),
-                                      instance, result.mpr.canvases[0], result.mpr, 0, QStringLiteral("XY")));
-    result.mpr.top->addWidget(makeMprView(QStringLiteral("XZ 切面"), mprPlaneColor(Plane::XZ),
-                                      instance, result.mpr.canvases[1], result.mpr, 1, QStringLiteral("XZ")));
-    result.mpr.bottom->addWidget(makeMprView(QStringLiteral("YZ 切面"), mprPlaneColor(Plane::YZ),
-                                         instance, result.mpr.canvases[2], result.mpr, 2, QStringLiteral("YZ")));
+    result.mpr.viewFrames[0] = makeMprView(QStringLiteral("XY 切面"), mprPlaneColor(Plane::XY),
+                                           instance, result.mpr.canvases[0], result.mpr, 0, QStringLiteral("XY"));
+    result.mpr.viewFrames[1] = makeMprView(QStringLiteral("XZ 切面"), mprPlaneColor(Plane::XZ),
+                                           instance, result.mpr.canvases[1], result.mpr, 1, QStringLiteral("XZ"));
+    result.mpr.viewFrames[2] = makeMprView(QStringLiteral("YZ 切面"), mprPlaneColor(Plane::YZ),
+                                           instance, result.mpr.canvases[2], result.mpr, 2, QStringLiteral("YZ"));
+    result.mpr.top->addWidget(result.mpr.viewFrames[0]);
+    result.mpr.top->addWidget(result.mpr.viewFrames[1]);
+    result.mpr.bottom->addWidget(result.mpr.viewFrames[2]);
     result.mpr.canvases[0]->setDisplayPlane(MprCanvas::DisplayPlane::XY);
     result.mpr.canvases[1]->setDisplayPlane(MprCanvas::DisplayPlane::XZ);
     result.mpr.canvases[2]->setDisplayPlane(MprCanvas::DisplayPlane::YZ);
@@ -257,6 +260,16 @@ MainWindowWorkspaceBundle makeMainWindowWorkspace(const MainWindowShellBundle& s
     layoutLabel->setBuddy(result.mpr.layouts);
     volumeCommandRow->addWidget(layoutLabel);
     volumeCommandRow->addWidget(result.mpr.layouts);
+    result.mpr.primaryView = new vg::ui::ParameterComboBox;
+    result.mpr.primaryView->setObjectName(QStringLiteral("workspacePrimaryView"));
+    result.mpr.primaryView->setAccessibleName(QStringLiteral("主视图"));
+    result.mpr.primaryView->setToolTip(QStringLiteral("单视图显示所选切面；双视图将所选切面放在左侧，并显示下一个切面"));
+    result.mpr.primaryView->addItems({QStringLiteral("XY 切面"), QStringLiteral("XZ 切面"),
+                                      QStringLiteral("YZ 切面")});
+    result.mpr.primaryViewLabel = fluentRole(new QLabel(QStringLiteral("主视图")), "caption");
+    result.mpr.primaryViewLabel->setBuddy(result.mpr.primaryView);
+    volumeCommandRow->addWidget(result.mpr.primaryViewLabel);
+    volumeCommandRow->addWidget(result.mpr.primaryView);
     result.mpr.reset = fluentRole(new QToolButton, "nav");
     result.mpr.reset->setObjectName(QStringLiteral("resetMprViews"));
     fluent_detail::setLineIcon(*result.mpr.reset, QStringLiteral("sync-alt"));
