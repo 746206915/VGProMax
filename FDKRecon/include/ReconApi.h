@@ -52,12 +52,25 @@ struct ReconParam
 
 enum ReconFilterType {
     RECON_FILTER_RAMP = 0,
-    RECON_FILTER_HANN_RAM_LAK = 1
+    RECON_FILTER_HANN_RAM_LAK = 1,
+    // Hann Ram-Lak with the additional ideal-detector / source-to-axis scale.
+    RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE = 2,
+    // Backward-compatible alias for SSSSS_SCALE. Grid phase alignment is automatic.
+    RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE = 3,
+    // Cosine-windowed Ram-Lak with the SSSSS ideal-detector / source-to-axis scale.
+    RECON_FILTER_COSINE_SSSSS_SCALE = 4,
+    // Hamming-windowed Ram-Lak with the SSSSS ideal-detector / source-to-axis scale.
+    RECON_FILTER_HAMMING_SSSSS_SCALE = 5
 };
 
 typedef struct ReconOptions {
     int32_t enableParkerWeighting;
     ReconFilterType filterType;
+    // Normalized Nyquist cutoff in (0, 1]; 0 means default (1.0 = full Nyquist).
+    float filterCutoff;
+    // Detector vertical (v-axis) 3-tap anti-aliasing side weight w in [0, 0.25],
+    // applying kernel [w, 1 - 2*w, w] after filtering. 0 disables vertical smoothing.
+    float verticalSmoothing;
 } ReconOptions;
 
 #if defined(_WIN32)

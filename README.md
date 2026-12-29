@@ -123,7 +123,7 @@ Qt 6.12.1 `QVulkanWindow` 呈现同步补丁保存在 `scripts/patches/qtbase-6.
 
 调用工程可引用 `FDKRecon/FDKRecon.vcxproj`，并将 `FDKRecon/include` 加入头文件搜索路径。项目引用负责构建依赖和导入库链接，调用方包含 `ReconApi.h` 即可使用 `Recon_*` 接口。调用方不要定义 `FDKRECON_EXPORTS`，该宏仅供 DLL 本身导出接口使用。部署时将对应配置的 `FDKRecon.dll` 放到调用程序所在目录。
 
-FDK 短扫 Parker 冗余加权通过 `ReconOptions::enableParkerWeighting` 显式启用，默认关闭；参数页提供对应复选框。启用时按实际扇角计算逐帧、逐探测器列权重，要求扫描范围至少为 `180° + 2 × 最大扇角`，不足时创建重建句柄失败并返回原因。完整 360° 扫描不加权。滤波实现位于 `FDKRecon/core/filter`，外部通过 `ReconOptions::filterType` 和 `ReconFilterType` 枚举选择；当前支持 VG 内置 RTK/Kak-Slaney Ramp（默认）与 Hann Ram-Lak。Hann Ram-Lak 在 Ramp 频响上乘 Hann 窗，单位和 VG 内置 ramp 一致，CPU/CUDA/Vulkan 共用同一滤波器系数。两边反投影几何权重和整体尺度不同，即使滤波频响匹配，最终绝对值也可能相差；应通过同一体模验证，不能视为整卷数值等价。
+FDK 短扫 Parker 冗余加权通过 `ReconOptions::enableParkerWeighting` 显式启用，默认关闭；参数页提供对应复选框。启用时按实际扇角计算逐帧、逐探测器列权重，要求扫描范围至少为 `180° + 2 × 最大扇角`，不足时创建重建句柄失败并返回原因。完整 360° 扫描不加权。滤波实现位于 `FDKRecon/core/filter`，外部通过 `ReconOptions::filterType` 和 `ReconFilterType` 枚举选择；支持 VG 内置 RTK/Kak-Slaney Ramp（默认）、Hann Ram-Lak，以及 `RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE=2`。Hann Ram-Lak 在 Ramp 频响上乘 Hann 窗，单位和 VG 内置 ramp 一致；type 2 在该频响上乘 `idealDistance / axisDistance`。理想滤波网格的探测器中心采样相位由几何层自动对齐，覆盖下边界向外取整以保留 VG 投影四角。历史值 `RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE=3` 仍由 API 接受，并按 type 2 处理，参数页面会映射到 type 2。CPU、CUDA 和 Vulkan 共用滤波器系数及边界语义。
 
 独立切片 DLL 的接入方式见 [VolumeSlice 调用指南](VolumeSlice/README.md)。
 

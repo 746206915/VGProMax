@@ -339,8 +339,14 @@ private:
                 referenceImage = vg::mpr_display::followImageZoomAndPan(
                     referenceImage, centeredRaster, image, zoom);
             }
-            const bool inspection = window_->wheelZoomEnabled_ && (zoom > 1.0 ||
-                image.width >= displayTextureSize.width() || image.height >= displayTextureSize.height());
+            // Enter nearest-neighbor pixel inspection only once the displayed slice
+            // reaches at least 1:1 (one screen pixel per slice pixel on both axes).
+            // Keeping mipmapped linear sampling while minifying (< 1:1) avoids
+            // point-sampling Moire and noise amplification on fine periodic features.
+            const bool atOrAboveNative =
+                image.width + 1e-6 >= displayTextureSize.width() &&
+                image.height + 1e-6 >= displayTextureSize.height();
+            const bool inspection = window_->wheelZoomEnabled_ && atOrAboveNative;
             window_->inputViewport_ = {size, fitted, maxZoom, referenceImage, std::nullopt, fixedReferenceFrame};
             push.endpointWindow = window_->endpointWindow_;
             const bool tinyFloatWindow = push.endpointWindow[3] != 0 && textureFormat_ == VK_FORMAT_R32_SFLOAT;
@@ -655,18 +661,47 @@ private:
     }
 
     bool createTexture(QSize size, VkFormat format) {
+        auto* instanceFunctions = window_->vulkanInstance()->functions();
+        VkFormatProperties formatProperties{};
+        instanceFunctions->vkGetPhysicalDeviceFormatProperties(window_->physicalDevice(), format, &formatProperties);
+        const VkFormatFeatureFlags optimalFeatures = formatProperties.optimalTilingFeatures;
+        const bool supportsLinear = (optimalFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        const bool supportsMipBlit = supportsLinear &&
+            (optimalFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0 &&
+            (optimalFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+
+        uint32_t mipLevels = 1;
+        VkImageUsageFlags imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (supportsMipBlit) {
+            uint32_t desiredMips = 1;
+            for (uint32_t dim = static_cast<uint32_t>(std::max(size.width(), size.height())); dim > 1; dim >>= 1)
+                ++desiredMips;
+            if (desiredMips > 1) {
+                VkImageFormatProperties mipImageProperties{};
+                const VkImageUsageFlags mipUsage = imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                if (instanceFunctions->vkGetPhysicalDeviceImageFormatProperties(
+                        window_->physicalDevice(), format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                        mipUsage, 0, &mipImageProperties) == VK_SUCCESS &&
+                    static_cast<uint32_t>(size.width()) <= mipImageProperties.maxExtent.width &&
+                    static_cast<uint32_t>(size.height()) <= mipImageProperties.maxExtent.height) {
+                    mipLevels = std::min(desiredMips, mipImageProperties.maxMipLevels);
+                    if (mipLevels > 1)
+                        imageUsage = mipUsage;
+                }
+            }
+        }
+
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = format;
         imageInfo.extent = {static_cast<uint32_t>(size.width()), static_cast<uint32_t>(size.height()), 1};
-        imageInfo.mipLevels = 1;
+        imageInfo.mipLevels = mipLevels;
         imageInfo.arrayLayers = 1;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        imageInfo.usage = imageUsage;
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        auto* instanceFunctions = window_->vulkanInstance()->functions();
         VkImageFormatProperties imageProperties{};
         const VkResult formatResult = instanceFunctions->vkGetPhysicalDeviceImageFormatProperties(
             window_->physicalDevice(), format, imageInfo.imageType, imageInfo.tiling,
@@ -700,22 +735,19 @@ private:
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = format;
         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        viewInfo.subresourceRange.levelCount = 1;
+        viewInfo.subresourceRange.levelCount = mipLevels;
         viewInfo.subresourceRange.layerCount = 1;
         if (functions_->vkCreateImageView(window_->device(), &viewInfo, nullptr, &textureView_) != VK_SUCCESS)
             return false;
 
-        VkFormatProperties formatProperties{};
-        instanceFunctions->vkGetPhysicalDeviceFormatProperties(window_->physicalDevice(), format, &formatProperties);
         VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        const VkFilter filter = (formatProperties.optimalTilingFeatures &
-                                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0
-            ? VK_FILTER_LINEAR
-            : VK_FILTER_NEAREST;
+        const VkFilter filter = supportsLinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         samplerInfo.magFilter = filter;
-        textureLinear_ = filter == VK_FILTER_LINEAR;
+        textureLinear_ = supportsLinear;
         samplerInfo.minFilter = filter;
-        samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        samplerInfo.mipmapMode = mipLevels > 1 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        samplerInfo.minLod = 0.0f;
+        samplerInfo.maxLod = mipLevels > 1 ? static_cast<float>(mipLevels - 1) : 0.0f;
         samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -735,6 +767,7 @@ private:
         functions_->vkUpdateDescriptorSets(window_->device(), 1, &write, 0, nullptr);
         textureSize_ = size;
         textureFormat_ = format;
+        textureMipLevels_ = mipLevels;
         textureLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
         return true;
     }
@@ -768,6 +801,7 @@ private:
         textureMemory_ = VK_NULL_HANDLE;
         textureSize_ = {};
         textureFormat_ = VK_FORMAT_UNDEFINED;
+        textureMipLevels_ = 1;
         textureLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
         textureReady_ = false;
     }
@@ -808,7 +842,8 @@ private:
         toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toTransfer.image = textureImage_;
         toTransfer.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        toTransfer.subresourceRange.levelCount = 1;
+        toTransfer.subresourceRange.baseMipLevel = 0;
+        toTransfer.subresourceRange.levelCount = textureMipLevels_;
         toTransfer.subresourceRange.layerCount = 1;
         functions_->vkCmdPipelineBarrier(commandBuffer,
                                          textureLayout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -819,23 +854,80 @@ private:
 
         VkBufferImageCopy region{};
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0;
         region.imageSubresource.layerCount = 1;
         region.imageExtent = {width, height, 1};
         functions_->vkCmdCopyBufferToImage(commandBuffer, stagingBuffer_, textureImage_,
                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-        VkImageMemoryBarrier toShader{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        toShader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toShader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        toShader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        toShader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        toShader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toShader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toShader.image = textureImage_;
-        toShader.subresourceRange = toTransfer.subresourceRange;
-        functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
-                                         &toShader);
+        if (textureMipLevels_ <= 1) {
+            VkImageMemoryBarrier toShader{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            toShader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toShader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            toShader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toShader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            toShader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toShader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toShader.image = textureImage_;
+            toShader.subresourceRange = toTransfer.subresourceRange;
+            functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                             &toShader);
+        } else {
+            VkImageMemoryBarrier mipBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            mipBarrier.image = textureImage_;
+            mipBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            mipBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            mipBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            mipBarrier.subresourceRange.levelCount = 1;
+            mipBarrier.subresourceRange.layerCount = 1;
+
+            int32_t mipWidth = static_cast<int32_t>(width);
+            int32_t mipHeight = static_cast<int32_t>(height);
+            for (uint32_t level = 1; level < textureMipLevels_; ++level) {
+                mipBarrier.subresourceRange.baseMipLevel = level - 1;
+                mipBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                mipBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                mipBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                mipBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                                 &mipBarrier);
+
+                const int32_t nextWidth = mipWidth > 1 ? mipWidth / 2 : 1;
+                const int32_t nextHeight = mipHeight > 1 ? mipHeight / 2 : 1;
+                VkImageBlit blit{};
+                blit.srcOffsets[0] = {0, 0, 0};
+                blit.srcOffsets[1] = {mipWidth, mipHeight, 1};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+                blit.dstOffsets[0] = {0, 0, 0};
+                blit.dstOffsets[1] = {nextWidth, nextHeight, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+                functions_->vkCmdBlitImage(commandBuffer,
+                                           textureImage_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           textureImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                           1, &blit, VK_FILTER_LINEAR);
+
+                mipBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                mipBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                mipBarrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                mipBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                                 &mipBarrier);
+                mipWidth = nextWidth;
+                mipHeight = nextHeight;
+            }
+
+            mipBarrier.subresourceRange.baseMipLevel = textureMipLevels_ - 1;
+            mipBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            mipBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            mipBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mipBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            functions_->vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                             &mipBarrier);
+        }
         textureLayout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         return true;
     }
@@ -935,6 +1027,7 @@ private:
     QSize textureSize_;
     vg::mpr_display::PixelSpacing texturePixelSpacing_;
     VkFormat textureFormat_ = VK_FORMAT_UNDEFINED;
+    uint32_t textureMipLevels_ = 1;
     bool textureLinear_ = false;
     bool textureReady_ = false;
     bool failureReported_ = false;

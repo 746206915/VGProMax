@@ -2,6 +2,26 @@
 
 本文中的 `validation/`、`test-results/` 和 `releases/` 路径均相对仓库根目录，且由 `.gitignore` 排除。
 
+### 2026-12-29：SSSSS 伪影与噪声对照（新建默认已调整）
+
+- 使用同一份 3072×3072×240 UInt16 RAW、同一 916 几何、无 Parker、800³ Float32、0.015 mm 体素间距分别运行 SSSSS CUDA 与当前 VG CUDA。SSSSS 通过正式头文件、导入库调用，Recon_QueryBackend 实际确认 RTX 4060 Laptop GPU。按 VG(x,y,z) → SSSSS(799-x,z,y) 配准比较。
+- SSSSS 尺度 Hann 输出 Pearson 相关系数为 1.000000，归一 RMS 差 0.137705%，均值差 −0.000831897。中心 400³ 区域的 3D Laplacian RMS 比值为 1.000000，高通残差 RMS 8.4774×10⁻⁵，SSSSS 高通 RMS 0.368050。固定同一自动窗 [0, 4.34758] 时，复算的当前 VG UInt16 输出与现有 800³文件逐体素一致。
+- 相同数据使用应用原默认 Ramp 时，Pearson 为 0.979456，Ramp 对 SSSSS 的最佳线性拟合斜率为 0.104616。按该幅度归一后，中心区高通 RMS 约为 SSSSS 的 2.07 倍。已把主应用、参数页和 ReconTask 新建默认改为 SSSSS 尺度 Hann；直接 FDK API 未传 options 时的 Ramp 默认及 JSON 中明确保存的滤波选择保持原值。
+- 可复验源码、Float32 配对体、逐切片 PNG、量化与指标工具位于 validation/quality-compare-800-20261229/。早期手写动态 ABI 探针因 Recon_QueryBackend 签名错误不计入证据；最终 SSSSS 体由公共头文件与导入库构建的探针生成。
+
+### 2026-12-28：Hann Ram-Lak SSSSS 尺度与采样相位选项（本地回归通过）
+
+- FDK 保留 `RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE=2` 作为可选 Hann Ram-Lak 整体尺度倍率 `idealDistance / axisDistance`。理想滤波网格的探测器中心采样相位现由几何层自动对齐，适用于所有滤波类型。916 几何由约 `3072×3094` 变为 `3073×3095`，FFT 仍为 4096 点，VG 投影四角覆盖保持完整。历史滤波枚举值 `RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE=3` 为兼容保留，API 按 type 2 的尺度滤波处理，参数页面和 JSON 读入会归一为 type 2。
+- `validation/sssss-scale-20261228/FilterScaleProbe.cpp` 用 8×8 UInt16 合成投影验证 Hann 与新选项输出比值。零倾角、水平轴偏移几何使用 `SDD / sqrt(SOD² - AxisOffsetH²)` 作为倍率参考。CUDA、CPU、Vulkan 的 normalized max error 分别为 `2.26×10⁻⁷`、`1.11×10⁻⁷`、`1.11×10⁻⁷`，三种后端通过。
+- 默认 CUDA Release 的整套 `VGProMax.slnx` 使用隔离的 `validation/sssss-scale-solution-20261228/` 输出目录构建成功。首次部署阶段因应用输出目录缺少 FDK DLL 而中断，将该隔离构建中的 FDK DLL 和 cuFFT DLL复制到应用输出目录后重跑通过。当前工作区的默认 `Release|x64` 增量构建也已生成 `x64/Release/VGProMax.exe` 及相关 DLL，构建成功并记录 3 条 OpenCV 头文件 C4864 警告。
+- `tmp/sssss_916.raw` 的 SHA-256 为 `42ECD03B7AEBA9E4987A8CE73A31786B37CC8D2D449CF87E03597596DB667369`，但 `tmp/Sssss916Probe.cpp` 只取 240 帧中的每 10 帧一帧，共 24 视图。它不是完整 240 帧参考。完整参考是 `validation/sssss-scale-real-20261228/ssss-full-header-916.f32`，8,388,608 字节，SHA-256 `734147EC3B8E3F3789CD4CEEC27937B788A0C95D78705E194FE6566C936696A2`，由同一 SSSSS DLL（SHA-256 `242FB058709A3BD2544B34AAD8F6CA93B4E593AB85CBA1288CC0FFE349D544CE`）以 240 帧、stride 1 生成。此前把 `tmp/sssss_916.raw` 用作完整 240 帧对照得到的 `56.2569%` 差异是采样视图数量不一致造成的错误比较。
+- 对完整 240 帧参考使用映射 `VG(x,y,z) → SSSSS(127-x,z,y)`。旧 type 2、未相位对齐的输出 `validation/sssss-scale-real-20261228/vg-sssss-full-916.f32` 的 SHA-256 为 `10276243BCF368AF8DC8539D70119BD947253F62F32B6C01BEE2AB122FFA6E10`，Pearson `r=0.9998847620`、拟合系数 `1.0001533654`、归一 RMS `1.342563156%`。此前 phase 候选输出 `vg-sssss-phase-aligned.f32` 的 SHA-256 为 `55FFECF2D0A41AA4FC297A9CDA85DCDD74EA66915511AE71FA9A8ABAAABAFD28`，Pearson `r=0.9999999997`、拟合系数 `1.0002806937`、归一 RMS `0.0600918454%`。将对齐移入几何层后，以当前生产 type 2 重跑 240 帧仍逐字节复现 phase 候选 SHA，说明输出改善来自网格采样相位，不依赖滤波选项。
+- `validation/fdk-filter-reference-20261228/ReferenceFilterProbe.exe` 调用参考 DLL 的公开 `Recon_DumpStage`，用真实 R3 行重放当前 VG Hann Ram-Lak R4。相同 FFT 长度 `N=4096` 时，3072 列 impulse 的最大绝对差 `5.82×10⁻¹¹`、相对 RMS `2.49×10⁻¹⁴`；4096 列 impulse 的最大绝对差 `2.91×10⁻¹¹`、相对 RMS `1.23×10⁻¹⁴`；真实 RAW frame 0 的 11 行、33,792 点逐点一致。这证明当前 Hann 频响和整体滤波尺度与参考 R4 一致。把 padding 改为 `N=8192` 仅作边界对照时，真实行相对 RMS `2.388×10⁻³`，首尾 32 列相对 RMS `1.171×10⁻³`；4096 列 impulse 的 N=4096 循环卷积在另一端出现约 `254.16` 响应，N=8192 时约为 `−6.49×10⁻⁵`。
+- 同一 Hann Ram-Lak 频响和 4096 点 FFT 下，真实投影行的 VG R4 与 SSSSS R4 逐点一致，滤波响应不是主要差异。916 几何原 VG 理想网格约为 `3072×3094`，相对探测器中心像素晶格存在约 `0.089` 列、`0.354` 行的亚像素采样相位差。把相同世界射线映回物理探测器后，R2 直接样值接近，但不同网格相位令 R3 重采样落在不同离散位置，随后差异进入 R4。覆盖保持的相位对齐使相同射线 R3 公共区域归一 RMS 从 `0.6465%` 降至 `1.125×10⁻⁶`，探测器边缘 64 像素带从 `2.338%` 降至 `3.354×10⁻⁶`。这解释了为何单纯修改滤波响应或把 VG 网格替换为 SSSSS 固定网格都不合适。
+- 用户确认边界判定需要明确拆分，阶段影像只用于 Debug 验证，Release 不增加阶段输出。R2 的物理探测器采样和 BP 的滤后图采样现在分别命名，并统一使用严格闭区间 `[0,width−1]×[0,height−1]`；远界外返回零，末列／末行第二邻点仍取自身。CPU、CUDA 和 Vulkan 的边界分支同步更新，没加 per-sample 统计、缓存或 IO。对先前 ±`2×10⁻⁴` 的单点放宽，本次回归用例 1/31/32/33/65 帧的 CPU/CUDA Float32 最大诊断绝差不超过 `2.09×10⁻⁷`，Float32→UInt16 转换最大码差为 0；CUDA B=1 与自适应、Z slab=2 与全深度的 14 个 Float32／UInt16 文件对照逐位一致。更新后的 `PhaseGridProbe.vcxproj` 分别用默认 Ramp type 0 和 SSSSS 尺度 type 2 通过 CPU、CUDA、Vulkan 实际 API 运行。Ramp 的 CPU/CUDA L2/peak `1.50859×10⁻⁷`、相对 RMS `1.31197×10⁻⁷`，CPU/Vulkan 分别为 `4.14254×10⁻⁷` 和 `3.60263×10⁻⁷`；type 2 的对应值为 `1.2442×10⁻⁷`、`1.15407×10⁻⁷`、`1.04706×10⁻⁷`、`9.71208×10⁻⁸`。
+- 自动相位对齐后的 800³ UInt16 全卷以同一 240 帧 RAW 完成。输出 `tmp/vg-sssss-800-u16-auto-phase.raw` 为 1,024,000,000 字节，SHA-256 `3914FC9F400DB5ADD4542E74DCD3F2BEE7C68C2E98CE3328945F060AF00A7520`；最小值 0、最大值 65535、均值 5972.3、非零体素 `483,710,915`，UInt16 自动窗 `[0, 4.347578]`。该文件与前一版选择 phase 候选时的 800³ 输出逐字节一致。此前 type 2 未相位对齐的严格边界输出哈希为 `07A72B78356CD26C4C82E6B1DA9F2312F5F50F40B52392C04FF40E1EB5F4BC1E`。
+- FFT padding 继续采用 `nextPow2(idealWidth)` 以匹配 SSSSS 离散滤波长度。3072 列时两边均为 4096 点；VG 理想宽度为 5000 列时自然选择 8192 点。更换到 2×padding 的隔离实验虽可减小周期卷积的边缘回绕，但对 3072 列参考数据会引入 R4 差异，因此没有作为 SSSSS 对照方案或本轮生产改动。
+
 ### 2026-12-24：森林球算法互操作、统一抓球参数与标定同步
 
 - canonical 模型固定为 forest_multidomain_pseudo.onnx，SHA-256 为 8CE8064F0173B9B16C751BE0CB679792CE48797D582F30F0EDEBEBACE506B38A。三组投影共用 heat 阈值 0.45、NMS 9、候选上限 32、半径 20–104 px、质量下限 0.001 和圆缘拟合 RMS 上限 3.5 px；森林球侧 gradient 上限 0.095 也在各域共用。运行目录中仍留有历史 a_direct_forest_direct_bandneg.onnx 文件，但 BallDetection 运行入口硬编码加载 forest_multidomain_pseudo.onnx，不加载或按投影切换 a_direct。

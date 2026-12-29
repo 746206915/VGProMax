@@ -33,8 +33,6 @@ struct CudaVolumeView {
     vg::imaging::ScalarType scalarType = vg::imaging::ScalarType::Float32;
     std::uint64_t deviceAddress = 0; // Borrowed linear CUDA allocation, X fastest.
     std::uint64_t hostAddress = 0;
-    std::uint64_t vulkanDeviceAddress = 0;
-    std::uint64_t vulkanReadySemaphore = 0;
     std::uint64_t byteLength = 0;
     int deviceOrdinal = -1;
     bool systemMemory = false;
@@ -45,16 +43,10 @@ struct CudaVolumeView {
 struct SharedVolumeOutput {
     void* devicePointer = nullptr;
     void* hostPointer = nullptr;
-    std::uint64_t vulkanDeviceAddress = 0;
-    std::uint64_t vulkanReadySemaphore = 0;
     std::uint64_t byteLength = 0;
     int deviceOrdinal = -1;
     void* context = nullptr;
-    void* cudaReleaseSemaphoreHandle = nullptr;
-    void* cudaReadySemaphoreHandle = nullptr;
     bool systemMemory = false;
-    std::function<bool()> waitWritable;
-    std::function<bool()> signalReady;
     std::unique_ptr<VolumeResource> owner;
 
     explicit operator bool() const noexcept { return devicePointer && owner; }
@@ -93,8 +85,6 @@ public:
         view.scalarType = scalarType;
         view.deviceAddress = reinterpret_cast<std::uintptr_t>(output.devicePointer);
         view.byteLength = byteLength;
-        view.vulkanDeviceAddress = output.vulkanDeviceAddress;
-        view.vulkanReadySemaphore = output.vulkanReadySemaphore;
         view.hostAddress = reinterpret_cast<std::uintptr_t>(output.hostPointer);
         view.systemMemory = output.systemMemory;
         view.deviceOrdinal = output.deviceOrdinal;

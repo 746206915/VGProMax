@@ -63,7 +63,7 @@ double wheelNotches(const QWheelEvent& event) {
     return event.angleDelta().y() / angleUnitsPerNotch;
 }
 
-std::optional<interaction::Vec2> trackballPoint(QPointF position, QSize viewport) {
+std::optional<interaction::Vec3> trackballPoint(QPointF position, QSize viewport, QPointF panNdc) {
     if (viewport.isEmpty())
         return std::nullopt;
     const double width = viewport.width();
@@ -71,8 +71,40 @@ std::optional<interaction::Vec2> trackballPoint(QPointF position, QSize viewport
     const double radius = 0.5 * std::hypot(width, height);
     if (!(radius > 0.0) || !std::isfinite(radius))
         return std::nullopt;
-    return interaction::VolumeTrackballPoint(
-        {position.x() - 0.5 * width, 0.5 * height - position.y()}, {0.0, 0.0}, radius);
+    double x = (position.x() - 0.5 * width - 0.5 * width * panNdc.x()) / radius;
+    double y = (0.5 * height - position.y() - 0.5 * height * panNdc.y()) / radius;
+    const double radiusSquared = x * x + y * y;
+    if (!std::isfinite(radiusSquared))
+        return std::nullopt;
+    if (radiusSquared > 1.0) {
+        const double inverseRadius = 1.0 / std::sqrt(radiusSquared);
+        x *= inverseRadius;
+        y *= inverseRadius;
+        return interaction::Vec3{x, y, 0.0};
+    }
+    return interaction::Vec3{x, y, std::sqrt(std::max(0.0, 1.0 - radiusSquared))};
+}
+
+std::optional<interaction::detail::Rotation> trackballRotationBetween(
+        interaction::Vec3 from, interaction::Vec3 to) {
+    // Map the previous sphere point onto the current one so the visible surface
+    // follows the pointer like a grabbed object.
+    const interaction::Vec3 axis = interaction::Cross(from, to);
+    const double sine = std::sqrt(interaction::Dot(axis, axis));
+    const double cosine = std::clamp(interaction::Dot(from, to), -1.0, 1.0);
+    if (!std::isfinite(sine) || !std::isfinite(cosine))
+        return std::nullopt;
+    if (sine <= 1e-12) {
+        if (cosine >= 0.0)
+            return interaction::detail::Rotation{};
+        const auto fallbackAxis = interaction::Cross(from, interaction::Vec3{0.0, 0.0, 1.0});
+        const double fallbackLength = std::sqrt(interaction::Dot(fallbackAxis, fallbackAxis));
+        if (!(fallbackLength > 0.0) || !std::isfinite(fallbackLength))
+            return std::nullopt;
+        return interaction::detail::Rotation::about(fallbackAxis * (1.0 / fallbackLength), 180.0);
+    }
+    const double angleDegrees = std::atan2(sine, cosine) * (180.0 / interaction::detail::Pi);
+    return interaction::detail::Rotation::about(axis * (1.0 / sine), angleDegrees);
 }
 
 void queueCanvasUpdate(QWindow* window) {
@@ -138,13 +170,6 @@ struct VolumeFrame {
     roi::Vec3 centerMm;
     double unitMm = 0.0;
 };
-
-void setVolumeAddress(Camera& camera, const vg::app::CudaVolumeView& source) noexcept {
-    const auto address = source.vulkanDeviceAddress;
-    camera.volumeInfo = {source.geometry.sizeXYZ[0], source.geometry.sizeXYZ[1], source.geometry.sizeXYZ[2],
-                         source.scalarType == vg::imaging::ScalarType::UInt16 ? 1u : 0u};
-    camera.volumeAddress = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32)};
-}
 
 float projectedHalfSpan(const Camera& camera, std::size_t component) {
     return std::abs(camera.axisX[component]) * camera.axisX[3]
@@ -639,8 +664,12 @@ public:
 private:
     enum class BarrierResult { Failed, Complete, Uncertain };
     bool createBindings();
-    vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
-    bool installSharedVolume(const Volume3DCanvas::DeviceState& state, std::uint64_t revision, std::stop_token stop);
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    std::unique_ptr<SharedStorage> createDeviceSharedStorage(std::uint64_t byteLength);
+    bool installProxyVolume(const Volume3DCanvas::DeviceState& state,
+                            std::uint64_t revision, std::stop_token stop);
+#endif
+    vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength, QString* error = nullptr);
     BarrierResult submitBufferBarrier(VkBuffer buffer, VkDeviceSize byteLength, std::uint32_t sourceFamily,
                             std::uint32_t destinationFamily, VkSemaphore waitSemaphore,
                             VkSemaphore signalSemaphore, VkAccessFlags sourceAccess,
@@ -662,12 +691,13 @@ private:
     void recordUpload(VkCommandBuffer commandBuffer, const VkExtent3D& extent);
     void syncVolume(VkCommandBuffer commandBuffer);
     void drawVolume(VkCommandBuffer commandBuffer, const VkRect2D& area);
-    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera, const Camera& boxCamera,
-                 const std::optional<roi::VolumePose>& pose, float width, float height);
+    void drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
+                 const std::optional<roi::VolumePose>& pose,
+                 const std::optional<roi::VolumePose>& displayPose,
+                 const interaction::detail::Rotation& rotation, float width, float height);
     void drawSlicePlanes(VkCommandBuffer commandBuffer, const Camera& camera,
                          const std::array<Volume3DCanvas::SlicePlane, 3>& planes, float width, float height);
-    void drawVolumeBorder(VkCommandBuffer commandBuffer, const Camera& camera, const Camera& boxCamera,
-                          float width, float height);
+    void drawVolumeBorder(VkCommandBuffer commandBuffer, const Camera& camera, float width, float height);
     bool releaseVolumeAfterIdle();
     void destroyStaging();
     void destroyTexture();
@@ -695,10 +725,9 @@ private:
     VkDeviceAddress sharedAddress_ = 0;
     VkDeviceSize sharedBytes_ = 0;
     vg::app::CudaVolumeRef sharedSource_;
-    SharedStorage* sharedStorageBorrowed_ = nullptr;
-    bool sharedSystemMemory_ = false;
-    bool sharedNeedsReadyWait_ = false;
-    VkSemaphore sharedReadySemaphore_ = VK_NULL_HANDLE;
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    std::unique_ptr<SharedStorage> ownedProxyStorage_;
+#endif
     VkBuffer renderBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory renderMemory_ = VK_NULL_HANDLE;
     VkDeviceAddress renderAddress_ = 0;
@@ -874,79 +903,124 @@ Volume3DCanvasRenderer::BarrierResult Volume3DCanvasRenderer::submitBufferBarrie
     return success ? BarrierResult::Complete : BarrierResult::Failed;
 }
 
-bool Volume3DCanvasRenderer::installSharedVolume(const Volume3DCanvas::DeviceState& state,
+bool Volume3DCanvasRenderer::installProxyVolume(const Volume3DCanvas::DeviceState& state,
         std::uint64_t revision, std::stop_token stop) {
     const auto* source = state.source.view();
     vg::mpr::VolumeView geometry;
     VolumeFrame frame{};
-    if (!source || !source->sharedStorage ||
-        source->vulkanReadySemaphore == 0 || !cudaGeometry(*source, geometry) || !makeCamera(geometry, frame))
+    if (!source || !cudaGeometry(*source, geometry) || !makeCamera(geometry, frame))
         return false;
     cudaInterop::DeviceId id;
     if (!cudaInterop::deviceId(source->deviceOrdinal, id) ||
         !sameAdapter(window_.vulkanInstance(), window_.physicalDevice(), id))
         return false;
-    auto* storage = static_cast<SharedStorage*>(source->sharedStorage);
-    if (!storage || storage->device != device_ || storage->buffer == VK_NULL_HANDLE || storage->address != source->vulkanDeviceAddress ||
-        storage->bytes != source->byteLength || storage->deviceOrdinal != source->deviceOrdinal)
-        return false;
     if (stop.stop_requested()) return false;
-    const bool waitForCuda = storage->readyPending.exchange(false, std::memory_order_acq_rel);
-    const VkSemaphore waitSemaphore = waitForCuda ? storage->ready : VK_NULL_HANDLE;
-    const bool systemMemory = source->systemMemory;
-    if (systemMemory) {
-        const auto result = submitBufferBarrier(storage->buffer, storage->barrierBytes, VK_QUEUE_FAMILY_IGNORED,
-                                 VK_QUEUE_FAMILY_IGNORED, waitSemaphore, VK_NULL_HANDLE,
-                                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, true);
-        if (result != BarrierResult::Complete) {
-            if (result == BarrierResult::Uncertain) {
+
+    constexpr std::uint64_t kProxy3DBudgetBytes = 128ull * 1024ull * 1024ull;
+    const std::size_t scalarBytes = vg::imaging::ScalarTypeSize(source->scalarType);
+    const auto proxyDims = cudaInterop::computeProxyDimensions(source->geometry.sizeXYZ, scalarBytes, kProxy3DBudgetBytes);
+    if (!proxyDims[0] || !proxyDims[1] || !proxyDims[2])
+        return false;
+    const std::uint64_t proxyBytes =
+        static_cast<std::uint64_t>(proxyDims[0]) * proxyDims[1] * proxyDims[2] * scalarBytes;
+
+    auto proxyStorage = createDeviceSharedStorage(proxyBytes);
+    if (proxyStorage) {
+        if (stop.stop_requested()) return false;
+        if (!proxyStorage->mapping || !proxyStorage->mapping->waitWritable() ||
+            !cudaInterop::downsampleToSharedProxy(*source, proxyDims,
+                                                  proxyStorage->mapping->devicePointer(),
+                                                  proxyStorage->host, proxyStorage->systemMemory) ||
+            !proxyStorage->mapping->signalReady())
+            return false;
+        if (stop.stop_requested()) return false;
+        const auto barrier = submitBufferBarrier(proxyStorage->buffer, proxyStorage->barrierBytes,
+                                                 VK_QUEUE_FAMILY_EXTERNAL, window_.graphicsQueueFamilyIndex(),
+                                                 proxyStorage->ready, VK_NULL_HANDLE, 0,
+                                                 VK_ACCESS_SHADER_READ_BIT);
+        if (barrier != BarrierResult::Complete) {
+            if (barrier == BarrierResult::Uncertain) {
                 deviceLost_ = true;
                 interopQuarantined_ = true;
-            } else {
-                storage->readyPending.store(true, std::memory_order_release);
+                (void)proxyStorage.release();
             }
             return false;
         }
-    } else {
-        const auto result = submitBufferBarrier(storage->buffer, storage->barrierBytes, VK_QUEUE_FAMILY_EXTERNAL,
-                                    window_.graphicsQueueFamilyIndex(), waitSemaphore, VK_NULL_HANDLE, 0,
-                                    VK_ACCESS_SHADER_READ_BIT);
-        if (result != BarrierResult::Complete) {
-            if (result == BarrierResult::Uncertain) {
-                deviceLost_ = true;
-                interopQuarantined_ = true;
-            } else {
-                storage->readyPending.store(true, std::memory_order_release);
-            }
-            return false;
+        frame.camera.window = source->scalarType == vg::imaging::ScalarType::UInt16
+            ? std::array<float, 4>{0.0f, 1.0f, 0.0f, 0.0f}
+            : std::array<float, 4>{state.displayLow, state.displayHigh - state.displayLow, 1.0f, 0.0f};
+        frame.camera.volumeInfo = {proxyDims[0], proxyDims[1], proxyDims[2],
+                                   source->scalarType == vg::imaging::ScalarType::UInt16 ? 1u : 0u};
+        frame.camera.volumeAddress = {static_cast<std::uint32_t>(proxyStorage->address),
+                                      static_cast<std::uint32_t>(proxyStorage->address >> 32)};
+        ownedProxyStorage_ = std::move(proxyStorage);
+        sharedBuffer_ = ownedProxyStorage_->buffer;
+        sharedAddress_ = ownedProxyStorage_->address;
+        sharedBytes_ = ownedProxyStorage_->barrierBytes;
+        sharedSource_ = state.source;
+        volumeFrame_ = frame;
+        attemptedRevision_ = revision;
+        textureReady_ = true;
+        qInfo("Volume3DCanvas: installed 3D proxy (%ux%ux%u, %.2f MiB) for %ux%ux%u CUDA volume.",
+              proxyDims[0], proxyDims[1], proxyDims[2], proxyBytes / (1024.0 * 1024.0),
+              source->geometry.sizeXYZ[0], source->geometry.sizeXYZ[1], source->geometry.sizeXYZ[2]);
+        return true;
+    }
+
+    // Fallback when VRAM cannot spare a 128 MiB shared proxy: render via
+    // a host-visible Vulkan buffer populated from the CUDA volume.
+    const VkDeviceSize bufferBytes = (static_cast<VkDeviceSize>(proxyBytes) + 3) & ~VkDeviceSize{3};
+    if (!createRenderBuffer(bufferBytes))
+        return false;
+    void* mapped = nullptr;
+    if (!checkVk(functions_->vkMapMemory(device_, renderMemory_, 0, VK_WHOLE_SIZE, 0, &mapped),
+                 "map 3D proxy render buffer"))
+        return false;
+    const bool downsampled = cudaInterop::downsampleToSharedProxy(*source, proxyDims, nullptr, mapped, true);
+    if (downsampled && bufferBytes > proxyBytes)
+        std::memset(static_cast<std::uint8_t*>(mapped) + proxyBytes, 0,
+                    static_cast<std::size_t>(bufferBytes - proxyBytes));
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = renderMemory_;
+    range.size = VK_WHOLE_SIZE;
+    const VkResult flushed = downsampled ? functions_->vkFlushMappedMemoryRanges(device_, 1, &range) : VK_ERROR_UNKNOWN;
+    functions_->vkUnmapMemory(device_, renderMemory_);
+    if (!downsampled || flushed != VK_SUCCESS)
+        return false;
+    const auto barrier = submitBufferBarrier(renderBuffer_, bufferBytes, VK_QUEUE_FAMILY_IGNORED,
+                                             VK_QUEUE_FAMILY_IGNORED, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                             VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, true);
+    if (barrier != BarrierResult::Complete) {
+        if (barrier == BarrierResult::Uncertain) {
+            deviceLost_ = true;
+            interopQuarantined_ = true;
         }
+        return false;
     }
     frame.camera.window = source->scalarType == vg::imaging::ScalarType::UInt16
         ? std::array<float, 4>{0.0f, 1.0f, 0.0f, 0.0f}
         : std::array<float, 4>{state.displayLow, state.displayHigh - state.displayLow, 1.0f, 0.0f};
-    setVolumeAddress(frame.camera, *source);
-    sharedBuffer_ = storage->buffer;
-    sharedStorageBorrowed_ = storage;
-    sharedReadySemaphore_ = storage->ready;
-    sharedAddress_ = storage->address;
-    sharedBytes_ = storage->barrierBytes;
+    frame.camera.volumeInfo = {proxyDims[0], proxyDims[1], proxyDims[2],
+                               source->scalarType == vg::imaging::ScalarType::UInt16 ? 1u : 0u};
+    frame.camera.volumeAddress = {static_cast<std::uint32_t>(renderAddress_),
+                                  static_cast<std::uint32_t>(renderAddress_ >> 32)};
     sharedSource_ = state.source;
-    sharedSystemMemory_ = systemMemory;
-    sharedNeedsReadyWait_ = false;
-    storage->readyPending.store(false, std::memory_order_release);
     volumeFrame_ = frame;
     attemptedRevision_ = revision;
     textureReady_ = true;
     return true;
 }
 
-vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint64_t byteLength) {
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
-    if (!functions_ || !device_ || byteLength == 0 || sharedBuffer_ || texture_ || sharedSource_)
-        return {};
-    if (byteLength > std::numeric_limits<VkDeviceSize>::max() - 3)
+std::unique_ptr<SharedStorage> Volume3DCanvasRenderer::createDeviceSharedStorage(std::uint64_t byteLength) {
+    // Windows WDDM NVIDIA Vulkan single-allocation limit is 4 GiB - 64 KiB (0xFFFF0000).
+    constexpr VkDeviceSize kMaxVulkanSingleBufferBytes = 0xFFFF0000ull;
+    if (!functions_ || !device_ || byteLength == 0 || byteLength > std::numeric_limits<VkDeviceSize>::max() - 3)
         return {};
     const VkDeviceSize bufferBytes = (static_cast<VkDeviceSize>(byteLength) + 3) & ~VkDeviceSize{3};
+    if (bufferBytes > kMaxVulkanSingleBufferBytes)
+        return {};
+
     const auto instance = window_.vulkanInstance();
     const auto physical = window_.physicalDevice();
     const auto deviceProc = [this, instance](const char* name) {
@@ -960,6 +1034,7 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
         instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
     if (!exportMemory || !exportSemaphore || !getExternalBufferProperties || !getSemaphoreProperties)
         return {};
+
     VkPhysicalDeviceExternalBufferInfo externalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
     externalInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     externalInfo.handleType = kExternalMemory;
@@ -1004,292 +1079,128 @@ vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint
         return memoryProperties_.memoryTypeCount;
     };
 
-    auto fillOutput = [&](std::unique_ptr<SharedStorage> storage, const HANDLE writableHandle,
-                          const HANDLE readyHandle) {
-        vg::app::SharedVolumeOutput output;
-        output.devicePointer = storage->mapping->devicePointer();
-        output.hostPointer = storage->host;
-        output.vulkanDeviceAddress = storage->address;
-        output.vulkanReadySemaphore = reinterpret_cast<std::uintptr_t>(storage->ready);
-        output.byteLength = storage->bytes;
-        output.deviceOrdinal = storage->deviceOrdinal;
-        output.context = storage->mapping->context();
-        output.cudaReleaseSemaphoreHandle = writableHandle;
-        output.cudaReadySemaphoreHandle = readyHandle;
-        output.systemMemory = storage->systemMemory;
-        output.waitWritable = [mapping = storage->mapping.get()] { return mapping && mapping->waitWritable(); };
-        auto* storagePtr = storage.get();
-        output.signalReady = [storagePtr] {
-            if (!storagePtr->mapping || !storagePtr->mapping->signalReady()) return false;
-            storagePtr->readyPending.store(true, std::memory_order_release);
-            return true;
-        };
-        output.owner = std::move(storage);
-        return output;
-    };
-
     bool deviceResourcesOwned = false;
-    {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory allocation = VK_NULL_HANDLE;
-        VkSemaphore ready = VK_NULL_HANDLE;
-        VkSemaphore writable = VK_NULL_HANDLE;
-        VulkanOutputExceptionCleanup exceptionCleanup{
-            functions_, device_, buffer, allocation, ready, writable, deviceResourcesOwned};
-        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        external.handleTypes = kExternalMemory;
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.pNext = &external;
-        bufferInfo.size = bufferBytes;
-        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        if (functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) == VK_SUCCESS) {
-            VkMemoryRequirements requirements{};
-            functions_->vkGetBufferMemoryRequirements(device_, buffer, &requirements);
-            const std::uint32_t typeIndex = findDeviceMemoryType(requirements);
-            if (typeIndex != memoryProperties_.memoryTypeCount) {
-                VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
-                exportInfo.handleTypes = kExternalMemory;
-                VkMemoryDedicatedAllocateInfo dedicatedInfo{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
-                dedicatedInfo.buffer = buffer;
-                dedicatedInfo.pNext = &exportInfo;
-                VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-                addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-                addressFlags.pNext = &dedicatedInfo;
-                VkMemoryAllocateInfo allocationInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                allocationInfo.pNext = &addressFlags;
-                allocationInfo.allocationSize = requirements.size;
-                allocationInfo.memoryTypeIndex = typeIndex;
-                const bool allocationReady =
-                    functions_->vkAllocateMemory(device_, &allocationInfo, nullptr, &allocation) == VK_SUCCESS &&
-                    functions_->vkBindBufferMemory(device_, buffer, allocation, 0) == VK_SUCCESS;
-                if (allocationReady) {
-                    const VkDeviceAddress address = getBufferDeviceAddress(buffer);
-                    VkExportSemaphoreCreateInfo externalSemaphore{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-                    externalSemaphore.handleTypes = kExternalSemaphore;
-                    VkSemaphoreCreateInfo semaphoreInfoCreate{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-                    semaphoreInfoCreate.pNext = &externalSemaphore;
-                    if (address && functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &ready) == VK_SUCCESS &&
-                        functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &writable) == VK_SUCCESS) {
-                        NtHandle memoryHandle, writableHandle, readyHandle;
-                        VkMemoryGetWin32HandleInfoKHR getMemory{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
-                        getMemory.memory = allocation;
-                        getMemory.handleType = kExternalMemory;
-                        VkSemaphoreGetWin32HandleInfoKHR getWritable{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
-                        getWritable.semaphore = writable;
-                        getWritable.handleType = kExternalSemaphore;
-                        VkSemaphoreGetWin32HandleInfoKHR getReady{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
-                        getReady.semaphore = ready;
-                        getReady.handleType = kExternalSemaphore;
-                        if (exportMemory(device_, &getMemory, &memoryHandle.value) == VK_SUCCESS &&
-                            exportSemaphore(device_, &getWritable, &writableHandle.value) == VK_SUCCESS &&
-                            exportSemaphore(device_, &getReady, &readyHandle.value) == VK_SUCCESS) {
-                            auto mapping = cudaInterop::importBuffer(window_.cudaDeviceOrdinal_, memoryHandle.value,
-                                requirements.size, writableHandle.value, readyHandle.value);
-                            if (mapping) {
-                                auto storage = std::make_unique<SharedStorage>();
-                                deviceResourcesOwned = true;
-                                storage->device = device_;
-                                storage->functions = functions_;
-                                storage->buffer = buffer;
-                                storage->allocation = allocation;
-                                storage->ready = ready;
-                                storage->writable = writable;
-                                storage->address = address;
-                                storage->bytes = byteLength;
-                                storage->barrierBytes = bufferBytes;
-                                storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
-                                storage->memoryTypeIndex = typeIndex;
-                                storage->allocationBytes = requirements.size;
-                                storage->mapping = std::move(mapping);
-                                const auto barrier = submitBufferBarrier(buffer, bufferBytes,
-                                    window_.graphicsQueueFamilyIndex(), VK_QUEUE_FAMILY_EXTERNAL,
-                                    VK_NULL_HANDLE, writable, 0, 0);
-                                if (barrier == BarrierResult::Uncertain) {
-                                    deviceLost_ = true;
-                                    (void)storage.release();
-                                    return {};
-                                } else if (barrier == BarrierResult::Failed) {
-                                    storage.reset();
-                                } else {
-                                    return fillOutput(std::move(storage), writableHandle.value, readyHandle.value);
-                                }
-                            }
-                        }
-                        if (!deviceResourcesOwned) {
-                            if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
-                            if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
-                        }
-                    } else {
-                        if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
-                        if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
-                    }
-                    if (!deviceResourcesOwned && allocation) functions_->vkFreeMemory(device_, allocation, nullptr);
-                } else if (allocation) {
-                    functions_->vkFreeMemory(device_, allocation, nullptr);
-                }
-            }
-            if (!deviceResourcesOwned) functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        }
-    }
-
-    VkPhysicalDeviceExternalBufferInfo hostExternalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
-    hostExternalInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    hostExternalInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkExternalBufferProperties hostExternalProperties{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
-    getExternalBufferProperties(physical, &hostExternalInfo, &hostExternalProperties);
-    if (!window_.externalHostMemoryEnabled_ || window_.externalHostProperties_.minImportedHostPointerAlignment == 0 ||
-        !(hostExternalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
-        !(hostExternalProperties.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT))
-        return {};
-    const VkDeviceSize hostAlignment = std::max<VkDeviceSize>(
-        window_.externalHostProperties_.minImportedHostPointerAlignment, alignof(void*));
-    if (byteLength > std::numeric_limits<std::size_t>::max() ||
-        hostAlignment > std::numeric_limits<std::size_t>::max())
-        return {};
-    const auto getHostPointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
-        deviceProc("vkGetMemoryHostPointerPropertiesEXT"));
-    if (!getHostPointerProperties) return {};
-    VkExternalMemoryBufferCreateInfo externalHost{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-    externalHost.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bufferInfo.pNext = &externalHost;
-    bufferInfo.size = bufferBytes;
-    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory allocation = VK_NULL_HANDLE;
     VkSemaphore ready = VK_NULL_HANDLE;
     VkSemaphore writable = VK_NULL_HANDLE;
-    bool hostResourcesOwned = false;
-    VulkanOutputExceptionCleanup hostExceptionCleanup{
-        functions_, device_, buffer, allocation, ready, writable, hostResourcesOwned};
-    if (functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
-        return {};
-    VkMemoryRequirements requirements{};
-    functions_->vkGetBufferMemoryRequirements(device_, buffer, &requirements);
-    const VkDeviceSize importAlignment = std::max<VkDeviceSize>(requirements.alignment, hostAlignment);
-    if (requirements.alignment == 0 || importAlignment > std::numeric_limits<std::size_t>::max() ||
-        byteLength > std::numeric_limits<VkDeviceSize>::max() - (requirements.alignment - 1)) {
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    const VkDeviceSize requirementSize = std::max<VkDeviceSize>(requirements.size,
-        ((byteLength + requirements.alignment - 1) / requirements.alignment) * requirements.alignment);
-    if (requirementSize > std::numeric_limits<std::size_t>::max() ||
-        requirementSize > std::numeric_limits<std::size_t>::max() - static_cast<std::size_t>(importAlignment - 1)) {
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    const auto hostAllocationSize = ((static_cast<std::size_t>(requirementSize) +
-        static_cast<std::size_t>(importAlignment) - 1) / static_cast<std::size_t>(importAlignment)) *
-        static_cast<std::size_t>(importAlignment);
-    std::unique_ptr<void, decltype(&_aligned_free)> host(
-        _aligned_malloc(hostAllocationSize, static_cast<std::size_t>(importAlignment)), &_aligned_free);
-    if (!host) {
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    VkMemoryHostPointerPropertiesEXT refreshedHostPointerProperties{
-        VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (getHostPointerProperties(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                 host.get(), &refreshedHostPointerProperties) != VK_SUCCESS) {
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    const auto supportedTypes = requirements.memoryTypeBits & refreshedHostPointerProperties.memoryTypeBits;
-    std::uint32_t typeIndex = memoryProperties_.memoryTypeCount;
-    for (std::uint32_t index = 0; index < memoryProperties_.memoryTypeCount; ++index) {
-        if ((supportedTypes & (1u << index)) &&
-            (memoryProperties_.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-            typeIndex = index;
-            break;
+    VulkanOutputExceptionCleanup exceptionCleanup{
+        functions_, device_, buffer, allocation, ready, writable, deviceResourcesOwned};
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes = kExternalMemory;
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.pNext = &external;
+    bufferInfo.size = bufferBytes;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (functions_->vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) == VK_SUCCESS) {
+        VkMemoryRequirements requirements{};
+        functions_->vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+        const std::uint32_t typeIndex = findDeviceMemoryType(requirements);
+        if (typeIndex != memoryProperties_.memoryTypeCount) {
+            VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+            exportInfo.handleTypes = kExternalMemory;
+            VkMemoryDedicatedAllocateInfo dedicatedInfo{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+            dedicatedInfo.buffer = buffer;
+            dedicatedInfo.pNext = &exportInfo;
+            VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+            addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            addressFlags.pNext = &dedicatedInfo;
+            VkMemoryAllocateInfo allocationInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocationInfo.pNext = &addressFlags;
+            allocationInfo.allocationSize = requirements.size;
+            allocationInfo.memoryTypeIndex = typeIndex;
+            const bool allocationReady =
+                functions_->vkAllocateMemory(device_, &allocationInfo, nullptr, &allocation) == VK_SUCCESS &&
+                functions_->vkBindBufferMemory(device_, buffer, allocation, 0) == VK_SUCCESS;
+            if (allocationReady) {
+                const VkDeviceAddress address = getBufferDeviceAddress(buffer);
+                VkExportSemaphoreCreateInfo externalSemaphore{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+                externalSemaphore.handleTypes = kExternalSemaphore;
+                VkSemaphoreCreateInfo semaphoreInfoCreate{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                semaphoreInfoCreate.pNext = &externalSemaphore;
+                if (address && functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &ready) == VK_SUCCESS &&
+                    functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &writable) == VK_SUCCESS) {
+                    NtHandle memoryHandle, writableHandle, readyHandle;
+                    VkMemoryGetWin32HandleInfoKHR getMemory{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+                    getMemory.memory = allocation;
+                    getMemory.handleType = kExternalMemory;
+                    VkSemaphoreGetWin32HandleInfoKHR getWritable{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+                    getWritable.semaphore = writable;
+                    getWritable.handleType = kExternalSemaphore;
+                    VkSemaphoreGetWin32HandleInfoKHR getReady{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+                    getReady.semaphore = ready;
+                    getReady.handleType = kExternalSemaphore;
+                    if (exportMemory(device_, &getMemory, &memoryHandle.value) == VK_SUCCESS &&
+                        exportSemaphore(device_, &getWritable, &writableHandle.value) == VK_SUCCESS &&
+                        exportSemaphore(device_, &getReady, &readyHandle.value) == VK_SUCCESS) {
+                        auto mapping = cudaInterop::importBuffer(window_.cudaDeviceOrdinal_, memoryHandle.value,
+                            requirements.size, writableHandle.value, readyHandle.value);
+                        if (mapping) {
+                            auto storage = std::make_unique<SharedStorage>();
+                            deviceResourcesOwned = true;
+                            storage->device = device_;
+                            storage->functions = functions_;
+                            storage->buffer = buffer;
+                            storage->allocation = allocation;
+                            storage->ready = ready;
+                            storage->writable = writable;
+                            storage->address = address;
+                            storage->bytes = byteLength;
+                            storage->barrierBytes = bufferBytes;
+                            storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
+                            storage->memoryTypeIndex = typeIndex;
+                            storage->allocationBytes = requirements.size;
+                            storage->mapping = std::move(mapping);
+                            const auto barrier = submitBufferBarrier(buffer, bufferBytes,
+                                window_.graphicsQueueFamilyIndex(), VK_QUEUE_FAMILY_EXTERNAL,
+                                VK_NULL_HANDLE, writable, 0, 0);
+                            if (barrier == BarrierResult::Uncertain) {
+                                deviceLost_ = true;
+                                (void)storage.release();
+                                return {};
+                            } else if (barrier == BarrierResult::Failed) {
+                                storage.reset();
+                            } else {
+                                return storage;
+                            }
+                        }
+                    }
+                    if (!deviceResourcesOwned) {
+                        if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
+                        if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
+                    }
+                } else {
+                    if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
+                    if (writable) functions_->vkDestroySemaphore(device_, writable, nullptr);
+                }
+                if (!deviceResourcesOwned && allocation) functions_->vkFreeMemory(device_, allocation, nullptr);
+            } else if (allocation) {
+                functions_->vkFreeMemory(device_, allocation, nullptr);
+            }
         }
+        if (!deviceResourcesOwned) functions_->vkDestroyBuffer(device_, buffer, nullptr);
     }
-    if (typeIndex == memoryProperties_.memoryTypeCount) {
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
+    return {};
+}
+#endif
+
+vg::app::SharedVolumeOutput Volume3DCanvasRenderer::createSharedOutput(std::uint64_t byteLength, QString* error) {
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    if (byteLength == 0 || sharedBuffer_ || texture_ || sharedSource_ || renderBuffer_)
         return {};
-    }
-    VkImportMemoryHostPointerInfoEXT importHost{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-    importHost.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    importHost.pHostPointer = host.get();
-    VkMemoryDedicatedAllocateInfo dedicatedHost{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
-    dedicatedHost.buffer = buffer;
-    dedicatedHost.pNext = &importHost;
-    VkMemoryAllocateFlagsInfo addressFlags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-    addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-    addressFlags.pNext = &dedicatedHost;
-    VkMemoryAllocateInfo allocationInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocationInfo.pNext = &addressFlags;
-    allocationInfo.allocationSize = static_cast<VkDeviceSize>(hostAllocationSize);
-    allocationInfo.memoryTypeIndex = typeIndex;
-    if (functions_->vkAllocateMemory(device_, &allocationInfo, nullptr, &allocation) != VK_SUCCESS ||
-        functions_->vkBindBufferMemory(device_, buffer, allocation, 0) != VK_SUCCESS) {
-        if (allocation) functions_->vkFreeMemory(device_, allocation, nullptr);
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    const VkDeviceAddress address = getBufferDeviceAddress(buffer);
-    VkExportSemaphoreCreateInfo externalSemaphore{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-    externalSemaphore.handleTypes = kExternalSemaphore;
-    VkSemaphoreCreateInfo semaphoreInfoCreate{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    semaphoreInfoCreate.pNext = &externalSemaphore;
-    if (!address || functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &ready) != VK_SUCCESS ||
-        functions_->vkCreateSemaphore(device_, &semaphoreInfoCreate, nullptr, &writable) != VK_SUCCESS) {
-        if (ready) functions_->vkDestroySemaphore(device_, ready, nullptr);
-        functions_->vkFreeMemory(device_, allocation, nullptr);
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    NtHandle writableHandle, readyHandle;
-    VkSemaphoreGetWin32HandleInfoKHR getWritable{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
-    getWritable.semaphore = writable;
-    getWritable.handleType = kExternalSemaphore;
-    VkSemaphoreGetWin32HandleInfoKHR getReady{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
-    getReady.semaphore = ready;
-    getReady.handleType = kExternalSemaphore;
-    if (exportSemaphore(device_, &getWritable, &writableHandle.value) != VK_SUCCESS ||
-        exportSemaphore(device_, &getReady, &readyHandle.value) != VK_SUCCESS) {
-        functions_->vkDestroySemaphore(device_, writable, nullptr);
-        functions_->vkDestroySemaphore(device_, ready, nullptr);
-        functions_->vkFreeMemory(device_, allocation, nullptr);
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    auto mapping = cudaInterop::registerHostBuffer(window_.cudaDeviceOrdinal_, host.get(), bufferBytes,
-                                                   writableHandle.value, readyHandle.value);
-    if (!mapping) {
-        functions_->vkDestroySemaphore(device_, writable, nullptr);
-        functions_->vkDestroySemaphore(device_, ready, nullptr);
-        functions_->vkFreeMemory(device_, allocation, nullptr);
-        functions_->vkDestroyBuffer(device_, buffer, nullptr);
-        return {};
-    }
-    auto storage = std::make_unique<SharedStorage>();
-    storage->host = host.release();
-    hostResourcesOwned = true;
-    storage->device = device_;
-    storage->functions = functions_;
-    storage->buffer = buffer;
-    storage->allocation = allocation;
-    storage->ready = ready;
-    storage->writable = writable;
-    storage->address = address;
-    storage->bytes = byteLength;
-    storage->barrierBytes = bufferBytes;
-    storage->deviceOrdinal = window_.cudaDeviceOrdinal_;
-    storage->systemMemory = true;
-    storage->mapping = std::move(mapping);
-    const auto barrier = submitBufferBarrier(buffer, bufferBytes, VK_QUEUE_FAMILY_IGNORED,
-        VK_QUEUE_FAMILY_IGNORED, VK_NULL_HANDLE, writable, 0, 0, true);
-    if (barrier != BarrierResult::Complete) {
-        if (barrier == BarrierResult::Uncertain) {
-            deviceLost_ = true;
-            (void)storage.release();
-        }
-        return {};
-    }
-    return fillOutput(std::move(storage), writableHandle.value, readyHandle.value);
+    // Unified single path: allocate full-resolution storage via native CUDA
+    // (VRAM first, single-pinned system memory fallback). The 3D view renders
+    // through its own fixed <=128 MiB downsampled proxy buffer.
+    vg::app::SharedVolumeOutput output;
+    std::string diagnostic;
+    if (cudaInterop::createStandaloneOutput(window_.cudaDeviceOrdinal_, byteLength, output, &diagnostic))
+        return output;
+    if (error && !diagnostic.empty())
+        *error = QString::fromUtf8(diagnostic.data(), static_cast<qsizetype>(diagnostic.size()));
+    return {};
 #else
     Q_UNUSED(byteLength);
+    Q_UNUSED(error);
     return {};
 #endif
 }
@@ -1420,15 +1331,12 @@ void Volume3DCanvasRenderer::releaseResources() {
             interopUpload_.reset();
             interopQuarantined_ = true;
         }
-        if (sharedStorageBorrowed_ && sharedStorageBorrowed_->mapping && !sharedStorageBorrowed_->mapping->drain()) {
-            qCritical("Volume3DCanvas: CUDA did not drain before Vulkan teardown; quarantining shared storage.");
-            sharedStorageBorrowed_->quarantine();
+        if (ownedProxyStorage_ && ownedProxyStorage_->mapping && !ownedProxyStorage_->mapping->drain()) {
+            qCritical("Volume3DCanvas: CUDA did not drain before Vulkan teardown; quarantining 3D proxy storage.");
+            ownedProxyStorage_->quarantine();
             interopQuarantined_ = true;
-        } else if (sharedStorageBorrowed_) {
-            // Other application-side volume tokens may outlive this Vulkan
-            // device. Destroy its objects here while the device is still valid;
-            // keep only their CUDA mapping and host allocation alive.
-            sharedStorageBorrowed_->destroyVulkanResources();
+        } else if (ownedProxyStorage_) {
+            ownedProxyStorage_->destroyVulkanResources();
         }
 #endif
         destroyTexture();
@@ -1589,12 +1497,12 @@ void Volume3DCanvasRenderer::updateVolumeDescriptor() {
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
 DeviceStatus Volume3DCanvasRenderer::installDeviceVolume(const Volume3DCanvas::DeviceState& state,
                                                          std::uint64_t revision, std::stop_token stop) {
-    if (volumeBusy_ || texture_ || sharedBuffer_ || interopQuarantined_)
+    if (volumeBusy_ || texture_ || sharedBuffer_ || renderBuffer_ || interopQuarantined_)
         return DeviceStatus::Busy;
     if (!functions_ || !pipeline_ || deviceLost_)
         return DeviceStatus::NotReady;
     const QScopedValueRollback guard(volumeBusy_, true);
-    const auto status = installSharedVolume(state, revision, stop)
+    const auto status = installProxyVolume(state, revision, stop)
         ? DeviceStatus::Installed : stop.stop_requested() ? DeviceStatus::Cancelled : DeviceStatus::TransferFailed;
     if (status == DeviceStatus::Installed)
         attemptedRevision_ = revision;
@@ -1628,9 +1536,9 @@ void Volume3DCanvasRenderer::syncVolume(VkCommandBuffer commandBuffer) {
     attemptedRevision_ = state.revision;
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (!deviceLost_ && state.device.source) {
-        const auto status = installSharedVolume(state.device, state.revision, {});
+        const auto status = installProxyVolume(state.device, state.revision, {});
         if (!status)
-            qWarning("Volume3DCanvas: could not restore CUDA 3D image (status %d).", static_cast<int>(status));
+            qWarning("Volume3DCanvas: could not restore CUDA 3D proxy (status %d).", static_cast<int>(status));
         return;
     }
 #endif
@@ -1698,38 +1606,40 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
     Camera fitted = original;
     if (display.pose && !applyDisplayPose(fitted, volumeFrame_, *display.pose))
         return;
-    // The wireframe/ROI box is fixed in world space; keep its unrotated basis
-    // so interaction rotation changes only the projection, not the box itself.
+    // Retain the pre-interaction camera basis for comparing ROI extents with
+    // the volume bounds. The fitted camera below gets the view rotation.
     const Camera boxCamera = fitted;
     applyInteractionRotation(fitted, interactionState.rotation);
-    fitted.projection[0] = std::max(projectedHalfSpan(fitted, 0),
-                                    projectedHalfSpan(fitted, 1) * aspect) * 1.1f;
-    fitted.projection[1] = fitted.projection[0] / aspect;
-    fitted.projection[2] = projectedHalfSpan(fitted, 2) + 1e-4f;
-    fitted.projection[3] = 2.0f * fitted.projection[2];
+    const double volumeRadius = std::sqrt(
+        static_cast<double>(fitted.axisX[3]) * fitted.axisX[3] +
+        static_cast<double>(fitted.axisY[3]) * fitted.axisY[3] +
+        static_cast<double>(fitted.axisZ[3]) * fitted.axisZ[3]);
+    double viewRadius = volumeRadius;
     const auto& roiPose = display.roiPose ? display.roiPose : display.pose;
     if (display.showReconstructionRoi && roiPose && roiPose->halfLengthsMm) {
+        const auto& anchor = display.pose ? display.pose->centerMm : volumeFrame_.centerMm;
+        const auto centerOffset = (roiPose->centerMm - anchor) * (1.0 / volumeFrame_.unitMm);
         const std::array halfLengths{
             (*roiPose->halfLengthsMm)[0] / volumeFrame_.unitMm,
             (*roiPose->halfLengthsMm)[1] / volumeFrame_.unitMm,
             (*roiPose->halfLengthsMm)[2] / volumeFrame_.unitMm};
-        const auto projectedRoiHalfSpan = [&](std::size_t component) {
-            return std::abs(fitted.axisX[component]) * halfLengths[0] +
-                   std::abs(fitted.axisY[component]) * halfLengths[1] +
-                   std::abs(fitted.axisZ[component]) * halfLengths[2];
-        };
-        const double horizontal = std::max(projectedRoiHalfSpan(0),
-            static_cast<double>(std::abs(fitted.center[0]) + projectedHalfSpan(fitted, 0)));
-        const double vertical = std::max(projectedRoiHalfSpan(1),
-            static_cast<double>(std::abs(fitted.center[1]) + projectedHalfSpan(fitted, 1)));
-        fitted.projection[0] = static_cast<float>(std::max<double>(fitted.projection[0],
-            std::max(horizontal, vertical * aspect) * 1.1));
-        fitted.projection[1] = fitted.projection[0] / aspect;
+        const double centerDistance = std::sqrt(roi::Dot(centerOffset, centerOffset));
+        const double roiRadius = centerDistance + std::sqrt(
+            halfLengths[0] * halfLengths[0] +
+            halfLengths[1] * halfLengths[1] +
+            halfLengths[2] * halfLengths[2]);
+        viewRadius = std::max(viewRadius, roiRadius);
     }
-    const bool volumeFitsView = std::abs(fitted.center[0]) <= fitted.projection[0] + projectedHalfSpan(fitted, 0) &&
-                                std::abs(fitted.center[1]) <= fitted.projection[1] + projectedHalfSpan(fitted, 1);
+    fitted.projection[0] = static_cast<float>(std::max(viewRadius, viewRadius * aspect) * 1.1);
+    fitted.projection[1] = fitted.projection[0] / aspect;
+    fitted.projection[2] = static_cast<float>(volumeRadius + 1e-4);
+    fitted.projection[3] = static_cast<float>(2.0 * volumeRadius);
     fitted.projection[0] = static_cast<float>(fitted.projection[0] / interactionState.zoom);
     fitted.projection[1] = static_cast<float>(fitted.projection[1] / interactionState.zoom);
+    fitted.center[0] += static_cast<float>(interactionState.panNdc.x() * fitted.projection[0]);
+    fitted.center[1] += static_cast<float>(interactionState.panNdc.y() * fitted.projection[1]);
+    const bool volumeFitsView = std::abs(fitted.center[0]) <= fitted.projection[0] + projectedHalfSpan(fitted, 0) &&
+                                std::abs(fitted.center[1]) <= fitted.projection[1] + projectedHalfSpan(fitted, 1);
 
     // Manual low/high window on top of the volume's native display domain. For
     // CUDA Float32 volumes the base domain is the raw intensity range; otherwise
@@ -1752,25 +1662,60 @@ void Volume3DCanvasRenderer::drawVolume(VkCommandBuffer commandBuffer, const VkR
         functions_->vkCmdPushConstants(commandBuffer, pipelineLayout_, kCameraStages, 0, sizeof(fitted), &fitted);
         functions_->vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     }
-    if (display.showVolumeBorder) drawVolumeBorder(commandBuffer, fitted, boxCamera, width, height);
+    if (display.showVolumeBorder) drawVolumeBorder(commandBuffer, fitted, width, height);
     if (display.showSlicePlanes) drawSlicePlanes(commandBuffer, fitted, display.slicePlanes, width, height);
-    if (display.showReconstructionRoi) drawRoi(commandBuffer, fitted, boxCamera, roiPose, width, height);
+    if (display.showReconstructionRoi && roiPose && roiPose->halfLengthsMm) {
+        // An ROI that is exactly the rendered volume boundary adds no geometry
+        // of its own. Let the volume-border toggle control that shared outline
+        // instead of drawing the same lines a second time.
+        const auto& anchor = display.pose ? display.pose->centerMm : volumeFrame_.centerMm;
+        const auto close = [](double first, double second, double tolerance) {
+            return std::abs(first - second) <= tolerance;
+        };
+        const double lengthTolerance = std::max(1.0, volumeFrame_.unitMm) * 1e-5;
+        bool sameAsVolume = std::abs(roiPose->centerMm.x - anchor.x) <= lengthTolerance &&
+                            std::abs(roiPose->centerMm.y - anchor.y) <= lengthTolerance &&
+                            std::abs(roiPose->centerMm.z - anchor.z) <= lengthTolerance;
+        const std::array<const std::array<float, 4>*, 3> volumeAxes{
+            &boxCamera.axisX, &boxCamera.axisY, &boxCamera.axisZ};
+        std::array<bool, 3> matchedVolumeAxes{};
+        for (std::size_t roiAxis = 0; roiAxis < roiPose->axes.size() && sameAsVolume; ++roiAxis) {
+            bool matched = false;
+            for (std::size_t volumeAxisIndex = 0; volumeAxisIndex < volumeAxes.size(); ++volumeAxisIndex) {
+                if (matchedVolumeAxes[volumeAxisIndex])
+                    continue;
+                const auto& volumeAxis = *volumeAxes[volumeAxisIndex];
+                const roi::Vec3 direction{volumeAxis[0], volumeAxis[1], volumeAxis[2]};
+                const double volumeHalfLength = volumeAxis[3] * volumeFrame_.unitMm;
+                if (std::abs(std::abs(roi::Dot(roiPose->axes[roiAxis], direction)) - 1.0) <= 1e-5 &&
+                    close((*roiPose->halfLengthsMm)[roiAxis], volumeHalfLength, lengthTolerance)) {
+                    matchedVolumeAxes[volumeAxisIndex] = true;
+                    matched = true;
+                    break;
+                }
+            }
+            sameAsVolume = matched;
+        }
+        if (!sameAsVolume)
+            drawRoi(commandBuffer, fitted, roiPose, display.pose,
+                    interactionState.rotation, width, height);
+    }
 }
 
 void Volume3DCanvasRenderer::drawVolumeBorder(VkCommandBuffer commandBuffer, const Camera& camera,
-                                              const Camera& boxCamera, float width, float height) {
-    // Wireframe of the whole volume: the camera axes already carry the half
-    // extent in w, so this box follows the data bounds under any rotation.
+                                              float width, float height) {
+    // The ray caster maps each screen-space point through camera.axisX/Y/Z
+    // into voxel coordinates. Its rendered box corners are therefore the
+    // rotated camera axes themselves, in screen coordinates. Do not reproject
+    // these points by dotting them with the volume axes a second time.
     const auto halfAxis = [](const std::array<float, 4>& axis) {
         return roi::Vec3{axis[0], axis[1], axis[2]} * axis[3];
     };
-    const auto corners = roi::boxCorners({halfAxis(boxCamera.axisX), halfAxis(boxCamera.axisY),
-                                          halfAxis(boxCamera.axisZ)});
+    const auto corners = roi::boxCorners({halfAxis(camera.axisX), halfAxis(camera.axisY),
+                                          halfAxis(camera.axisZ)});
     const auto pixel = [&](roi::Vec3 offset) -> roi::Vec2 {
-        const double x = roi::Dot(offset, {camera.axisX[0], camera.axisX[1], camera.axisX[2]});
-        const double y = roi::Dot(offset, {camera.axisY[0], camera.axisY[1], camera.axisY[2]});
-        return {0.5 * width * (1.0 + (x + camera.center[0]) / camera.projection[0]),
-                0.5 * height * (1.0 - (y + camera.center[1]) / camera.projection[1])};
+        return {0.5 * width * (1.0 + (offset.x + camera.center[0]) / camera.projection[0]),
+                0.5 * height * (1.0 - (offset.y + camera.center[1]) / camera.projection[1])};
     };
     const roi::ClipRect clip{0.0f, 0.0f, width, height};
     std::array<roi::Segment, roi::BoxEdges.size()> segments;
@@ -1792,12 +1737,20 @@ void Volume3DCanvasRenderer::drawSlicePlanes(VkCommandBuffer commandBuffer, cons
     faces.reserve(18);
     const auto& original = volumeFrame_.camera;
     const auto transform = [&](roi::Vec3 point) {
+        // Slice planes arrive in source-world coordinates. Express them in the
+        // source volume basis, then rebuild them in the ray caster's displayed basis.
         const auto relative = (point - volumeFrame_.centerMm) * (1.0 / volumeFrame_.unitMm);
-        const auto component = [&](const std::array<float, 4>& axis) {
+        const auto sourceComponent = [&](const std::array<float, 4>& axis) {
             return roi::Dot(relative, {axis[0], axis[1], axis[2]});
         };
-        Q_UNUSED(original);
-        return roi::Vec3{component(camera.axisX), component(camera.axisY), component(camera.axisZ)};
+        const roi::Vec3 sourceLocal{sourceComponent(original.axisX), sourceComponent(original.axisY),
+                                    sourceComponent(original.axisZ)};
+        return roi::Vec3{camera.axisX[0] * sourceLocal.x + camera.axisY[0] * sourceLocal.y +
+                             camera.axisZ[0] * sourceLocal.z,
+                         camera.axisX[1] * sourceLocal.x + camera.axisY[1] * sourceLocal.y +
+                             camera.axisZ[1] * sourceLocal.z,
+                         camera.axisX[2] * sourceLocal.x + camera.axisY[2] * sourceLocal.y +
+                             camera.axisZ[2] * sourceLocal.z};
     };
     const auto addFace = [&](roi::Vec3 center, roi::Vec3 halfU, roi::Vec3 halfV, const QColor& color) {
         ProjectedFace face{};
@@ -1861,20 +1814,20 @@ void Volume3DCanvasRenderer::drawSlicePlanes(VkCommandBuffer commandBuffer, cons
 }
 
 void Volume3DCanvasRenderer::drawRoi(VkCommandBuffer commandBuffer, const Camera& camera,
-                                     const Camera& boxCamera, const std::optional<roi::VolumePose>& pose,
+                                     const std::optional<roi::VolumePose>& pose,
+                                     const std::optional<roi::VolumePose>& displayPose,
+                                     const interaction::detail::Rotation& rotation,
                                      float width, float height) {
-    const auto halfAxis = [&](std::size_t index, const std::array<float, 4>& axis) {
-        const double halfLength = pose && pose->halfLengthsMm
-            ? (*pose->halfLengthsMm)[index] / volumeFrame_.unitMm : axis[3];
-        return roi::Vec3{axis[0], axis[1], axis[2]} * halfLength;
+    if (!pose || !pose->halfLengthsMm) return;
+    const auto halfAxis = [&](std::size_t index) {
+        return rotation.apply(pose->axes[index]) * ((*pose->halfLengthsMm)[index] / volumeFrame_.unitMm);
     };
-    const auto corners = roi::boxCorners({halfAxis(0, boxCamera.axisX), halfAxis(1, boxCamera.axisY),
-                                          halfAxis(2, boxCamera.axisZ)});
+    const roi::Vec3 anchorCenter = displayPose ? displayPose->centerMm : volumeFrame_.centerMm;
+    const roi::Vec3 centerOffset = rotation.apply((pose->centerMm - anchorCenter) * (1.0 / volumeFrame_.unitMm));
+    const auto corners = roi::boxCorners({halfAxis(0), halfAxis(1), halfAxis(2)});
     const auto pixel = [&](roi::Vec3 offset) -> roi::Vec2 {
-        const double x = roi::Dot(offset, {camera.axisX[0], camera.axisX[1], camera.axisX[2]});
-        const double y = roi::Dot(offset, {camera.axisY[0], camera.axisY[1], camera.axisY[2]});
-        return {0.5 * width * (1.0 + (x + camera.center[0]) / camera.projection[0]),
-                0.5 * height * (1.0 - (y + camera.center[1]) / camera.projection[1])};
+        return {0.5 * width * (1.0 + (offset.x + centerOffset.x + camera.center[0]) / camera.projection[0]),
+                0.5 * height * (1.0 - (offset.y + centerOffset.y + camera.center[1]) / camera.projection[1])};
     };
     const roi::ClipRect clip{0.0f, 0.0f, width, height};
     std::array<roi::Segment, roi::BoxEdges.size()> segments;
@@ -1890,7 +1843,7 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     if (interopQuarantined_)
         return false;
 #endif
-    if (!stagingBuffer_ && !stagingMemory_ && !sharedBuffer_ && !sharedReadySemaphore_ &&
+    if (!stagingBuffer_ && !stagingMemory_ && !sharedBuffer_ &&
         !descriptorPool_ && !textureView_ && !texture_ && !textureMemory_ && !renderBuffer_ && !renderMemory_)
         return true;
     if (!functions_)
@@ -1906,12 +1859,10 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
     // Qt handles recovery; do not upload again on this logical device.
     if (result == VK_ERROR_DEVICE_LOST)
         deviceLost_ = true;
-    if (sharedStorageBorrowed_ && sharedBuffer_ && result == VK_SUCCESS) {
-        const bool systemMemory = sharedStorageBorrowed_->systemMemory;
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    if (ownedProxyStorage_ && sharedBuffer_ && result == VK_SUCCESS) {
         const auto barrier = submitBufferBarrier(sharedBuffer_, sharedBytes_, window_.graphicsQueueFamilyIndex(),
-            systemMemory ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_EXTERNAL,
-            VK_NULL_HANDLE, sharedStorageBorrowed_->writable, VK_ACCESS_SHADER_READ_BIT,
-            0, systemMemory);
+            VK_QUEUE_FAMILY_EXTERNAL, VK_NULL_HANDLE, ownedProxyStorage_->writable, VK_ACCESS_SHADER_READ_BIT, 0);
         if (barrier != BarrierResult::Complete) {
             if (barrier == BarrierResult::Uncertain) {
                 deviceLost_ = true;
@@ -1920,6 +1871,7 @@ bool Volume3DCanvasRenderer::releaseVolumeAfterIdle() {
             return false;
         }
     }
+#endif
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
     if (interopUpload_) interopUpload_->confirmIdle();
     if (!finishInteropTransfer())
@@ -1967,15 +1919,13 @@ void Volume3DCanvasRenderer::destroyTexture() {
 void Volume3DCanvasRenderer::destroySharedBuffer() {
     if (!functions_)
         return;
-    sharedStorageBorrowed_ = nullptr;
-    sharedReadySemaphore_ = VK_NULL_HANDLE;
     sharedBuffer_ = VK_NULL_HANDLE;
     sharedAddress_ = 0;
     sharedBytes_ = 0;
     sharedSource_.reset();
-    sharedStorageBorrowed_ = nullptr;
-    sharedSystemMemory_ = false;
-    sharedNeedsReadyWait_ = false;
+#if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
+    ownedProxyStorage_.reset();
+#endif
     textureReady_ = false;
     volumeFrame_ = {};
 }
@@ -2207,7 +2157,8 @@ void Volume3DCanvas::mousePressEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
-    if (event->button() != Qt::LeftButton || !hasVolume() || size().isEmpty()) {
+    if ((event->button() != Qt::LeftButton && event->button() != Qt::RightButton) ||
+        !hasVolume() || size().isEmpty()) {
         QVulkanWindow::mousePressEvent(event);
         return;
     }
@@ -2220,7 +2171,7 @@ void Volume3DCanvas::mousePressEvent(QMouseEvent* event) {
 }
 
 void Volume3DCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton)
+    if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton)
         mousePressEvent(event);
     else
         QVulkanWindow::mouseDoubleClickEvent(event);
@@ -2252,9 +2203,31 @@ void Volume3DCanvas::mouseReleaseEvent(QMouseEvent* event) {
 bool Volume3DCanvas::updateInteractionDrag(QPointF position) {
     if (interactionDragButton_ == Qt::NoButton)
         return false;
-    const auto previous = trackballPoint(interactionDragPosition_, interactionDragSize_);
-    const auto current = trackballPoint(position, interactionDragSize_);
+    const QPointF previousPosition = interactionDragPosition_;
     interactionDragPosition_ = position;
+    if (interactionDragButton_ == Qt::RightButton) {
+        if (interactionDragSize_.isEmpty())
+            return false;
+        const QPointF delta = position - previousPosition;
+        if (delta.isNull())
+            return true;
+        bool changed = false;
+        {
+            QMutexLocker locker(&volumeMutex_);
+            if (volume_.snapshot.hasVolume() || volume_.device.source) {
+                interactionPanNdc_.rx() += 2.0 * delta.x() / interactionDragSize_.width();
+                interactionPanNdc_.ry() -= 2.0 * delta.y() / interactionDragSize_.height();
+                changed = true;
+            }
+        }
+        if (changed && isExposed())
+            requestUpdate();
+        return true;
+    }
+
+    const auto state = interactionState();
+    const auto previous = trackballPoint(previousPosition, interactionDragSize_, state.panNdc);
+    const auto current = trackballPoint(position, interactionDragSize_, state.panNdc);
     if (!previous || !current)
         return true;
 
@@ -2262,9 +2235,7 @@ bool Volume3DCanvas::updateInteractionDrag(QPointF position) {
     {
         QMutexLocker locker(&volumeMutex_);
         if (volume_.snapshot.hasVolume() || volume_.device.source) {
-            interaction::Geometry geometry;
-            geometry.setMode(interaction::Mode::RotateVolume);
-            if (const auto delta = geometry.trackballRotationBetween(interaction::Plane::XY, *previous, *current)) {
+            if (const auto delta = trackballRotationBetween(*previous, *current)) {
                 interactionRotation_ = *delta * interactionRotation_;
                 changed = true;
             }
@@ -2288,13 +2259,14 @@ void Volume3DCanvas::endInteractionDrag(QPointF position, bool canceled) {
 
 Volume3DCanvas::InteractionState Volume3DCanvas::interactionState() const {
     QMutexLocker locker(&volumeMutex_);
-    return {interactionRotation_, interactionZoom_};
+    return {interactionRotation_, interactionZoom_, interactionPanNdc_};
 }
 
 void Volume3DCanvas::resetInteractionLocked() noexcept {
     QMutexLocker locker(&volumeMutex_);
     interactionRotation_ = defaultVolumeViewRotation();
     interactionZoom_ = minVolume3DZoom;
+    interactionPanNdc_ = {};
 }
 
 bool Volume3DCanvas::configureCudaDevice(int ordinal) {
@@ -2371,13 +2343,22 @@ bool Volume3DCanvas::configureCudaDevice(int ordinal) {
     return false;
 }
 
-vg::app::SharedVolumeOutput Volume3DCanvas::createSharedOutput(std::uint64_t byteLength) {
+vg::app::SharedVolumeOutput Volume3DCanvas::createSharedOutput(std::uint64_t byteLength, QString* error) {
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
-    if (QThread::currentThread() != thread() || !renderer_ || cudaDeviceOrdinal_ < 0 || !byteLength)
+    if (QThread::currentThread() != thread() || cudaDeviceOrdinal_ < 0 || !byteLength)
         return {};
-    return renderer_->createSharedOutput(byteLength);
+    if (renderer_)
+        return renderer_->createSharedOutput(byteLength, error);
+    vg::app::SharedVolumeOutput output;
+    std::string diagnostic;
+    if (cudaInterop::createStandaloneOutput(cudaDeviceOrdinal_, byteLength, output, &diagnostic))
+        return output;
+    if (error && !diagnostic.empty())
+        *error = QString::fromUtf8(diagnostic.data(), static_cast<qsizetype>(diagnostic.size()));
+    return {};
 #else
     Q_UNUSED(byteLength);
+    Q_UNUSED(error);
     return {};
 #endif
 }
@@ -2410,6 +2391,7 @@ Volume3DCanvas::DeviceVolumeStatus Volume3DCanvas::setDeviceVolume(vg::app::Cuda
             volume_.revision = revision;
             interactionRotation_ = defaultVolumeViewRotation();
             interactionZoom_ = minVolume3DZoom;
+            interactionPanNdc_ = {};
         }
         volumeChangeInProgress_ = false;
     }
@@ -2458,9 +2440,10 @@ bool Volume3DCanvas::storeVolume(const vg::mpr::VolumeView& volume, const QByteA
             return false;
         retired = std::exchange(volume_.device, DeviceState{});
         volume_.snapshot = std::move(replacement);
-        display_ = {};
+        resetVolumeDependentDisplayState();
         interactionRotation_ = defaultVolumeViewRotation();
         interactionZoom_ = minVolume3DZoom;
+        interactionPanNdc_ = {};
         ++volume_.revision;
     }
     queueCanvasUpdate(this);
@@ -2486,9 +2469,10 @@ bool Volume3DCanvas::retireVolume() {
         if (retired) {
             volume_.snapshot = {};
             oldSource = std::exchange(volume_.device, DeviceState{});
-            display_ = {};
+            resetVolumeDependentDisplayState();
             interactionRotation_ = defaultVolumeViewRotation();
             interactionZoom_ = minVolume3DZoom;
+            interactionPanNdc_ = {};
             ++volume_.revision;
         }
     }
@@ -2508,16 +2492,28 @@ void Volume3DCanvas::clearVolume() {
         QMutexLocker locker(&volumeMutex_);
         if (volumeChangeInProgress_)
             return;
-        display_ = {};
+        resetVolumeDependentDisplayState();
         if (!volume_.snapshot.hasVolume() && !volume_.device.source)
             return;
         volume_.snapshot = {};
         retired = std::exchange(volume_.device, DeviceState{});
         interactionRotation_ = defaultVolumeViewRotation();
         interactionZoom_ = minVolume3DZoom;
+        interactionPanNdc_ = {};
         ++volume_.revision;
     }
     queueCanvasUpdate(this);
+}
+
+void Volume3DCanvas::resetVolumeDependentDisplayState() noexcept {
+    // The toolbar owns these two persistent view preferences. Volume and ROI
+    // data can be replaced independently, so keep the preferences aligned with
+    // their checkable buttons while clearing the geometry-specific overlays.
+    const bool showSlicePlanes = display_.showSlicePlanes;
+    const bool showVolumeBorder = display_.showVolumeBorder;
+    display_ = {};
+    display_.showSlicePlanes = showSlicePlanes;
+    display_.showVolumeBorder = showVolumeBorder;
 }
 
 bool Volume3DCanvas::hasVolume() const {

@@ -92,9 +92,8 @@ public:
         float displayLow, float displayHigh, std::stop_token stop = {});
 
     // Allocate the canonical reconstruction buffer before starting FDK.
-    // The device-local allocation is preferred; registered system memory is
-    // attempted only when Vulkan/CUDA cannot share a device-local allocation.
-    [[nodiscard]] vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength);
+    [[nodiscard]] vg::app::SharedVolumeOutput createSharedOutput(std::uint64_t byteLength,
+                                                                 QString* error = nullptr);
 
     void setDisplayPose(std::optional<vg::reconstruction_roi::VolumePose> pose, bool showReconstructionRoi = false);
     void setReconstructionRoi(std::optional<vg::reconstruction_roi::VolumePose> pose,
@@ -162,6 +161,7 @@ private:
     struct InteractionState {
         vg::mpr::interaction::detail::Rotation rotation{};
         double zoom = 1.0;
+        QPointF panNdc;
     };
     QVulkanWindowRenderer* createRenderer() override;
     bool event(QEvent* event) override;
@@ -171,6 +171,7 @@ private:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     bool storeVolume(const vg::mpr::VolumeView& volume, const QByteArray* ownedBytes);
+    void resetVolumeDependentDisplayState() noexcept;
     VolumeState volumeState() const;
     DisplayState displayState(std::optional<std::uint64_t> revision) const;
     InteractionState interactionState() const;
@@ -184,6 +185,7 @@ private:
     DisplayState display_;
     vg::mpr::interaction::detail::Rotation interactionRotation_{};
     double interactionZoom_ = 1.0;
+    QPointF interactionPanNdc_;
     bool volumeChangeInProgress_ = false; // protected by volumeMutex_
     Volume3DCanvasRenderer* renderer_ = nullptr; // owned by QVulkanWindow, GUI thread only
     std::function<void(const QString&)> vulkanFailureHandler_;

@@ -28,17 +28,14 @@ float affine(vec4 coefficients, vec3 voxel) {
     return value;
 }
 
-float interpolate(float col, float row) {
-    const float epsilon = 2e-4;
+float sampleFilteredProjection(float col, float row) {
     uint width = parameters.dimensions.z;
     uint height = parameters.dimensions.w;
     float maxCol = float(width - 1);
     float maxRow = float(height - 1);
-    if (!(col >= -epsilon && row >= -epsilon && col <= maxCol + epsilon && row <= maxRow + epsilon)) {
+    if (!(col >= 0.0 && row >= 0.0 && col <= maxCol && row <= maxRow)) {
         return 0.0;
     }
-    col = clamp(col, 0.0, maxCol);
-    row = clamp(row, 0.0, maxRow);
     uint x = min(uint(col), width - 1);
     uint y = min(uint(row), height - 1);
     uint nextX = min(x + 1, width - 1);
@@ -69,6 +66,6 @@ void main() {
     precise float row = (parameters.detector.x * affine(parameters.vertical, voxel) / distance
         - parameters.detector.z) / parameters.rowSpacing;
     precise float weight = parameters.axisDistance / distance;
-    precise float sum = volume.voxels[index] + interpolate(col, row) * weight * weight;
+    precise float sum = volume.voxels[index] + sampleFilteredProjection(col, row) * weight * weight;
     volume.voxels[index] = sum;
 }

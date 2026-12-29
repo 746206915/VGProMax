@@ -51,7 +51,7 @@ struct Session {
     bool legacyFiltered;
     Accumulation accumulation;
     float finalizedScale;
-    float u0,v0,px,py,distance,axisDistance;
+    float u0,v0,px,py,distance,axisDistance,verticalSmoothing;
     cudaStream_t stream;
     cufftHandle fftForward,fftInverse;
     uint16_t *raw,*light;
@@ -190,9 +190,8 @@ __global__ void lineIntegral(const uint16_t* raw,const uint16_t* light,float* li
     double i0=light?(double(light[i])>1?double(light[i]):1):65535;
     double v=raw[i];if(v<1)v=1;if(v>i0)v=i0;line[i]=float(-log(v/i0));
 }
-__device__ float interpFilter(const float* data,uint32_t w,uint32_t h,double col,double row){
-    if(col<-.0002||row<-.0002||col>double(w-1)+.0002||row>double(h-1)+.0002)return 0;
-    col=fmax(0.0,fmin(double(w-1),col));row=fmax(0.0,fmin(double(h-1),row));
+__device__ float samplePhysicalProjection(const float* data,uint32_t w,uint32_t h,double col,double row){
+    if(col<0.0||row<0.0||col>double(w-1)||row>double(h-1))return 0;
     uint32_t c=uint32_t(col),r=uint32_t(row),c1=c+1<w?c+1:c,r1=r+1<h?r+1:r;
     double fc=col-c,fr=row-r;
     double top=double(data[size_t(r)*w+c])*(1-fc)+double(data[size_t(r)*w+c1])*fc;
@@ -204,7 +203,7 @@ __global__ void prepare(const float* line,uint32_t rw,uint32_t rh,const float* c
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(n)*h)return;
     uint32_t x=uint32_t(i%n),y=uint32_t(i/n);float q=0;
     // Preserve the FP32 interpolation output boundary on the filtering path.
-    if(x<w){size_t p=size_t(y)*w+x;float v=interpFilter(line,rw,rh,col[p],row[p]);q=float(double(v)*weight[p]);
+    if(x<w){size_t p=size_t(y)*w+x;float v=samplePhysicalProjection(line,rw,rh,col[p],row[p]);q=float(double(v)*weight[p]);
         if(parker)q=float(double(q)*parker[size_t(frameIndex)*w+x]);}
     a[size_t(y)*n+x]=make_float2(q,0);
 }
@@ -212,9 +211,21 @@ __global__ void multiplySpectrum(float2* a,const float2* kernel,size_t count,uin
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=count)return;
     a[i]=mul(a[i],kernel[i%n]);
 }
-__global__ void extract(const float2* b,float* filtered,uint32_t w,uint32_t h,uint32_t n){
+__global__ void extract(const float2* b,float* filtered,uint32_t w,uint32_t h,uint32_t n,float verticalSmoothing){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(w)*h)return;
-    filtered[i]=b[(i/w)*n+i%w].x/n;
+    const uint32_t r=uint32_t(i/w),c=uint32_t(i%w);
+    if(verticalSmoothing>0.0f){
+        const uint32_t rPrev=r>0?r-1:0;
+        const uint32_t rNext=r+1<h?r+1:h-1;
+        const float invN=1.0f/float(n);
+        const float center=1.0f-2.0f*verticalSmoothing;
+        const float prev=b[size_t(rPrev)*n+c].x*invN;
+        const float curr=b[size_t(r)*n+c].x*invN;
+        const float next=b[size_t(rNext)*n+c].x*invN;
+        filtered[i]=verticalSmoothing*prev+center*curr+verticalSmoothing*next;
+    }else{
+        filtered[i]=b[size_t(r)*n+c].x/n;
+    }
 }
 // Separate from filter interpolation: each BP operation rounds to FP32.
 // Explicit rounding prevents implicit multiply/add contraction at the field
@@ -226,12 +237,10 @@ __device__ __forceinline__ float affine32(const float* coeff,float x,float y,flo
 __device__ __forceinline__ float mix32(float a,float b,float t){
     return __fadd_rn(__fmul_rn(a,__fsub_rn(1.0f,t)),__fmul_rn(b,t));
 }
-__device__ __forceinline__ float interpProject(const float* data,uint32_t w,uint32_t h,float col,float row){
-    constexpr float epsilon=0.0002f;
-    const float maxCol=float(w-1),maxRow=float(h-1);
-    if(!(col>=-epsilon&&row>=-epsilon&&col<=__fadd_rn(maxCol,epsilon)&&row<=__fadd_rn(maxRow,epsilon)))return 0.0f;
-    col=fmaxf(0.0f,fminf(maxCol,col));row=fmaxf(0.0f,fminf(maxRow,row));
-    // Match core: if the Float32 upper bound rounds up, also clamp the index.
+__device__ __forceinline__ float sampleFilteredProjection(const float* data,uint32_t w,uint32_t h,float col,float row){
+    const double maxCol=double(w-1),maxRow=double(h-1);
+    if(!(col>=0.0f&&row>=0.0f&&double(col)<=maxCol&&double(row)<=maxRow))return 0.0f;
+    // Cap integer neighbors as a safety guard at large FP32 image widths.
     const uint32_t ci=uint32_t(col),ri=uint32_t(row);
     const uint32_t c=ci<w?ci:w-1,r=ri<h?ri:h-1;
     const uint32_t c1=c<w-1?c+1:c,r1=r<h-1?r+1:r;
@@ -259,7 +268,7 @@ __global__ void project(const float* filtered,const float* filteredTail,float* a
         const float col=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,u),l),u0),px);
         const float row=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,v),l),v0),py);
         const float* pixels=k?filteredTail+size_t(k-1)*framePixels:filtered;
-        const float sample=interpProject(pixels,w,h,col,row),wt=__fdiv_rn(axisDistance,l);
+        const float sample=sampleFilteredProjection(pixels,w,h,col,row),wt=__fdiv_rn(axisDistance,l);
         sum=__fadd_rn(sum,__fmul_rn(__fmul_rn(sample,wt),wt));
     }
     accum[i]=sum;
@@ -435,7 +444,7 @@ int enqueueFilter(Session* s,const uint16_t* raw,float* destination,uint32_t fra
     multiplySpectrum<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->a,s->kernel,size_t(s->n)*s->h,s->n);
     CHECK(cudaGetLastError());
     if(cufftErr(cufftExecC2C(s->fftInverse,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_INVERSE),"inverse FFT",message,cap))return 1;
-    extract<<<grid(s->framePixels),threads,0,s->stream>>>(s->a,destination,s->w,s->h,s->n);
+    extract<<<grid(s->framePixels),threads,0,s->stream>>>(s->a,destination,s->w,s->h,s->n,s->verticalSmoothing);
     CHECK(cudaGetLastError());return 0;
 }
 int enqueueProject(Session* s,uint32_t z0,uint32_t depth,uint32_t count,const BatchGeometry& geometry,
@@ -528,6 +537,7 @@ RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t 
     uint32_t nx,uint32_t ny,uint32_t nz,uint32_t viewCount,const float* col,const float* row,const float* weight,
     const float* parkerWeights,
     const double* re,const double* im,float u0,float v0,float px,float py,float distance,float axisDistance,
+    float verticalSmoothing,
     const uint16_t* light,void* sharedOutput,void* hostAddress,size_t outputBytes,int outputType,int hostMapped,
     void** out,char* message,size_t cap){
     if(!out){snprintf(message,cap,"missing CUDA session output");return 1;}
@@ -537,7 +547,8 @@ RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t 
         snprintf(message,cap,"invalid CUDA reconstruction dimensions or filter coefficients");return 1;
     }
     if(!isfinite(u0)||!isfinite(v0)||!isfinite(px)||!isfinite(py)||!isfinite(distance)||
-       !isfinite(axisDistance)||!(px>0.0f)||!(py>0.0f)){
+       !isfinite(axisDistance)||!(px>0.0f)||!(py>0.0f)||
+       !isfinite(verticalSmoothing)||verticalSmoothing<0.0f||verticalSmoothing>0.25f){
         snprintf(message,cap,"invalid FP32 CUDA backprojection geometry");return 1;
     }
     int count=0;CHECK(cudaGetDeviceCount(&count));
@@ -552,6 +563,7 @@ RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t 
     s->hostCol=col;s->hostRow=row;s->hostWeight=weight;s->hostParkerWeights=parkerWeights;
     s->hostKernelReal=re;s->hostKernelImag=im;s->hostLight=light;
     s->u0=u0;s->v0=v0;s->px=px;s->py=py;s->distance=distance;s->axisDistance=axisDistance;
+    s->verticalSmoothing=verticalSmoothing;
     if(sharedOutput&&validateSharedOutput(s,sharedOutput,hostAddress,outputBytes,outputType,
                                           hostMapped!=0,message,cap)){
         RSCuda_Destroy(s);return 1;

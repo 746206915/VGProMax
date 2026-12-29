@@ -139,14 +139,47 @@ bool isValidBackend(ReconBackend backend) {
            backend == RECON_BACKEND_CPU;
 }
 
+bool isValidFilterType(int filterType) {
+    return filterType == RECON_FILTER_RAMP ||
+           filterType == RECON_FILTER_HANN_RAM_LAK ||
+           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE ||
+           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE ||
+           filterType == RECON_FILTER_COSINE_SSSSS_SCALE ||
+           filterType == RECON_FILTER_HAMMING_SSSSS_SCALE;
+}
+
+bool usesSssssFilterScale(ReconFilterType filterType) {
+    return filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE ||
+           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE ||
+           filterType == RECON_FILTER_COSINE_SSSSS_SCALE ||
+           filterType == RECON_FILTER_HAMMING_SSSSS_SCALE;
+}
+
+double resolveFilterCutoff(const ReconOptions* options) {
+    if (!options || options->filterCutoff == 0.0f) return 1.0;
+    return static_cast<double>(options->filterCutoff);
+}
+
+float resolveVerticalSmoothing(const ReconOptions* options) {
+    return options ? options->verticalSmoothing : 0.0f;
+}
+
 // Options arrive through the C ABI and are shared by both creation entry
 // points. Keep this validation in one place so the two wrappers cannot drift.
 void validateOptions(const ReconOptions* options) {
     if (options && (options->enableParkerWeighting < 0 || options->enableParkerWeighting > 1))
         throw std::invalid_argument("Parker weighting must be 0 or 1");
     const int filterType = options ? options->filterType : RECON_FILTER_RAMP;
-    if (filterType != RECON_FILTER_RAMP && filterType != RECON_FILTER_HANN_RAM_LAK)
+    if (!isValidFilterType(filterType))
         throw std::invalid_argument("invalid FDK filter type");
+    if (options) {
+        if (!std::isfinite(options->filterCutoff) ||
+            (options->filterCutoff != 0.0f && !(options->filterCutoff > 0.0f && options->filterCutoff <= 1.0f)))
+            throw std::invalid_argument("FDK filter cutoff must be 0 (default 1.0) or in (0, 1]");
+        if (!std::isfinite(options->verticalSmoothing) ||
+            options->verticalSmoothing < 0.0f || options->verticalSmoothing > 0.25f)
+            throw std::invalid_argument("FDK vertical smoothing weight must be in [0, 0.25]");
+    }
 }
 
 struct NvidiaInventory {
@@ -355,19 +388,25 @@ struct ReconContext {
     std::atomic<unsigned int> progressPercent{0};
     unsigned int pushed=0;
     bool initialized=false,invalid=false,hostAccumScaled=false;
-    std::vector<float> accum,line,filtered,completedCuda;
+    std::vector<float> accum,line,filtered,filteredScratch,completedCuda;
+    float verticalSmoothing=0.0f;
     std::vector<float> hostOutputFloat;
     std::vector<uint16_t> hostOutputU16;
     std::string error;
     explicit ReconContext(const ReconParam& p,ReconBackend backend,const ReconOptions* options,
         void* sharedOutputBuffer=nullptr,void* hostAddress=nullptr,size_t sharedBytes=0,bool hostMapped=false):
         param(p),geom(p,options&&options->enableParkerWeighting==1),fft(geom.fftLength),
-        kernel(recon::buildFilter(fft,p.PxSize,static_cast<ReconFilterType>(options?options->filterType:RECON_FILTER_RAMP))),
-        requestedBackend(backend) {
+        kernel(recon::buildFilter(fft,p.PxSize,static_cast<ReconFilterType>(options?options->filterType:RECON_FILTER_RAMP),resolveFilterCutoff(options))),
+        requestedBackend(backend),verticalSmoothing(resolveVerticalSmoothing(options)) {
         // Both public creation wrappers validate the backend before entering
         // this constructor. Keep the invariant visible in debug builds while
         // leaving the C ABI checks as the sole release boundary.
         assert(isValidBackend(backend));
+        if (options && usesSssssFilterScale(options->filterType)) {
+            // With no axis tilt, this reduces to SDD / sqrt(SOD^2 - AxisOffsetH^2).
+            const double gain = double(geom.idealDistance) / double(geom.axisDistance);
+            for (auto& coefficient : kernel) coefficient *= gain;
+        }
         if (backend == RECON_BACKEND_CPU) {
             if(sharedOutputBuffer)
                 throw BackendUnavailable("shared reconstruction output requires CUDA");
@@ -416,7 +455,7 @@ private:
         const int result=cuda.create(param.deviceId,param.ImageWidth,param.ImageHeight,geom.width,geom.height,fft.n,
             param.Rxn,param.Ryn,param.Rzn,param.ImageQuantity,geom.lutCol.data(),geom.lutRow.data(),geom.weight.data(),
             geom.parkerEnabled?geom.parkerWeights.data():nullptr,cudaKernelReal.data(),cudaKernelImag.data(),
-            geom.u0,geom.v0,geom.px,geom.py,geom.idealDistance,geom.axisDistance,param.lightImage,
+            geom.u0,geom.v0,geom.px,geom.py,geom.idealDistance,geom.axisDistance,verticalSmoothing,param.lightImage,
             sharedOutputBuffer,hostAddress,sharedBytes,param.DataType,hostMapped?1:0,
             &session,message,sizeof(message));
         if(result!=0) {
@@ -427,18 +466,24 @@ private:
 };
 
 namespace {
-template<class T> T interpolate(const float* image,uint32_t w,uint32_t h,T col,T row){
-    // Account for roundoff at physical edges; never replicate outside physical coverage.
-    constexpr T eps=static_cast<T>(2e-4);
-    const T maxCol=static_cast<T>(w-1),maxRow=static_cast<T>(h-1);
-    if(!(col>=-eps&&row>=-eps&&col<=maxCol+eps&&row<=maxRow+eps))return T{0};
-    col=std::clamp(col,T{0},maxCol);row=std::clamp(row,T{0},maxRow);
+template<class T> T interpolateStrict(const float* image,uint32_t w,uint32_t h,T col,T row){
+    // Keep the physical remap and filtered-image sampling contracts explicit.
+    // Both reference stages accept the closed detector rectangle and return zero
+    // outside it. Do not turn a roundoff tolerance into an extra edge sample.
+    const double maxCol=static_cast<double>(w-1),maxRow=static_cast<double>(h-1);
+    if(!(col>=T{0}&&row>=T{0}&&double(col)<=maxCol&&double(row)<=maxRow))return T{0};
     const uint32_t c=std::min(static_cast<uint32_t>(col),w-1),r=std::min(static_cast<uint32_t>(row),h-1);
     const uint32_t c1=std::min(c+1,w-1),r1=std::min(r+1,h-1);
     const T fc=c<c1?col-static_cast<T>(c):T{0},fr=r<r1?row-static_cast<T>(r):T{0};
     const T top=image[size_t(r)*w+c]*(T{1}-fc)+image[size_t(r)*w+c1]*fc;
     const T bot=image[size_t(r1)*w+c]*(T{1}-fc)+image[size_t(r1)*w+c1]*fc;
     return top*(T{1}-fr)+bot*fr;
+}
+template<class T> T samplePhysicalProjection(const float* image,uint32_t w,uint32_t h,T col,T row){
+    return interpolateStrict(image,w,h,col,row);
+}
+template<class T> T sampleFilteredProjection(const float* image,uint32_t w,uint32_t h,T col,T row){
+    return interpolateStrict(image,w,h,col,row);
 }
 void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::vector<float>& line,std::vector<float>& filtered){
     auto& p=c.param;auto& g=c.geom;
@@ -454,7 +499,7 @@ void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::ve
             std::fill(row.begin(),row.end(),0);
             for(uint32_t col=0;col<g.width;++col){size_t i=size_t(r)*g.width+col;
                 // The filter remap retains its original precision/rounding.
-                const float sample=static_cast<float>(interpolate<double>(line.data(),p.ImageWidth,p.ImageHeight,g.lutCol[i],g.lutRow[i]));
+                const float sample=static_cast<float>(samplePhysicalProjection<double>(line.data(),p.ImageWidth,p.ImageHeight,g.lutCol[i],g.lutRow[i]));
                 float weighted=float(double(sample)*g.weight[i]);
                 if(g.parkerEnabled)weighted=float(double(weighted)*g.parkerWeights[size_t(frameIndex)*g.width+col]);
                 row[col]=weighted;
@@ -464,6 +509,24 @@ void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::ve
             for(uint32_t col=0;col<g.width;++col)filtered[size_t(r)*g.width+col]=float(row[col].real());
         }
     });
+    if(c.verticalSmoothing>0.0f){
+        const float w=c.verticalSmoothing;
+        const float center=1.0f-2.0f*w;
+        c.filteredScratch.swap(filtered);
+        filtered.resize(c.filteredScratch.size());
+        recon::parallel(g.height,[&](uint32_t lo,uint32_t hi){
+            for(uint32_t r=lo;r<hi;++r){
+                const uint32_t rPrev=r>0?r-1:0;
+                const uint32_t rNext=r+1<g.height?r+1:g.height-1;
+                const float* prev=c.filteredScratch.data()+size_t(rPrev)*g.width;
+                const float* curr=c.filteredScratch.data()+size_t(r)*g.width;
+                const float* next=c.filteredScratch.data()+size_t(rNext)*g.width;
+                float* dst=filtered.data()+size_t(r)*g.width;
+                for(uint32_t col=0;col<g.width;++col)
+                    dst[col]=w*prev[col]+center*curr[col]+w*next[col];
+            }
+        });
+    }
 }
 void backproject(ReconContext& c,const float* filtered,const float* b,float* accum){
     auto& p=c.param;auto& g=c.geom;
@@ -476,7 +539,7 @@ void backproject(ReconContext& c,const float* filtered,const float* b,float* acc
             if(!(l>1e-9f))continue;
             const float nu=b[4]+b[5]*vx+b[6]*vy+b[7]*vz,nv=b[8]+b[9]*vx+b[10]*vy+b[11]*vz;
             const float col=(g.idealDistance*nu/l-g.u0)/g.px,row=(g.idealDistance*nv/l-g.v0)/g.py;
-            const float sample=interpolate<float>(filtered,g.width,g.height,col,row),w=g.axisDistance/l;
+            const float sample=sampleFilteredProjection<float>(filtered,g.width,g.height,col,row),w=g.axisDistance/l;
             accum[base+x]+=sample*w*w;
         }
     }});
@@ -500,7 +563,7 @@ void reset(ReconContext& c,bool clearCancellation=true){
     c.convertedDeviceUInt16=false;
     if(clearCancellation)c.cancelled=false;
     c.progressPercent=0;
-    c.accum.clear();c.line.clear();c.filtered.clear();c.completedCuda.clear();
+    c.accum.clear();c.line.clear();c.filtered.clear();c.filteredScratch.clear();c.completedCuda.clear();
     releaseHostOutput(c);c.error.clear();
 }
 ReconResult checkState(ReconContext& c){

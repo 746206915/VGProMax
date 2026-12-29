@@ -403,7 +403,9 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
             << "DataType=" << (request_.DataType == RECON_DATA_FLOAT32 ? "Float32" : "UInt16")
             << "requested=" << BackendName(requestedBackend_);
         ReconParam taskParam = request_;
-        if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting))
+        if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting,
+                                 static_cast<float>(settings_.filterCutoff),
+                                 static_cast<float>(settings_.verticalSmoothing)))
             throw std::runtime_error("Unable to configure the selected FDK filter.");
         vg::app::SharedVolumeOutput sharedOutput;
         if (requireSharedOutput) {

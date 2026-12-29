@@ -198,9 +198,12 @@ app::SharedVolumeOutput VolumeDisplayController::createSharedOutput(std::uint64_
         error = QStringLiteral("旧体数据尚未退役，拒绝分配重建体数据。");
         return {};
     }
-    auto output = canvas3D_.createSharedOutput(byteLength);
+    QString detail;
+    auto output = canvas3D_.createSharedOutput(byteLength, &detail);
     if (!output)
-        error = QStringLiteral("无法创建重建与 MPR/3D 共用的全分辨率缓冲；GPU 和系统内存均不可用。");
+        error = detail.isEmpty()
+            ? QStringLiteral("无法分配全分辨率体数据缓冲；CUDA 显存和系统内存均不可用。")
+            : detail;
     else
         error.clear();
     return output;
@@ -312,9 +315,12 @@ bool VolumeDisplayController::installCuda(app::CudaVolume candidate, MprWorkspac
     // The 3D transfer function is independent of the MPR window.
     const auto [displayLow, displayHigh] = displayEndpoints(range);
     installCuda3D(++cudaVolumeRevision_, displayLow, displayHigh, 25);
-    volumeInfo_.setText(QStringLiteral("体数据已加载到 CUDA"));
-    qCDebug(displayVolumeLifecycle) << "FDK: shared reconstruction volume installed"
-                                    << (systemMemory ? "system memory" : "device memory") << device << bytes;
+    volumeInfo_.setText(systemMemory
+        ? QStringLiteral("体数据已加载到内存（3D 128MB 代理）")
+        : QStringLiteral("体数据已加载到 CUDA（3D 128MB 代理）"));
+    qCDebug(displayVolumeLifecycle) << "FDK: reconstruction volume installed"
+                                    << (systemMemory ? "system memory" : "CUDA VRAM")
+                                    << device << bytes;
     return true;
 }
 
@@ -376,6 +382,7 @@ bool VolumeDisplayController::tryInstallImportedShared(RawVolumeData& candidate,
     }
     const auto scalarType = candidate.type == RawScalarType::UInt16 ? vg::imaging::ScalarType::UInt16
                                                                     : vg::imaging::ScalarType::Float32;
+    const bool systemMemory = output.systemMemory;
     app::CudaVolume volume = app::CudaVolume::FromSharedOutput(std::move(output), hostGeometry(candidate),
                                                                scalarType, byteLength);
     if (!volume) {
@@ -383,7 +390,10 @@ bool VolumeDisplayController::tryInstallImportedShared(RawVolumeData& candidate,
         return false;
     }
     app::AppSliceSession session;
-    if (!session.install(app::CudaVolumeRef(volume), &error)) {
+    const bool sliceInstalled = systemMemory
+        ? session.installSharedHost(app::CudaVolumeRef(volume), &error)
+        : session.install(app::CudaVolumeRef(volume), &error);
+    if (!sliceInstalled) {
         error.clear();
         return false;
     }
@@ -427,7 +437,9 @@ bool VolumeDisplayController::tryInstallImportedShared(RawVolumeData& candidate,
     mpr.installVolume(std::move(*prepared));
     ++cudaVolumeRevision_;
     installCuda3D(cudaVolumeRevision_, low, high, 25);
-    volumeInfo_.setText(QStringLiteral("体数据已加载到 CUDA（MPR 与 3D 共享显存）"));
+    volumeInfo_.setText(systemMemory
+        ? QStringLiteral("体数据已加载到内存（3D 128MB 代理）")
+        : QStringLiteral("体数据已加载到 CUDA（3D 128MB 代理）"));
     return true;
 #else
     Q_UNUSED(candidate);

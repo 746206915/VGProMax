@@ -35,8 +35,8 @@ void GrayscaleWindowController::installProjectionHistogram(const app::AppProject
     const auto range = projection.mappedRange();
     installHistogram(projection_, gray_sampling::sampleHistogram(projection.type(),
                      std::array{std::as_bytes(projection.bytes())}, range),
-                     range ? QStringLiteral("投影专用：原始投影栈分段抽样，范围取自导入时的全栈统计")
-                           : QStringLiteral("投影专用：原始投影栈分段抽样，范围取自样本"));
+                     range ? QStringLiteral("范围取自导入时的全栈统计")
+                           : QStringLiteral("范围取自样本"));
 }
 
 void GrayscaleWindowController::clearProjectionHistogram() {

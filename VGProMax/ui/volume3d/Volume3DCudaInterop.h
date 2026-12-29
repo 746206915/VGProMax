@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <stop_token>
+#include <string>
 
 #if defined(_WIN32) && defined(VGPRO_VOLUME3D_CUDA_INTEROP)
 namespace vg::volume3d::cuda {
@@ -42,15 +43,27 @@ public:
 
 std::unique_ptr<BufferMapping> importBuffer(int ordinal, void* memoryHandle, std::uint64_t allocationBytes,
                                             void* writableSemaphoreHandle, void* readySemaphoreHandle);
-std::unique_ptr<BufferMapping> registerHostBuffer(int ordinal, void* hostPointer, std::uint64_t byteLength,
-                                                  void* writableSemaphoreHandle, void* readySemaphoreHandle);
 
-bool createSharedBuffer(int ordinal, std::uint64_t byteLength, bool permitSystemMemory,
-                        app::SharedVolumeOutput& output) noexcept;
-void destroySharedBuffer(app::SharedVolumeOutput& output) noexcept;
+// Allocate a full-resolution CUDA volume (preferring native VRAM via cuMemAlloc,
+// falling back to single-pinned system memory within safe OS/WDDM limits).
+bool createStandaloneOutput(int ordinal, std::uint64_t byteLength,
+                            app::SharedVolumeOutput& output,
+                            std::string* diagnostic = nullptr) noexcept;
 
-// Copy host voxels into a freshly created shared output and signal the Vulkan
-// ready semaphore. Synchronous; call on the thread that created `output`.
+// Compute proportional 3D proxy dimensions whose byte length fits within budgetBytes.
+std::array<std::uint32_t, 3> computeProxyDimensions(const std::array<std::uint32_t, 3>& sourceDims,
+                                                    std::size_t scalarBytes,
+                                                    std::uint64_t budgetBytes) noexcept;
+
+// Downsample a completed full-resolution CUDA volume (device or pinned host)
+// into a Vulkan/CUDA shared 3D proxy buffer of dimensions proxyDims.
+bool downsampleToSharedProxy(const app::CudaVolumeView& source,
+                             const std::array<std::uint32_t, 3>& proxyDims,
+                             void* dstDevicePointer,
+                             void* dstHostPointer,
+                             bool dstSystemMemory) noexcept;
+
+// Copy host voxels into a freshly created CUDA output. Synchronous.
 bool uploadSharedHost(app::SharedVolumeOutput& output, const void* host, std::uint64_t byteLength) noexcept;
 
 // The caller owns the three NT handles. The imported image is never backed by

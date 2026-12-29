@@ -481,11 +481,24 @@ private:
         filterType_->setObjectName(QStringLiteral("reconParamFilterType"));
         filterType_->addItem(QStringLiteral("Ramp（RTK / Kak-Slaney）"), RECON_FILTER_RAMP);
         filterType_->addItem(QStringLiteral("Hann Ram-Lak"), RECON_FILTER_HANN_RAM_LAK);
-        filterType_->setCurrentIndex(filterType_->findData(static_cast<int>(draft_.filterType)));
+        filterType_->addItem(QStringLiteral("Hann Ram-Lak（SSSSS 重建尺度）"), RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE);
+        filterType_->addItem(QStringLiteral("Cosine（SSSSS 重建尺度）"), RECON_FILTER_COSINE_SSSSS_SCALE);
+        filterType_->addItem(QStringLiteral("Hamming（SSSSS 重建尺度）"), RECON_FILTER_HAMMING_SSSSS_SCALE);
+        const ReconFilterType selectedFilter = draft_.filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE
+            ? RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE : draft_.filterType;
+        filterType_->setCurrentIndex(filterType_->findData(static_cast<int>(selectedFilter)));
         reads_.push_back([this] {
             draft_.filterType = static_cast<ReconFilterType>(filterType_->currentData().toInt());
         });
         filterForm->addRow(QStringLiteral("滤波方式"), filterType_);
+        auto* cutoffBox = real(filter, "reconParamFilterCutoff", 0.05, 1.0, 2, draft_.filterCutoff);
+        cutoffBox->setSingleStep(0.05);
+        cutoffBox->setToolTip(QStringLiteral("归一化 Nyquist 截止频率（0.05–1.00）。默认 1.00；降至 0.75–0.85 可明显压制水平高频颗粒噪点并保持金属边界清晰。"));
+        filterForm->addRow(QStringLiteral("滤波截止频率"), cutoffBox);
+        auto* vSmoothBox = real(filter, "reconParamVerticalSmoothing", 0.0, 0.25, 3, draft_.verticalSmoothing);
+        vSmoothBox->setSingleStep(0.05);
+        vSmoothBox->setToolTip(QStringLiteral("投影域沿探测器垂直（v）方向的 3 点抗混叠平滑侧权重 w（核 [w, 1-2w, w]）。0 为关闭；推荐 0.15（[0.15, 0.70, 0.15]）用于抑制单层轴向噪点。"));
+        filterForm->addRow(QStringLiteral("垂直抗混叠平滑"), vSmoothBox);
         body->addWidget(filter);
         const std::array forms{form, rawForm, filterForm};
         int labelColumnWidth = 0;
@@ -790,6 +803,10 @@ QString ReconPanel::parametersError(const ParameterValues& values) const {
     else if (loadedProjectionDimensions_[0] && (p.ImageWidth != loadedProjectionDimensions_[0] ||
              p.ImageHeight != loadedProjectionDimensions_[1] || p.ImageQuantity != loadedProjectionDimensions_[2]))
         error = QStringLiteral("投影宽度、高度和帧数必须与已加载数据一致。");
+    else if (!std::isfinite(settings.filterCutoff) || !(settings.filterCutoff > 0.0 && settings.filterCutoff <= 1.0))
+        error = QStringLiteral("滤波截止频率必须在 (0, 1] 范围内。");
+    else if (!std::isfinite(settings.verticalSmoothing) || settings.verticalSmoothing < 0.0 || settings.verticalSmoothing > 0.25)
+        error = QStringLiteral("垂直抗混叠平滑权重必须在 [0, 0.25] 范围内。");
     else if (!settings.brightField.path.isEmpty() && !QFileInfo(settings.brightField.path).isFile())
         error = QStringLiteral("明场文件不存在或不是普通文件。请在「校正」页重新选择，或清除后使用默认明场。");
     return error;
@@ -822,6 +839,8 @@ ReconPanel::ReconstructionSettings ReconPanel::ParameterValues::snapshot() const
     result.brightField = brightField;
     result.parkerWeighting = parkerWeighting;
     result.filterType = filterType;
+    result.filterCutoff = filterCutoff;
+    result.verticalSmoothing = verticalSmoothing;
     return result;
 }
 
@@ -884,7 +903,8 @@ bool ReconPanel::saveParametersJson(const QString& path, QString& error) const {
                      {"centerOffsetMm", values.pose.offsetMm}, {"rotationDegrees", values.pose.rotationDegrees},
                      {"dataType", values.dataType}}},
         {"fdk", {{"backend", static_cast<int>(values.backend)},
-                  {"parkerWeighting", values.parkerWeighting}, {"filterType", static_cast<int>(values.filterType)}}},
+                  {"parkerWeighting", values.parkerWeighting}, {"filterType", static_cast<int>(values.filterType)},
+                  {"filterCutoff", values.filterCutoff}, {"verticalSmoothing", values.verticalSmoothing}}},
         {"brightField", {{"path", values.brightField.path.toUtf8().toStdString()},
                           {"sourceBigEndian", values.brightField.sourceBigEndian},
                           {"headerOffset", values.brightField.headerOffset}}}
@@ -1009,7 +1029,22 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
     }
     draft.backend = static_cast<BackendSelection>(backend);
     draft.parkerWeighting = parker->get<bool>();
-    draft.filterType = static_cast<ReconFilterType>(filter);
+    draft.filterType = filter == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE
+        ? RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE : static_cast<ReconFilterType>(filter);
+    draft.filterCutoff = 1.0;
+    if (reconstruction->contains("filterCutoff")) {
+        if (!readJsonNumber(*reconstruction, "filterCutoff", draft.filterCutoff)) {
+            error = QStringLiteral("FDK 滤波截止频率格式无效。");
+            return false;
+        }
+    }
+    draft.verticalSmoothing = 0.0;
+    if (reconstruction->contains("verticalSmoothing")) {
+        if (!readJsonNumber(*reconstruction, "verticalSmoothing", draft.verticalSmoothing)) {
+            error = QStringLiteral("FDK 垂直平滑参数格式无效。");
+            return false;
+        }
+    }
     const auto brightPath = brightField->find("path");
     const auto endian = brightField->find("sourceBigEndian");
     std::uint64_t headerOffset = 0;
@@ -1030,7 +1065,13 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
         error = QStringLiteral("重建后端策略无效。");
         return false;
     }
-    if ((draft.filterType != RECON_FILTER_RAMP && draft.filterType != RECON_FILTER_HANN_RAM_LAK) ||
+    if ((draft.filterType != RECON_FILTER_RAMP && draft.filterType != RECON_FILTER_HANN_RAM_LAK &&
+         draft.filterType != RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE &&
+         draft.filterType != RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE &&
+         draft.filterType != RECON_FILTER_COSINE_SSSSS_SCALE &&
+         draft.filterType != RECON_FILTER_HAMMING_SSSSS_SCALE) ||
+        !std::isfinite(draft.filterCutoff) || !(draft.filterCutoff > 0.0 && draft.filterCutoff <= 1.0) ||
+        !std::isfinite(draft.verticalSmoothing) || draft.verticalSmoothing < 0.0 || draft.verticalSmoothing > 0.25 ||
         headerOffset > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
         draft.sdd > 1000000 || draft.sod > 1000000 || draft.px > 10000 || draft.py > 10000 ||
         std::abs(draft.startAngle) > 100000 || draft.angleExtent > 100000 ||

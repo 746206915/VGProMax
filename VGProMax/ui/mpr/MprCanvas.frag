@@ -55,12 +55,18 @@ void main() {
     if (any(lessThan(sourceUv, vec2(0.0))) || any(greaterThanEqual(sourceUv, vec2(1.0))))
         discard;
     float value;
+    ivec2 size = textureSize(imageSampler, 0);
     if (view.windowLevel.w > 0.5) {
-        ivec2 size = textureSize(imageSampler, 0);
         ivec2 texel = clamp(ivec2(sourceUv * vec2(size)), ivec2(0), size - ivec2(1));
         value = texelFetch(imageSampler, texel, 0).r;
     } else {
-        value = textureLod(imageSampler, sourceUv, 0.0).r;
+        float lod = 0.0;
+        if (view.endpointWindow.w == 0.0) {
+            vec2 fsize = vec2(size);
+            float rho = max(length(view.uv.zw * fsize), length(view.uvStepY.xy * fsize));
+            lod = max(0.0, log2(max(rho, 1.0)));
+        }
+        value = textureLod(imageSampler, sourceUv, lod).r;
     }
     if (view.windowLevel.z != 1.0)
         value *= view.windowLevel.z;

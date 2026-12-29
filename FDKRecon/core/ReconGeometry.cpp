@@ -81,6 +81,15 @@ Geometry::Geometry(const ReconParam& p,bool enableParkerWeighting){
         double pu=filterDistance*dot(e,u)/l,pv=filterDistance*dot(e,v)/l;
         umin=std::min(umin,pu);umax=std::max(umax,pu);vmin=std::min(vmin,pv);vmax=std::max(vmax,pv);
     }
+    // Align the ideal-grid phase to the native detector-center pixel lattice.
+    // Round each lower coverage bound outward so every projected physical
+    // detector corner remains covered after the origin snap.
+    const double detectorCenterCol=(double(p.ImageWidth)-1.0)*0.5;
+    const double detectorCenterRow=(double(p.ImageHeight)-1.0)*0.5;
+    const double originIndexCol=std::ceil(detectorCenterCol-umin/double(p.PxSize));
+    const double originIndexRow=std::ceil(detectorCenterRow-vmin/double(p.PySize));
+    umin=(detectorCenterCol-originIndexCol)*double(p.PxSize);
+    vmin=(detectorCenterRow-originIndexRow)*double(p.PySize);
     double nw=std::ceil((umax-umin)/p.PxSize-1e-10)+1,nh=std::ceil((vmax-vmin)/p.PySize-1e-10)+1;
     if(!(nw>=2&&nh>=2&&nw<0x40000000&&nh<0x40000000))throw std::invalid_argument("ideal detector dimensions overflow");
     width=uint32_t(nw);height=uint32_t(nh);
