@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QIcon>
 #include <QEvent>
 #include <QPointer>
 #include <QScopedValueRollback>
@@ -127,6 +128,7 @@ int runApplication() {
     StartupApplication app(argc, __argv);
     QCoreApplication::setOrganizationName(QStringLiteral("VGProMax"));
     QCoreApplication::setApplicationName(QStringLiteral("VGProMax"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/VGProMaxIcon.png")));
     vg::startup::mark("stage QApplication.ready");
     app.setProperty(vg::ui::fluent_detail::appearanceProperty,
                     vg::app::loadAppearanceMode());

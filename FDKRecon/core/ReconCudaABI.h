@@ -19,7 +19,9 @@ RC_API int RC_CALL RSCuda_Create(int device,uint32_t rawW,uint32_t rawH,
     uint32_t nx,uint32_t ny,uint32_t nz,uint32_t viewCount,
     const float* col,const float* row,const float* weight,const float* parkerWeights,
     const double* kernelReal,const double* kernelImag,
+    const double* kernelParkerReal,const double* kernelParkerImag,
     float u0,float v0,float px,float py,float distance,float axisDistance,float verticalSmoothing,
+    int subvoxelSupersampling,
     const uint16_t* light,void* sharedOutput,void* hostAddress,size_t outputBytes,int outputType,int hostMapped,
     void** session,char* error,size_t capacity);
 RC_API int RC_CALL RSCuda_EnableUInt16Output(void* session,char* error,size_t capacity);

@@ -85,7 +85,7 @@ CUDA FDK 可将最终全分辨率输出直接写入 3D 视图创建的共享缓�
 
 系统内存路径要求当前 CUDA/Vulkan 适配器支持外部主机内存导入和 CUDA 主机内存映射；不满足时重建会报告无法创建共享输出，而不会悄悄退回全卷复制。Windows 的“共享 GPU 内存”仍以系统 RAM 为后备，GPU 访问它的吞吐和延迟通常远低于本地显存；这能避免显存压力导致的额外卷副本，但不能让主机内存拥有 VRAM 的性能。仅体素载荷的大小为：`1200³ UInt16` 约 `3.22 GiB`，`800³ Float32` 约 `1.91 GiB`；CUDA 重建工作区、投影数据和每张 MPR 输出仍会占用额外资源。
 
-统一入口的默认 Release 和 Debug 构建均包含 CUDA 重建 DLL，并静态链接 CUDA 运行库。桌面应用通过 `Recon_CreateWithBackend` 请求 `Automatic`。该模式优先使用 CUDA，只有硬件盘点确认没有受支持的 CUDA 设备时才选择 CPU。Vulkan Compute 通过显式后端选择使用。
+统一入口的默认 Release 和 Debug 构建均包含 CUDA 重建 DLL，并静态链接 CUDA 运行库。桌面应用默认显式选择 CUDA。后端预检或重建失败时直接报告错误；用户可在参数中手动切换到 Vulkan Compute 或 CPU 后重试。FDK DLL 的创建和预检接口只接收明确的 CUDA、Vulkan Compute 或 CPU 后端。
 
 ### 启用 Vulkan Compute FDK
 
@@ -123,7 +123,7 @@ Qt 6.12.1 `QVulkanWindow` 呈现同步补丁保存在 `scripts/patches/qtbase-6.
 
 调用工程可引用 `FDKRecon/FDKRecon.vcxproj`，并将 `FDKRecon/include` 加入头文件搜索路径。项目引用负责构建依赖和导入库链接，调用方包含 `ReconApi.h` 即可使用 `Recon_*` 接口。调用方不要定义 `FDKRECON_EXPORTS`，该宏仅供 DLL 本身导出接口使用。部署时将对应配置的 `FDKRecon.dll` 放到调用程序所在目录。
 
-FDK 短扫 Parker 冗余加权通过 `ReconOptions::enableParkerWeighting` 显式启用，默认关闭；参数页提供对应复选框。启用时按实际扇角计算逐帧、逐探测器列权重，要求扫描范围至少为 `180° + 2 × 最大扇角`，不足时创建重建句柄失败并返回原因。完整 360° 扫描不加权。滤波实现位于 `FDKRecon/core/filter`，外部通过 `ReconOptions::filterType` 和 `ReconFilterType` 枚举选择；支持 VG 内置 RTK/Kak-Slaney Ramp（默认）、Hann Ram-Lak，以及 `RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE=2`。Hann Ram-Lak 在 Ramp 频响上乘 Hann 窗，单位和 VG 内置 ramp 一致；type 2 在该频响上乘 `idealDistance / axisDistance`。理想滤波网格的探测器中心采样相位由几何层自动对齐，覆盖下边界向外取整以保留 VG 投影四角。历史值 `RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE=3` 仍由 API 接受，并按 type 2 处理，参数页面会映射到 type 2。CPU、CUDA 和 Vulkan 共用滤波器系数及边界语义。
+FDK 短扫 Parker 冗余加权通过 `ReconOptions::enableParkerWeighting` 显式启用，默认关闭；参数页提供对应复选框。启用时按实际扇角计算逐帧、逐探测器列权重，要求扫描范围至少为 `180° + 2 × 最大扇角`，不足时创建重建句柄失败并返回原因。完整 360° 扫描不加权。滤波实现位于 `FDKRecon/core/filter`，外部通过 `ReconOptions::filterType` 和 `ReconFilterType` 枚举选择；支持 VG 内置 RTK/Kak-Slaney Ramp（默认）、Hann Ram-Lak、几何尺度 Hann、几何尺度 Cosine 和几何尺度 Hamming，公开数值分别为 `0`、`1`、`2`、`4`、`5`。Hann Ram-Lak 在 Ramp 频响上乘 Hann 窗，Cosine 和 Hamming 使用各自窗函数；三种几何尺度滤波在频响生成后统一乘 `idealDistance / axisDistance`。理想滤波网格的探测器中心采样相位由几何层自动对齐，覆盖下边界向外取整以保留 VG 投影四角。历史值 `3` 仍由 API 接受，并按几何尺度 Hann 处理，参数页面会映射到几何尺度 Hann。CPU、CUDA 和 Vulkan 共用滤波器系数及边界语义。
 
 独立切片 DLL 的接入方式见 [VolumeSlice 调用指南](VolumeSlice/README.md)。
 

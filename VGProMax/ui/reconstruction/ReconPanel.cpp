@@ -235,7 +235,6 @@ public:
         auto* header = new QVBoxLayout;
         header->setSpacing(4);
         header->addWidget(heading(this, QStringLiteral("重建参数"), "title"));
-        header->addWidget(heading(this, QStringLiteral("设置扫描与输出。确定仅保存，不会开始重建。"), "caption"));
         root->addLayout(header);
         auto* tabs = tabs_ = role(new QTabWidget(this), "nav");
         tabs->setObjectName(QStringLiteral("reconParameterGroups"));
@@ -398,12 +397,18 @@ private:
         vg::ui::addNumberRow(*scanForm, QStringLiteral("源到转轴参考中心（SOD）"), real(scan, "reconParamSOD", 0, 1000000, 6, draft_.sod), mm);
         vg::ui::addNumberRow(*scanForm, QStringLiteral("起始角"), real(scan, "reconParamStartAngle", -100000, 100000, 6, draft_.startAngle), deg);
         vg::ui::addNumberRow(*scanForm, QStringLiteral("角度范围"), real(scan, "reconParamAngleExtent", 0, 100000, 6, draft_.angleExtent), deg);
-        parker_ = new QCheckBox(QStringLiteral("启用 Parker 短扫冗余加权"), scan);
+        parker_ = new vg::ui::ParameterComboBox(scan);
         parker_->setObjectName(QStringLiteral("reconParamEnableParkerWeighting"));
-        parker_->setChecked(draft_.parkerWeighting);
-        parker_->setToolTip(QStringLiteral("仅对角度范围足以覆盖完整数据的短扫描生效；默认关闭。"));
-        reads_.push_back([this] { draft_.parkerWeighting = parker_->isChecked(); });
-        scanForm->addRow(parker_);
+        parker_->addItem(QStringLiteral("关闭"), RECON_PARKER_OFF);
+        parker_->addItem(QStringLiteral("频率分离 Parker（低噪推荐）"), RECON_PARKER_FREQUENCY_SPLIT);
+        parker_->addItem(QStringLiteral("标准 Parker"), RECON_PARKER_STANDARD);
+        parker_->setCurrentIndex(parker_->findData(draft_.parkerMode));
+        parker_->setToolTip(QStringLiteral("仅对短扫描（角度范围 < 360° 且 ≥ 180° + 2×最大扇角）生效。“频率分离 Parker”仅在低频施加短扫补偿以消除暗阴影与亮度漂移，高频保持全帧等权平均以不放大颗粒噪点。"));
+        reads_.push_back([this] {
+            draft_.parkerMode = parker_->currentData().toInt();
+            draft_.parkerWeighting = draft_.parkerMode != RECON_PARKER_OFF;
+        });
+        scanForm->addRow(QStringLiteral("短扫冗余加权"), parker_);
         auto* direction = new vg::ui::ParameterComboBox(scan);
         direction->setObjectName(QStringLiteral("reconParamRotateDirection"));
         direction->addItem(QStringLiteral("顺时针"), 0);
@@ -481,11 +486,11 @@ private:
         filterType_->setObjectName(QStringLiteral("reconParamFilterType"));
         filterType_->addItem(QStringLiteral("Ramp（RTK / Kak-Slaney）"), RECON_FILTER_RAMP);
         filterType_->addItem(QStringLiteral("Hann Ram-Lak"), RECON_FILTER_HANN_RAM_LAK);
-        filterType_->addItem(QStringLiteral("Hann Ram-Lak（SSSSS 重建尺度）"), RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE);
-        filterType_->addItem(QStringLiteral("Cosine（SSSSS 重建尺度）"), RECON_FILTER_COSINE_SSSSS_SCALE);
-        filterType_->addItem(QStringLiteral("Hamming（SSSSS 重建尺度）"), RECON_FILTER_HAMMING_SSSSS_SCALE);
-        const ReconFilterType selectedFilter = draft_.filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE
-            ? RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE : draft_.filterType;
+        filterType_->addItem(QStringLiteral("Hann Ram-Lak（几何尺度）"), RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE);
+        filterType_->addItem(QStringLiteral("Cosine（几何尺度）"), RECON_FILTER_COSINE_GEOMETRIC_SCALE);
+        filterType_->addItem(QStringLiteral("Hamming（几何尺度）"), RECON_FILTER_HAMMING_GEOMETRIC_SCALE);
+        const ReconFilterType selectedFilter = draft_.filterType == RECON_FILTER_HANN_RAM_LAK_LEGACY
+            ? RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE : draft_.filterType;
         filterType_->setCurrentIndex(filterType_->findData(static_cast<int>(selectedFilter)));
         reads_.push_back([this] {
             draft_.filterType = static_cast<ReconFilterType>(filterType_->currentData().toInt());
@@ -499,6 +504,12 @@ private:
         vSmoothBox->setSingleStep(0.05);
         vSmoothBox->setToolTip(QStringLiteral("投影域沿探测器垂直（v）方向的 3 点抗混叠平滑侧权重 w（核 [w, 1-2w, w]）。0 为关闭；推荐 0.15（[0.15, 0.70, 0.15]）用于抑制单层轴向噪点。"));
         filterForm->addRow(QStringLiteral("垂直抗混叠平滑"), vSmoothBox);
+        auto* subvoxelBox = new QCheckBox(QStringLiteral("启用体素内 4 点超采样（摆正重建降噪）"), filter);
+        subvoxelBox->setObjectName(QStringLiteral("reconParamSubvoxelSupersampling"));
+        subvoxelBox->setChecked(draft_.subvoxelSupersampling);
+        subvoxelBox->setToolTip(QStringLiteral("在单个体素内部（±0.25 体素正则四面体 4 点，不跨层）做各向同性亚像素反投影平均，显著抑制摆正重建时的单层高频颗粒噪点，同时保持极片与金属边缘锐度。"));
+        reads_.push_back([this, subvoxelBox] { draft_.subvoxelSupersampling = subvoxelBox->isChecked(); });
+        filterForm->addRow(QStringLiteral("反投影亚体素抗混叠"), subvoxelBox);
         body->addWidget(filter);
         const std::array forms{form, rawForm, filterForm};
         int labelColumnWidth = 0;
@@ -606,19 +617,18 @@ private:
         body->setContentsMargins(16, 16, 16, 16);
         body->setSpacing(16);
         QFrame* backendCard = nullptr;
-        auto* backendForm = formCard(backendCard, page, QStringLiteral("后端策略"));
+        auto* backendForm = formCard(backendCard, page, QStringLiteral("重建后端"));
         auto* backend = new vg::ui::ParameterComboBox(backendCard);
         backend->setObjectName(QStringLiteral("reconParamBackend"));
-        for (const auto selection : {BackendSelection::Automatic, BackendSelection::ForceCuda,
-                                     BackendSelection::ForceVulkanCompute, BackendSelection::ForceCpu}) {
-            const auto label = selection == BackendSelection::Automatic ? QStringLiteral("自动（优先 CUDA）")
-                : QStringLiteral("强制 %1").arg(actualName(static_cast<ReconBackend>(selection)));
+        for (const auto selection : {BackendSelection::ForceCuda, BackendSelection::ForceVulkanCompute,
+                                     BackendSelection::ForceCpu}) {
+            const auto label = QStringLiteral("强制 %1").arg(actualName(static_cast<ReconBackend>(selection)));
             backend->addItem(label, static_cast<int>(selection));
         }
         backend->setCurrentIndex(backend->findData(static_cast<int>(draft_.backend)));
         reads_.push_back([this, backend] { draft_.backend = static_cast<BackendSelection>(backend->currentData().toInt()); });
-        backendForm->addRow(QStringLiteral("重建后端策略"), backend);
-        backendForm->addRow(heading(backendCard, QStringLiteral("常规重建使用自动选择。调试时可强制指定后端；不可用时不自动回退。"), "caption"));
+        backendForm->addRow(QStringLiteral("后端"), backend);
+        backendForm->addRow(heading(backendCard, QStringLiteral("默认使用 CUDA。后端不可用时会报告错误，可切换后端再试。"), "caption"));
         body->addWidget(backendCard);
         body->addStretch();
     }
@@ -626,7 +636,7 @@ private:
     ReconPanel& panel_;
     ParameterValues draft_;
     QTabWidget* tabs_ = nullptr;
-    QCheckBox* parker_ = nullptr;
+    QComboBox* parker_ = nullptr;
     QComboBox* filterType_ = nullptr;
     QLineEdit* brightPath_ = nullptr;
     QLabel* error_ = nullptr;
@@ -837,10 +847,12 @@ ReconPanel::ReconstructionSettings ReconPanel::ParameterValues::snapshot() const
     p.VoxelxRotate = static_cast<float>(pose.rotationDegrees[0]); p.VoxelyRotate = static_cast<float>(pose.rotationDegrees[1]); p.VoxelzRotate = static_cast<float>(pose.rotationDegrees[2]);
     result.backend = backend;
     result.brightField = brightField;
-    result.parkerWeighting = parkerWeighting;
+    result.parkerMode = parkerMode;
+    result.parkerWeighting = parkerMode != RECON_PARKER_OFF;
     result.filterType = filterType;
     result.filterCutoff = filterCutoff;
     result.verticalSmoothing = verticalSmoothing;
+    result.subvoxelSupersampling = subvoxelSupersampling;
     return result;
 }
 
@@ -903,8 +915,11 @@ bool ReconPanel::saveParametersJson(const QString& path, QString& error) const {
                      {"centerOffsetMm", values.pose.offsetMm}, {"rotationDegrees", values.pose.rotationDegrees},
                      {"dataType", values.dataType}}},
         {"fdk", {{"backend", static_cast<int>(values.backend)},
-                  {"parkerWeighting", values.parkerWeighting}, {"filterType", static_cast<int>(values.filterType)},
-                  {"filterCutoff", values.filterCutoff}, {"verticalSmoothing", values.verticalSmoothing}}},
+                  {"parkerWeighting", values.parkerMode != RECON_PARKER_OFF},
+                  {"parkerMode", values.parkerMode},
+                  {"filterType", static_cast<int>(values.filterType)},
+                  {"filterCutoff", values.filterCutoff}, {"verticalSmoothing", values.verticalSmoothing},
+                  {"subvoxelSupersampling", values.subvoxelSupersampling}}},
         {"brightField", {{"path", values.brightField.path.toUtf8().toStdString()},
                           {"sourceBigEndian", values.brightField.sourceBigEndian},
                           {"headerOffset", values.brightField.headerOffset}}}
@@ -1027,10 +1042,20 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
         error = QStringLiteral("FDK 参数格式无效。");
         return false;
     }
-    draft.backend = static_cast<BackendSelection>(backend);
+    // Backend value 0 meant Automatic in older parameter files. Migrate it to CUDA.
+    draft.backend = backend == 0 ? BackendSelection::ForceCuda : static_cast<BackendSelection>(backend);
     draft.parkerWeighting = parker->get<bool>();
-    draft.filterType = filter == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE
-        ? RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE : static_cast<ReconFilterType>(filter);
+    draft.parkerMode = draft.parkerWeighting ? RECON_PARKER_STANDARD : RECON_PARKER_OFF;
+    if (reconstruction->contains("parkerMode")) {
+        if (!readJsonInt(*reconstruction, "parkerMode", draft.parkerMode) ||
+            draft.parkerMode < RECON_PARKER_OFF || draft.parkerMode > RECON_PARKER_FREQUENCY_SPLIT) {
+            error = QStringLiteral("FDK 短扫冗余加权模式无效。");
+            return false;
+        }
+        draft.parkerWeighting = draft.parkerMode != RECON_PARKER_OFF;
+    }
+    draft.filterType = filter == RECON_FILTER_HANN_RAM_LAK_LEGACY
+        ? RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE : static_cast<ReconFilterType>(filter);
     draft.filterCutoff = 1.0;
     if (reconstruction->contains("filterCutoff")) {
         if (!readJsonNumber(*reconstruction, "filterCutoff", draft.filterCutoff)) {
@@ -1044,6 +1069,15 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
             error = QStringLiteral("FDK 垂直平滑参数格式无效。");
             return false;
         }
+    }
+    draft.subvoxelSupersampling = false;
+    if (reconstruction->contains("subvoxelSupersampling")) {
+        const auto subvoxel = reconstruction->find("subvoxelSupersampling");
+        if (!subvoxel->is_boolean()) {
+            error = QStringLiteral("FDK 亚体素超采样参数格式无效。");
+            return false;
+        }
+        draft.subvoxelSupersampling = subvoxel->get<bool>();
     }
     const auto brightPath = brightField->find("path");
     const auto endian = brightField->find("sourceBigEndian");
@@ -1060,16 +1094,16 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
     draft.brightField.height = loadedProjectionDimensions_[1];
     draft.brightField.sourceBigEndian = endian->get<bool>();
     draft.brightField.headerOffset = headerOffset;
-    if (draft.backend != BackendSelection::Automatic && draft.backend != BackendSelection::ForceCuda &&
+    if (draft.backend != BackendSelection::ForceCuda &&
         draft.backend != BackendSelection::ForceVulkanCompute && draft.backend != BackendSelection::ForceCpu) {
         error = QStringLiteral("重建后端策略无效。");
         return false;
     }
     if ((draft.filterType != RECON_FILTER_RAMP && draft.filterType != RECON_FILTER_HANN_RAM_LAK &&
-         draft.filterType != RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE &&
-         draft.filterType != RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE &&
-         draft.filterType != RECON_FILTER_COSINE_SSSSS_SCALE &&
-         draft.filterType != RECON_FILTER_HAMMING_SSSSS_SCALE) ||
+         draft.filterType != RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE &&
+         draft.filterType != RECON_FILTER_HANN_RAM_LAK_LEGACY &&
+         draft.filterType != RECON_FILTER_COSINE_GEOMETRIC_SCALE &&
+         draft.filterType != RECON_FILTER_HAMMING_GEOMETRIC_SCALE) ||
         !std::isfinite(draft.filterCutoff) || !(draft.filterCutoff > 0.0 && draft.filterCutoff <= 1.0) ||
         !std::isfinite(draft.verticalSmoothing) || draft.verticalSmoothing < 0.0 || draft.verticalSmoothing > 0.25 ||
         headerOffset > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
@@ -1106,7 +1140,6 @@ bool ReconPanel::loadParametersJson(const QString& path, QString& error) {
 }
 
 ReconPanel::BackendSelection ReconPanel::backendSelection() const { return values_.backend; }
-bool ReconPanel::debugBackendOverride() const { return values_.backend != BackendSelection::Automatic; }
 bool ReconPanel::isRunning() const noexcept { return running_; }
 
 void ReconPanel::setProjectionDimensions(unsigned int width, unsigned int height, unsigned int fullWidth,
@@ -1188,24 +1221,17 @@ void ReconPanel::updateFooterState() {
 
 void ReconPanel::setBackendSelection(BackendSelection selection) {
     if (running_ || selection == values_.backend ||
-        (selection != BackendSelection::Automatic && actualName(static_cast<ReconBackend>(selection)).isEmpty())) return;
+        actualName(static_cast<ReconBackend>(selection)).isEmpty()) return;
     if (dialog_) dialog_->reject();
     values_.backend = selection;
     publishParameters();
     Q_EMIT backendSelectionChanged(selection);
 }
 
-void ReconPanel::setDebugBackendOverride(bool enabled) {
-    // Turning debugging off is used by the controller; turning it on must
-    // always involve choosing an explicit backend in the parameters dialog.
-    if (!enabled) setBackendSelection(BackendSelection::Automatic);
-}
-
 void ReconPanel::updateBackendPolicy() {
     const auto requested = running_ ? requestedBackend_ : backendSelection();
     const auto explicitName = actualName(static_cast<ReconBackend>(requested));
-    backendPolicy_->setText(explicitName.isEmpty() ? QStringLiteral("重建策略：自动（优先 CUDA）")
-        : QStringLiteral("重建策略：调试指定 %1").arg(explicitName));
+    backendPolicy_->setText(QStringLiteral("重建后端：%1").arg(explicitName));
 }
 
 void ReconPanel::setProjectionInput(const std::array<unsigned int, 3>& dimensions, const QString& error) {

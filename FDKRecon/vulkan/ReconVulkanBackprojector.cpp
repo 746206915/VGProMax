@@ -30,11 +30,13 @@ struct PushConstants {
     float axisDistance;
     uint32_t first;
     uint32_t count;
+    uint32_t subvoxelSupersampling;
 };
-static_assert(sizeof(PushConstants) == 96);
+static_assert(sizeof(PushConstants) == 100);
 static_assert(offsetof(PushConstants, dimensions) == 48);
 static_assert(offsetof(PushConstants, detector) == 64);
 static_assert(offsetof(PushConstants, first) == 88);
+static_assert(offsetof(PushConstants, subvoxelSupersampling) == 96);
 
 void check(VkResult result, const char* operation,
            ReconResult failure = RECON_INTERNAL_ERROR) {
@@ -395,7 +397,8 @@ std::string_view VulkanBackprojector::deviceName() const noexcept {
     return impl_->properties.deviceName;
 }
 
-void VulkanBackprojector::configure(const ReconParam& parameters, const Geometry& geometry) {
+void VulkanBackprojector::configure(const ReconParam& parameters, const Geometry& geometry,
+                                    bool subvoxelSupersampling) {
     if (parameters.DataType != RECON_DATA_FLOAT32 && parameters.DataType != RECON_DATA_UINT16)
         throw std::invalid_argument("Vulkan FDK supports Float32 and UInt16 host output");
     auto& state = *impl_;
@@ -410,6 +413,7 @@ void VulkanBackprojector::configure(const ReconParam& parameters, const Geometry
     state.constants.detector = {geometry.idealDistance, geometry.u0, geometry.v0, geometry.px};
     state.constants.rowSpacing = geometry.py;
     state.constants.axisDistance = geometry.axisDistance;
+    state.constants.subvoxelSupersampling = subvoxelSupersampling ? 1u : 0u;
 }
 
 void VulkanBackprojector::begin() {

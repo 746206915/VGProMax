@@ -138,8 +138,9 @@ public:
     // Copies projections (and optional lightImage) before returning.
     bool Start(const ReconParam& param, const std::vector<uint16_t>& projections, bool useCuda);
     bool Start(const ReconParam& param, const std::vector<uint16_t>& projections, ReconBackend backend);
-    bool SetFilterType(ReconFilterType filterType, bool enableParkerWeighting = false,
-                       float filterCutoff = 1.0f, float verticalSmoothing = 0.0f);
+    bool SetFilterType(ReconFilterType filterType, int parkerMode = RECON_PARKER_OFF,
+                       float filterCutoff = 1.0f, float verticalSmoothing = 0.0f,
+                       bool enableSubvoxelSupersampling = false);
     // Retains the projection owner, not a copy of the pixels. Copies lightImage.
     bool StartWithHostOutput(const ReconParam& param, ProjectionInput projections,
                              ReconBackend backend, OutputAllocator allocateOutput);
@@ -180,14 +181,16 @@ private:
     std::condition_variable selectionGate_;
     std::thread worker_;
     ReconParam param_{};
-    ReconFilterType filterType_ = RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE;
-    bool enableParkerWeighting_ = false;
+    ReconFilterType filterType_ = RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE;
+    int parkerMode_ = RECON_PARKER_OFF;
     float filterCutoff_ = 1.0f;
     float verticalSmoothing_ = 0.0f;
-    ReconFilterType activeFilterType_ = RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE;
-    bool activeParkerWeighting_ = false;
+    bool enableSubvoxelSupersampling_ = false;
+    ReconFilterType activeFilterType_ = RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE;
+    int activeParkerMode_ = RECON_PARKER_OFF;
     float activeFilterCutoff_ = 1.0f;
     float activeVerticalSmoothing_ = 0.0f;
+    bool activeSubvoxelSupersampling_ = false;
     ProjectionInput projections_;
     // Storage for the owning Start(...) overload. Keeping this buffer as a
     // task member avoids a second ownership mechanism for copied projections.
@@ -200,7 +203,7 @@ private:
     std::size_t sharedOutputBytes_ = 0;
     bool keepCudaResident_ = false;
     bool convertFloat32DeviceOutputToUInt16_ = false;
-    ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;
+    ReconBackend requestedBackend_ = RECON_BACKEND_CUDA;
     bool cancelRequested_ = false;
     bool selectionAcknowledged_ = false;
     bool resultAvailable_ = false;

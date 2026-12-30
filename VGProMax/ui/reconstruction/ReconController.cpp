@@ -254,7 +254,6 @@ void ReconController::start() {
     if (!brightField.path.isEmpty()) brightField.path = QFileInfo(brightField.path).absoluteFilePath();
     const auto id = requestId_ = NextRequestId();
     backendAnnounced_ = false;
-    probeCpuReason_.clear();
     const QPointer<ReconController> guard(this);
     phase_ = Phase::Preparing;
     panel_->clearError();
@@ -289,30 +288,22 @@ void ReconController::start() {
         fail(QStringLiteral("No reconstruction result handler is available."));
         return;
     }
-    if (requestedBackend_ == RECON_BACKEND_CUDA && !installDeviceVolume_) {
-        fail(QStringLiteral("No resident CUDA result handler is available."));
-        return;
-    }
     if (!runStartGate(StartStage::CheckAvailability)) return;
 
-    // This does not create a reconstruction handle or allocate a result volume.
-    // The preflight predicts neither residence nor the actual backend of a future
-    // handle; do not publish it as an actual selection or force its result.
+    // Probe only the explicitly selected backend before the task starts. This
+    // preflight does not create a handle or reserve its output.
     ReconBackend probed = RECON_BACKEND_NONE;
     const auto probeCode = Recon_ProbeBackend(requestedBackend_, request_.deviceId, &probed, nullptr, 0);
+    const auto probeDiagnostic = probeCode == RECON_SUCCESS
+        ? QString{} : QString::fromUtf8(Recon_GetLastError(nullptr));
     LogLoadedReconModules();
-    // The pointer is thread-local and valid only until the next engine operation.
-    // Own the UTF-8 diagnostic now, before reading input or dispatching work.
-    const bool autoCpu = requestedBackend_ == RECON_BACKEND_AUTOMATIC && probed == RECON_BACKEND_CPU;
-    const auto probeDiagnostic = probeCode != RECON_SUCCESS || autoCpu
-        ? QString::fromUtf8(Recon_GetLastError(nullptr)) : QString{};
     if (probeCode != RECON_SUCCESS) {
         productLog::event(productLog::Level::Error, "error.recon.backend.probe", probeCode);
         fail(QStringLiteral("重建后端预检失败：%1。现有体数据未改变。")
                  .arg(probeDiagnostic.isEmpty() ? QStringLiteral("无法使用请求的后端") : probeDiagnostic));
         return;
     }
-    if (autoCpu) probeCpuReason_ = probeDiagnostic;
+    requestedBackend_ = probed;
     if (probed != RECON_BACKEND_CUDA && request_.DataType == RECON_DATA_UINT16) {
         fail(QStringLiteral("UInt16 自动窗输出需要 CUDA 驻留重建，请选择可用的 CUDA 后端。现有体数据未改变。"));
         return;
@@ -403,9 +394,10 @@ void ReconController::prepareAndRun(const ReconPanel::BrightFieldInput& input, b
             << "DataType=" << (request_.DataType == RECON_DATA_FLOAT32 ? "Float32" : "UInt16")
             << "requested=" << BackendName(requestedBackend_);
         ReconParam taskParam = request_;
-        if (!task_.SetFilterType(settings_.filterType, settings_.parkerWeighting,
+        if (!task_.SetFilterType(settings_.filterType, settings_.parkerMode,
                                  static_cast<float>(settings_.filterCutoff),
-                                 static_cast<float>(settings_.verticalSmoothing)))
+                                 static_cast<float>(settings_.verticalSmoothing),
+                                 settings_.subvoxelSupersampling))
             throw std::runtime_error("Unable to configure the selected FDK filter.");
         vg::app::SharedVolumeOutput sharedOutput;
         if (requireSharedOutput) {
@@ -546,25 +538,13 @@ void ReconController::publishActualBackend(std::uint64_t id, const ReconTask::Ba
         else if (selection.cudaDeviceOrdinal >= 0)
             backend = QStringLiteral("CUDA · 设备 %1").arg(selection.cudaDeviceOrdinal);
     }
-    QString reason;
-    if (selection.selectedBackend == RECON_BACKEND_CPU) {
-        if (selection.requestedBackend == RECON_BACKEND_AUTOMATIC) {
-            const auto detail = selection.backendFallbackReason.empty()
-                ? probeCpuReason_ : QString::fromStdString(selection.backendFallbackReason);
-            if (!detail.isEmpty())
-                qCDebug(reconBackendDiagnostics).noquote() << "Request" << id << "FDK Auto -> CPU:" << detail;
-            reason = QStringLiteral("未检测到本版本支持的 CUDA 计算设备，已自动使用 CPU。");
-        } else if (selection.requestedBackend == RECON_BACKEND_CPU) {
-            reason = QStringLiteral("调试指定 CPU");
-        }
-    }
     qCWarning(reconBackendDiagnostics).noquote()
         << "FDK backend selection: requested=" << BackendName(selection.requestedBackend)
         << "(" << static_cast<int>(selection.requestedBackend) << ") actual=" << backend
         << "(" << static_cast<int>(selection.selectedBackend) << ")";
     LogLoadedReconModules();
     const QPointer<ReconController> guard(this);
-    panel_->setReconActualBackend(id, backend, reason);
+    panel_->setReconActualBackend(id, backend, {});
     if (guard && id == requestId_ && phase_ != Phase::Idle)
         task_.AcknowledgeSelection();
 }
@@ -669,9 +649,6 @@ void ReconController::finish(const QString& status, const QString& error) {
     const QPointer<ReconController> guard(this);
     if (panel_) {
         panel_->finishReconRequest(requestId_, backendAnnounced_ ? status : status + QStringLiteral("（尚未启动）"));
-        if (!guard) return;
-        // Consume a temporary debug override; a later ordinary start is Auto.
-        if (panel_ && panel_->debugBackendOverride()) panel_->setDebugBackendOverride(false);
         if (!guard) return;
         // Changing the options can revalidate the panel and clear an old error.
         // Publish this request's runtime diagnostic after the reset.

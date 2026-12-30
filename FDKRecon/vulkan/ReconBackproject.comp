@@ -20,6 +20,7 @@ layout(push_constant) uniform Backprojection {
     float axisDistance;
     uint first;
     uint count;
+    uint subvoxelSupersampling;
 } parameters;
 
 float affine(vec4 coefficients, vec3 voxel) {
@@ -50,6 +51,18 @@ float sampleFilteredProjection(float col, float row) {
     return sampleValue;
 }
 
+float backprojectPoint(vec3 voxel) {
+    float distance = affine(parameters.beam, voxel);
+    if (!(distance > 1e-9)) return 0.0;
+
+    precise float col = (parameters.detector.x * affine(parameters.horizontal, voxel) / distance
+        - parameters.detector.y) / parameters.detector.w;
+    precise float row = (parameters.detector.x * affine(parameters.vertical, voxel) / distance
+        - parameters.detector.z) / parameters.rowSpacing;
+    precise float weight = parameters.axisDistance / distance;
+    return sampleFilteredProjection(col, row) * weight * weight;
+}
+
 void main() {
     uint offset = gl_GlobalInvocationID.x;
     if (offset >= parameters.count) return;
@@ -58,14 +71,16 @@ void main() {
     uint yz = index / parameters.dimensions.x;
     vec3 voxel = vec3(index % parameters.dimensions.x,
         yz % parameters.dimensions.y, yz / parameters.dimensions.y);
-    float distance = affine(parameters.beam, voxel);
-    if (!(distance > 1e-9)) return;
-
-    precise float col = (parameters.detector.x * affine(parameters.horizontal, voxel) / distance
-        - parameters.detector.y) / parameters.detector.w;
-    precise float row = (parameters.detector.x * affine(parameters.vertical, voxel) / distance
-        - parameters.detector.z) / parameters.rowSpacing;
-    precise float weight = parameters.axisDistance / distance;
-    precise float sum = volume.voxels[index] + sampleFilteredProjection(col, row) * weight * weight;
+    precise float contrib;
+    if (parameters.subvoxelSupersampling == 0u) {
+        contrib = backprojectPoint(voxel);
+    } else {
+        precise float s0 = backprojectPoint(voxel + vec3( 0.25,  0.25,  0.25));
+        precise float s1 = backprojectPoint(voxel + vec3( 0.25, -0.25, -0.25));
+        precise float s2 = backprojectPoint(voxel + vec3(-0.25,  0.25, -0.25));
+        precise float s3 = backprojectPoint(voxel + vec3(-0.25, -0.25,  0.25));
+        contrib = (s0 + s1 + s2 + s3) * 0.25;
+    }
+    precise float sum = volume.voxels[index] + contrib;
     volume.voxels[index] = sum;
 }

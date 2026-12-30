@@ -26,7 +26,7 @@ public:
     ~VulkanBackprojector();
 
     std::string_view deviceName() const noexcept;
-    void configure(const ReconParam& parameters, const Geometry& geometry);
+    void configure(const ReconParam& parameters, const Geometry& geometry, bool subvoxelSupersampling = false);
     void begin();
     bool accumulate(std::span<const float> filtered, const std::array<float, 12>& coefficients,
                     const std::atomic<bool>& cancelled);

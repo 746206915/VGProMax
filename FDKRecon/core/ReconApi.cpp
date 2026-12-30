@@ -9,9 +9,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <cwctype>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -21,14 +19,6 @@
 #include <utility>
 #include <vector>
 #include <cstdint>
-#ifdef _WIN32
-#include <windows.h>
-#include <setupapi.h>
-#if defined(_MSC_VER)
-#pragma comment(lib, "setupapi.lib")
-#endif
-#endif
-
 #if defined(FDKRECON_EXPORTS) && defined(_MSC_VER) && defined(_M_X64)
 // Keep the published ordinals 1–15 as well as the exported names intact.
 // Assign all entries explicitly; MSVC otherwise starts implicit ordinals at
@@ -133,8 +123,7 @@ struct CudaFunctions {
 };
 
 bool isValidBackend(ReconBackend backend) {
-    return backend == RECON_BACKEND_AUTOMATIC ||
-           backend == RECON_BACKEND_CUDA ||
+    return backend == RECON_BACKEND_CUDA ||
            backend == RECON_BACKEND_VULKAN_COMPUTE ||
            backend == RECON_BACKEND_CPU;
 }
@@ -142,17 +131,17 @@ bool isValidBackend(ReconBackend backend) {
 bool isValidFilterType(int filterType) {
     return filterType == RECON_FILTER_RAMP ||
            filterType == RECON_FILTER_HANN_RAM_LAK ||
-           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE ||
-           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE ||
-           filterType == RECON_FILTER_COSINE_SSSSS_SCALE ||
-           filterType == RECON_FILTER_HAMMING_SSSSS_SCALE;
+           filterType == RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE ||
+           filterType == RECON_FILTER_HANN_RAM_LAK_LEGACY ||
+           filterType == RECON_FILTER_COSINE_GEOMETRIC_SCALE ||
+           filterType == RECON_FILTER_HAMMING_GEOMETRIC_SCALE;
 }
 
-bool usesSssssFilterScale(ReconFilterType filterType) {
-    return filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE ||
-           filterType == RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE ||
-           filterType == RECON_FILTER_COSINE_SSSSS_SCALE ||
-           filterType == RECON_FILTER_HAMMING_SSSSS_SCALE;
+bool usesGeometricFilterScale(ReconFilterType filterType) {
+    return filterType == RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE ||
+           filterType == RECON_FILTER_HANN_RAM_LAK_LEGACY ||
+           filterType == RECON_FILTER_COSINE_GEOMETRIC_SCALE ||
+           filterType == RECON_FILTER_HAMMING_GEOMETRIC_SCALE;
 }
 
 double resolveFilterCutoff(const ReconOptions* options) {
@@ -164,11 +153,16 @@ float resolveVerticalSmoothing(const ReconOptions* options) {
     return options ? options->verticalSmoothing : 0.0f;
 }
 
+bool resolveSubvoxelSupersampling(const ReconOptions* options) {
+    return options && options->enableSubvoxelSupersampling == 1;
+}
+
 // Options arrive through the C ABI and are shared by both creation entry
 // points. Keep this validation in one place so the two wrappers cannot drift.
 void validateOptions(const ReconOptions* options) {
-    if (options && (options->enableParkerWeighting < 0 || options->enableParkerWeighting > 1))
-        throw std::invalid_argument("Parker weighting must be 0 or 1");
+    if (options && (options->enableParkerWeighting < RECON_PARKER_OFF ||
+                    options->enableParkerWeighting > RECON_PARKER_FREQUENCY_SPLIT))
+        throw std::invalid_argument("Parker weighting mode must be 0 (off), 1 (standard), or 2 (frequency-split)");
     const int filterType = options ? options->filterType : RECON_FILTER_RAMP;
     if (!isValidFilterType(filterType))
         throw std::invalid_argument("invalid FDK filter type");
@@ -179,119 +173,10 @@ void validateOptions(const ReconOptions* options) {
         if (!std::isfinite(options->verticalSmoothing) ||
             options->verticalSmoothing < 0.0f || options->verticalSmoothing > 0.25f)
             throw std::invalid_argument("FDK vertical smoothing weight must be in [0, 0.25]");
+        if (options->enableSubvoxelSupersampling < 0 || options->enableSubvoxelSupersampling > 1)
+            throw std::invalid_argument("FDK sub-voxel supersampling must be 0 or 1");
     }
 }
-
-struct NvidiaInventory {
-    bool foundCandidate=false;
-    bool complete=false;
-    bool addressesComplete=true;
-    std::vector<std::pair<int,int>> addresses; // PCI bus, device (Windows property omits segment).
-};
-#ifdef _WIN32
-bool pciIds(HDEVINFO devices, SP_DEVINFO_DATA& device, DWORD property, std::vector<wchar_t>& ids){
-    DWORD size=0,type=0;
-    if(SetupDiGetDeviceRegistryPropertyW(devices,&device,property,&type,nullptr,0,&size)||
-       GetLastError()!=ERROR_INSUFFICIENT_BUFFER||size%sizeof(wchar_t)||!size)return false;
-    ids.resize(size/sizeof(wchar_t));
-    if(!SetupDiGetDeviceRegistryPropertyW(devices,&device,property,&type,reinterpret_cast<PBYTE>(ids.data()),size,nullptr)||
-       type!=REG_MULTI_SZ||ids.size()<2||ids.back()!=L'\0'||ids[ids.size()-2]!=L'\0')return false;
-    for(auto& ch:ids)ch=static_cast<wchar_t>(std::towupper(ch));
-    return true;
-}
-
-bool pciDword(HDEVINFO devices,SP_DEVINFO_DATA& device,DWORD property,DWORD& value){
-    DWORD size=0,type=0;
-    return SetupDiGetDeviceRegistryPropertyW(devices,&device,property,&type,
-        reinterpret_cast<PBYTE>(&value),sizeof(value),&size)&&type==REG_DWORD&&size==sizeof(value);
-}
-
-NvidiaInventory nvidiaInventory(){
-    NvidiaInventory result;
-    // PnP PCI IDs exist even when the adapter is disabled or its vendor driver is missing.
-    // Do not use display adapter enumeration, which misses disabled/headless accelerators.
-    const auto devices=SetupDiGetClassDevsW(nullptr,L"PCI",nullptr,DIGCF_PRESENT|DIGCF_ALLCLASSES);
-    if(devices==INVALID_HANDLE_VALUE)return result;
-    const auto release=[](void* handle){SetupDiDestroyDeviceInfoList(handle);};
-    const std::unique_ptr<void,decltype(release)> owner(devices,release);
-    bool incomplete=false,sawPci=false;
-    std::vector<wchar_t> ids;
-    for(DWORD index=0;;++index){
-        SP_DEVINFO_DATA device{};device.cbSize=sizeof(device);
-        if(!SetupDiEnumDeviceInfo(devices,index,&device)){
-            result.complete=GetLastError()==ERROR_NO_MORE_ITEMS&&sawPci&&!incomplete;
-            return result;
-        }
-        sawPci=true;
-        if(!pciIds(devices,device,SPDRP_HARDWAREID,ids)){incomplete=true;continue;}
-        bool nvidia=false;
-        for(auto* id=ids.data();*id;){
-            const std::wstring_view text(id);
-            if(text.starts_with(L"PCI\\VEN_10DE&"))nvidia=true;
-            id+=text.size()+1;
-        }
-        if(!nvidia)continue;
-        // Display (03), processing accelerator (12), or an unclassified NVIDIA
-        // function can be a CUDA candidate. Ignore classified audio/USB etc.
-        bool classified=false,candidate=false;
-        if(pciIds(devices,device,SPDRP_COMPATIBLEIDS,ids)){
-            for(auto* id=ids.data();*id;){
-                const std::wstring_view text(id);
-                if(text.starts_with(L"PCI\\CC_")&&text.size()>=9){
-                    classified=true;
-                    if(text.substr(7,2)==L"03"||text.substr(7,2)==L"12")candidate=true;
-                }
-                id+=text.size()+1;
-            }
-        }
-        if(classified&&!candidate)continue;
-        result.foundCandidate=true;
-        DWORD bus=0,address=0;
-        if(!classified||!pciDword(devices,device,SPDRP_BUSNUMBER,bus)||
-           !pciDword(devices,device,SPDRP_ADDRESS,address)||bus>255||(address>>16)>31){
-            result.addressesComplete=false;
-            continue;
-        }
-        const auto key=std::pair{static_cast<int>(bus),static_cast<int>(address>>16)};
-        if(std::find(result.addresses.begin(),result.addresses.end(),key)!=result.addresses.end())
-            result.addressesComplete=false; // Ambiguous slot/segment; never infer a complete match.
-        result.addresses.push_back(key);
-    }
-}
-#else
-NvidiaInventory nvidiaInventory(){return {};}
-#endif
-
-bool cudaVisibilityOverride(){
-#ifdef _WIN32
-    SetLastError(ERROR_SUCCESS);
-    return GetEnvironmentVariableW(L"CUDA_VISIBLE_DEVICES",nullptr,0)!=0||GetLastError()!=ERROR_ENVVAR_NOT_FOUND;
-#else
-    return std::getenv("CUDA_VISIBLE_DEVICES")!=nullptr;
-#endif
-}
-
-struct BackendChoice {
-    ReconBackend selected=RECON_BACKEND_NONE;
-    std::string name,reason;
-};
-
-#if defined(FDKRECON_HAS_CUDA)
-bool allPhysicalCandidatesBelowFloor(NvidiaInventory inventory,int visibleCount){
-    if(!inventory.complete||!inventory.foundCandidate||!inventory.addressesComplete||
-       visibleCount<=0||inventory.addresses.size()!=static_cast<size_t>(visibleCount))return false;
-    // Require a one-to-one match. A hidden, unqueryable or above-floor device
-    // makes the conclusion unsafe; matching counts alone is not enough.
-    for(int index=0;index<visibleCount;++index){
-        RSCudaPciAddress address{};
-        if(!RSCuda_GetBelowFloorPciAddress(index,&address)||address.domain!=0)return false;
-        const auto it=std::find(inventory.addresses.begin(),inventory.addresses.end(),std::pair{address.bus,address.device});
-        if(it==inventory.addresses.end())return false;
-        inventory.addresses.erase(it);
-    }
-    return true;
-}
-#endif
 
 std::string boundedUtf8(std::string_view text,size_t limit){
     // CUDA device names usually use ASCII. Preserve valid UTF-8 without
@@ -315,47 +200,35 @@ std::string boundedUtf8(std::string_view text,size_t limit){
     return result;
 }
 
-BackendChoice chooseBackend(ReconBackend requested,int device){
+struct BackendChoice {
+    ReconBackend selected=RECON_BACKEND_NONE;
+    std::string name;
+};
+
+BackendChoice probeBackend(ReconBackend requested,int device){
     if(!isValidBackend(requested))throw std::invalid_argument("invalid reconstruction backend");
-    if(requested==RECON_BACKEND_CPU)return {RECON_BACKEND_CPU,"CPU",{}};
+    if(requested==RECON_BACKEND_CPU)return {RECON_BACKEND_CPU,"CPU"};
     if(requested==RECON_BACKEND_VULKAN_COMPUTE){
 #ifdef FDKRECON_HAS_VULKAN
         const recon::VulkanBackprojector probe(device);
-        return {RECON_BACKEND_VULKAN_COMPUTE,boundedUtf8(probe.deviceName(),255),{}};
+        return {RECON_BACKEND_VULKAN_COMPUTE,boundedUtf8(probe.deviceName(),255)};
 #else
         throw BackendUnavailable(kVulkanUnavailable);
 #endif
     }
+    if(requested!=RECON_BACKEND_CUDA)throw std::invalid_argument("invalid reconstruction backend");
     if(device<0)throw std::invalid_argument("negative CUDA device index");
-
 #ifdef FDKRECON_HAS_CUDA
     char name[256]={},message[512]={};
     int visibleCount=0;
     const auto probe=RSCuda_Probe(device,&visibleCount,name,sizeof(name),message,sizeof(message));
-    if(probe==RC_PROBE_READY)return {RECON_BACKEND_CUDA,boundedUtf8(name,sizeof(name)-1),{}};
+    if(probe==RC_PROBE_READY)return {RECON_BACKEND_CUDA,boundedUtf8(name,sizeof(name)-1)};
     if(probe==RC_PROBE_BAD_DEVICE)throw std::invalid_argument(message);
     if(probe==RC_PROBE_ERROR)throw CudaBackendFailure(message);
-    const auto problem=boundedUtf8(message,sizeof(message)-1);
+    throw BackendUnavailable(boundedUtf8(message,sizeof(message)-1));
 #else
-    const std::string problem="CUDA support is not included in this build";
+    throw BackendUnavailable("CUDA support is not included in this build");
 #endif
-    if(requested==RECON_BACKEND_CUDA)throw BackendUnavailable(problem);
-    if(cudaVisibilityOverride())throw BackendUnavailable(problem+"; CUDA_VISIBLE_DEVICES is set; CPU fallback is disabled");
-    auto inventory=nvidiaInventory();
-#ifdef FDKRECON_HAS_CUDA
-    if(probe==RC_PROBE_BELOW_FLOOR){
-        if(allPhysicalCandidatesBelowFloor(std::move(inventory),visibleCount))
-            return {RECON_BACKEND_CPU,"CPU",problem+"; every physical NVIDIA candidate is verified below the build minimum; selected CPU"};
-        throw BackendUnavailable(problem+"; not every physical CUDA candidate is verified below the build minimum; CPU fallback is disabled");
-    }
-#endif
-    if(inventory.complete&&!inventory.foundCandidate){
-        if(device!=0)throw std::invalid_argument("nondefault CUDA device index but no CUDA hardware is present");
-        return {RECON_BACKEND_CPU,"CPU","No NVIDIA GPU or compute accelerator is present in the Windows PCI inventory; selected CPU"};
-    }
-    if(inventory.foundCandidate)
-        throw BackendUnavailable(problem+"; NVIDIA GPU/accelerator hardware is present; CPU fallback is disabled");
-    throw BackendUnavailable(problem+"; physical CUDA hardware absence could not be established; CPU fallback is disabled");
 }
 }
 
@@ -363,11 +236,11 @@ struct ReconContext {
     ReconParam param;
     recon::Geometry geom;
     recon::FFT fft;
-    std::vector<std::complex<double>> kernel;
-    std::vector<double> cudaKernelReal,cudaKernelImag;
+    std::vector<std::complex<double>> kernel,kernelParker;
+    std::vector<double> cudaKernelReal,cudaKernelImag,cudaKernelParkerReal,cudaKernelParkerImag;
+    bool frequencySplitParker=false;
     ReconBackend requestedBackend;
     ReconBackend selectedBackend = RECON_BACKEND_NONE;
-    std::string backendFallbackReason;
     CudaFunctions cuda;
     void* session=nullptr;
 #ifdef FDKRECON_HAS_VULKAN
@@ -390,22 +263,45 @@ struct ReconContext {
     bool initialized=false,invalid=false,hostAccumScaled=false;
     std::vector<float> accum,line,filtered,filteredScratch,completedCuda;
     float verticalSmoothing=0.0f;
+    bool subvoxelSupersampling=false;
     std::vector<float> hostOutputFloat;
     std::vector<uint16_t> hostOutputU16;
     std::string error;
     explicit ReconContext(const ReconParam& p,ReconBackend backend,const ReconOptions* options,
         void* sharedOutputBuffer=nullptr,void* hostAddress=nullptr,size_t sharedBytes=0,bool hostMapped=false):
-        param(p),geom(p,options&&options->enableParkerWeighting==1),fft(geom.fftLength),
+        param(p),geom(p,options&&options->enableParkerWeighting!=RECON_PARKER_OFF),fft(geom.fftLength),
         kernel(recon::buildFilter(fft,p.PxSize,static_cast<ReconFilterType>(options?options->filterType:RECON_FILTER_RAMP),resolveFilterCutoff(options))),
-        requestedBackend(backend),verticalSmoothing(resolveVerticalSmoothing(options)) {
+        requestedBackend(backend),verticalSmoothing(resolveVerticalSmoothing(options)),
+        subvoxelSupersampling(resolveSubvoxelSupersampling(options)) {
         // Both public creation wrappers validate the backend before entering
         // this constructor. Keep the invariant visible in debug builds while
         // leaving the C ABI checks as the sole release boundary.
         assert(isValidBackend(backend));
-        if (options && usesSssssFilterScale(options->filterType)) {
+        if (options && usesGeometricFilterScale(options->filterType)) {
             // With no axis tilt, this reduces to SDD / sqrt(SOD^2 - AxisOffsetH^2).
             const double gain = double(geom.idealDistance) / double(geom.axisDistance);
             for (auto& coefficient : kernel) coefficient *= gain;
+        }
+        frequencySplitParker = options &&
+            options->enableParkerWeighting == RECON_PARKER_FREQUENCY_SPLIT && geom.parkerEnabled;
+        if (frequencySplitParker) {
+            // Match the mean Parker ray integral (2*pi / extent) on the high-frequency
+            // unweighted branch so there is zero gain discontinuity across the split.
+            const double uScale = 360.0 / double(p.AngleExtent);
+            constexpr double kSplitLo = 0.08;
+            constexpr double kSplitHi = 0.22;
+            const uint32_t half = fft.n / 2;
+            kernelParker.resize(fft.n);
+            for (uint32_t k = 0; k < fft.n; ++k) {
+                const uint32_t dist = k <= half ? k : fft.n - k;
+                const double f = double(dist) / double(half);
+                double lp = 0.0;
+                if (f <= kSplitLo) lp = 1.0;
+                else if (f < kSplitHi)
+                    lp = 0.5 * (1.0 + std::cos(recon::pi * (f - kSplitLo) / (kSplitHi - kSplitLo)));
+                kernelParker[k] = kernel[k] * lp;
+                kernel[k] = kernel[k] * ((1.0 - lp) * uScale);
+            }
         }
         if (backend == RECON_BACKEND_CPU) {
             if(sharedOutputBuffer)
@@ -418,7 +314,7 @@ struct ReconContext {
                 throw BackendUnavailable("shared reconstruction output requires CUDA");
 #ifdef FDKRECON_HAS_VULKAN
             vulkan = std::make_unique<recon::VulkanBackprojector>(p.deviceId);
-            vulkan->configure(p, geom);
+            vulkan->configure(p, geom, subvoxelSupersampling);
             selectedBackend = RECON_BACKEND_VULKAN_COMPUTE;
             return;
 #else
@@ -426,15 +322,6 @@ struct ReconContext {
 #endif
         }
         if (p.deviceId < 0) throw std::invalid_argument("negative CUDA device index");
-        if (backend == RECON_BACKEND_AUTOMATIC) {
-            auto choice=chooseBackend(backend,p.deviceId);
-            backendFallbackReason=std::move(choice.reason);
-            if(choice.selected==RECON_BACKEND_CPU){
-                if(sharedOutputBuffer)
-                    throw BackendUnavailable("shared reconstruction output requires CUDA");
-                selectedBackend=choice.selected;return;
-            }
-        }
         initializeCuda(sharedOutputBuffer,hostAddress,sharedBytes,hostMapped);
         if(sharedOutputBuffer){
             this->sharedDeviceOutput=true;
@@ -451,11 +338,21 @@ private:
         cuda.load();
         cudaKernelReal.resize(fft.n);cudaKernelImag.resize(fft.n);
         for(uint32_t i=0;i<fft.n;++i){cudaKernelReal[i]=kernel[i].real();cudaKernelImag[i]=kernel[i].imag();}
+        if(frequencySplitParker){
+            cudaKernelParkerReal.resize(fft.n);cudaKernelParkerImag.resize(fft.n);
+            for(uint32_t i=0;i<fft.n;++i){
+                cudaKernelParkerReal[i]=kernelParker[i].real();
+                cudaKernelParkerImag[i]=kernelParker[i].imag();
+            }
+        }
         char message[512]={};
         const int result=cuda.create(param.deviceId,param.ImageWidth,param.ImageHeight,geom.width,geom.height,fft.n,
             param.Rxn,param.Ryn,param.Rzn,param.ImageQuantity,geom.lutCol.data(),geom.lutRow.data(),geom.weight.data(),
             geom.parkerEnabled?geom.parkerWeights.data():nullptr,cudaKernelReal.data(),cudaKernelImag.data(),
-            geom.u0,geom.v0,geom.px,geom.py,geom.idealDistance,geom.axisDistance,verticalSmoothing,param.lightImage,
+            frequencySplitParker?cudaKernelParkerReal.data():nullptr,
+            frequencySplitParker?cudaKernelParkerImag.data():nullptr,
+            geom.u0,geom.v0,geom.px,geom.py,geom.idealDistance,geom.axisDistance,verticalSmoothing,
+            subvoxelSupersampling?1:0,param.lightImage,
             sharedOutputBuffer,hostAddress,sharedBytes,param.DataType,hostMapped?1:0,
             &session,message,sizeof(message));
         if(result!=0) {
@@ -495,16 +392,29 @@ void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::ve
     });
     recon::parallel(g.height,[&](uint32_t lo,uint32_t hi){
         std::vector<std::complex<double>> row(c.fft.n);
+        std::vector<std::complex<double>> rowParker(c.frequencySplitParker?c.fft.n:0);
         for(uint32_t r=lo;r<hi;++r){
             std::fill(row.begin(),row.end(),0);
+            if(c.frequencySplitParker)std::fill(rowParker.begin(),rowParker.end(),0);
             for(uint32_t col=0;col<g.width;++col){size_t i=size_t(r)*g.width+col;
                 // The filter remap retains its original precision/rounding.
                 const float sample=static_cast<float>(samplePhysicalProjection<double>(line.data(),p.ImageWidth,p.ImageHeight,g.lutCol[i],g.lutRow[i]));
                 float weighted=float(double(sample)*g.weight[i]);
-                if(g.parkerEnabled)weighted=float(double(weighted)*g.parkerWeights[size_t(frameIndex)*g.width+col]);
-                row[col]=weighted;
+                if(c.frequencySplitParker){
+                    row[col]=weighted;
+                    rowParker[col]=float(double(weighted)*g.parkerWeights[size_t(frameIndex)*g.width+col]);
+                }else{
+                    if(g.parkerEnabled)weighted=float(double(weighted)*g.parkerWeights[size_t(frameIndex)*g.width+col]);
+                    row[col]=weighted;
+                }
             }
-            c.fft.run(row.data(),false);for(uint32_t i=0;i<c.fft.n;++i)row[i]*=c.kernel[i];
+            c.fft.run(row.data(),false);
+            if(c.frequencySplitParker){
+                c.fft.run(rowParker.data(),false);
+                for(uint32_t i=0;i<c.fft.n;++i)row[i]=row[i]*c.kernel[i]+rowParker[i]*c.kernelParker[i];
+            }else{
+                for(uint32_t i=0;i<c.fft.n;++i)row[i]*=c.kernel[i];
+            }
             c.fft.run(row.data(),true);
             for(uint32_t col=0;col<g.width;++col)filtered[size_t(r)*g.width+col]=float(row[col].real());
         }
@@ -530,17 +440,30 @@ void filterFrame(ReconContext& c,const uint16_t* raw,uint32_t frameIndex,std::ve
 }
 void backproject(ReconContext& c,const float* filtered,const float* b,float* accum){
     auto& p=c.param;auto& g=c.geom;
+    auto samplePoint=[&](float vx,float vy,float vz) -> float {
+        const float l=b[0]+b[1]*vx+b[2]*vy+b[3]*vz;
+        if(!(l>1e-9f))return 0.0f;
+        const float nu=b[4]+b[5]*vx+b[6]*vy+b[7]*vz,nv=b[8]+b[9]*vx+b[10]*vy+b[11]*vz;
+        const float col=(g.idealDistance*nu/l-g.u0)/g.px,row=(g.idealDistance*nv/l-g.v0)/g.py;
+        const float sample=sampleFilteredProjection<float>(filtered,g.width,g.height,col,row),w=g.axisDistance/l;
+        return sample*w*w;
+    };
+    const bool supersample=c.subvoxelSupersampling;
     recon::parallel(p.Rzn,[&](uint32_t lo,uint32_t hi){for(uint32_t z=lo;z<hi;++z)for(uint32_t y=0;y<p.Ryn;++y){
         const float vz=static_cast<float>(z),vy=static_cast<float>(y);
         const size_t base=(size_t(z)*p.Ryn+y)*p.Rxn;
-        for(uint32_t x=0;x<p.Rxn;++x){
-            const float vx=static_cast<float>(x);
-            const float l=b[0]+b[1]*vx+b[2]*vy+b[3]*vz;
-            if(!(l>1e-9f))continue;
-            const float nu=b[4]+b[5]*vx+b[6]*vy+b[7]*vz,nv=b[8]+b[9]*vx+b[10]*vy+b[11]*vz;
-            const float col=(g.idealDistance*nu/l-g.u0)/g.px,row=(g.idealDistance*nv/l-g.v0)/g.py;
-            const float sample=sampleFilteredProjection<float>(filtered,g.width,g.height,col,row),w=g.axisDistance/l;
-            accum[base+x]+=sample*w*w;
+        if(!supersample){
+            for(uint32_t x=0;x<p.Rxn;++x)
+                accum[base+x]+=samplePoint(static_cast<float>(x),vy,vz);
+        }else{
+            for(uint32_t x=0;x<p.Rxn;++x){
+                const float vx=static_cast<float>(x);
+                const float s0=samplePoint(vx+0.25f,vy+0.25f,vz+0.25f);
+                const float s1=samplePoint(vx+0.25f,vy-0.25f,vz-0.25f);
+                const float s2=samplePoint(vx-0.25f,vy+0.25f,vz-0.25f);
+                const float s3=samplePoint(vx-0.25f,vy-0.25f,vz+0.25f);
+                accum[base+x]+=(s0+s1+s2+s3)*0.25f;
+            }
         }
     }});
 }
@@ -971,7 +894,7 @@ ReconResult RECON_CALL Recon_CreateWithOptions(const ReconParam* p,ReconBackend 
 #endif
     catch(const std::bad_alloc&){createError="allocation failed during Create";return RECON_OUT_OF_MEMORY;}
     catch(const BackendUnavailable& e){createError=e.what();return RECON_BACKEND_UNAVAILABLE;}
-    catch(const CudaBackendFailure& e){createError=e.what();return backend==RECON_BACKEND_AUTOMATIC?RECON_CUDA_ERROR:RECON_BACKEND_UNAVAILABLE;}
+    catch(const CudaBackendFailure& e){createError=e.what();return RECON_BACKEND_UNAVAILABLE;}
     catch(const std::exception& e){createError=e.what();return backend==RECON_BACKEND_CUDA?RECON_CUDA_ERROR:RECON_INTERNAL_ERROR;}
     catch(...){createError="unknown Create failure";return RECON_INTERNAL_ERROR;}
 }
@@ -999,7 +922,7 @@ ReconResult RECON_CALL Recon_CreateSharedWithOptions(const ReconParam* p,ReconBa
 #endif
     catch(const std::bad_alloc&){createError="allocation failed during Create";return RECON_OUT_OF_MEMORY;}
     catch(const BackendUnavailable& e){createError=e.what();return RECON_BACKEND_UNAVAILABLE;}
-    catch(const CudaBackendFailure& e){createError=e.what();return backend==RECON_BACKEND_AUTOMATIC?RECON_CUDA_ERROR:RECON_BACKEND_UNAVAILABLE;}
+    catch(const CudaBackendFailure& e){createError=e.what();return RECON_BACKEND_UNAVAILABLE;}
     catch(const std::exception& e){createError=e.what();return backend==RECON_BACKEND_CUDA?RECON_CUDA_ERROR:RECON_INTERNAL_ERROR;}
     catch(...){createError="unknown Create failure";return RECON_INTERNAL_ERROR;}
 }
@@ -1012,12 +935,11 @@ ReconResult RECON_CALL Recon_ProbeBackend(ReconBackend requested,int device,Reco
         return RECON_INVALID_ARGUMENT;
     }
     try{
-        auto choice=chooseBackend(requested,device);
+        auto choice=probeBackend(requested,device);
         if(name&&nameCapacity<=choice.name.size()){
             createError="device name buffer is too small";
             return RECON_BUFFER_TOO_SMALL;
         }
-        createError=std::move(choice.reason);
         if(name)std::memcpy(name,choice.name.c_str(),choice.name.size()+1);
         *selected=choice.selected;
         return RECON_SUCCESS;
@@ -1034,7 +956,7 @@ ReconResult RECON_CALL Recon_ProbeBackend(ReconBackend requested,int device,Reco
 ReconBackend RECON_CALL Recon_GetRequestedBackend(ReconHandle c){return c?c->requestedBackend:RECON_BACKEND_NONE;}
 ReconBackend RECON_CALL Recon_GetSelectedBackend(ReconHandle c){return c?c->selectedBackend:RECON_BACKEND_NONE;}
 const char* RECON_CALL Recon_GetBackendFallbackReason(ReconHandle c){
-    return c?c->backendFallbackReason.c_str():"invalid reconstruction handle";
+    return c?"":"invalid reconstruction handle";
 }
 float RECON_CALL Recon_GetProgress(ReconHandle c){
     return c?float(c->progressPercent.load(std::memory_order_relaxed))/100.0f:0.0f;

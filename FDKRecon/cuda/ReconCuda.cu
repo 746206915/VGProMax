@@ -49,6 +49,7 @@ struct Session {
     uint32_t uint16WrittenZ;
     bool workspaceReleased;
     bool legacyFiltered;
+    bool subvoxelSupersampling;
     Accumulation accumulation;
     float finalizedScale;
     float u0,v0,px,py,distance,axisDistance,verticalSmoothing;
@@ -63,9 +64,9 @@ struct Session {
     bool sharedOutputHostMapped;
     float* sampleScratch;
     size_t sampleScratchCount;
-    float2 *a,*kernel;
+    float2 *a,*aParker,*kernel,*kernelParker;
     const float *hostCol,*hostRow,*hostWeight,*hostParkerWeights;
-    const double *hostKernelReal,*hostKernelImag;
+    const double *hostKernelReal,*hostKernelImag,*hostKernelParkerReal,*hostKernelParkerImag;
     const uint16_t* hostLight;
     BatchGeometry geometry;
 };
@@ -82,7 +83,9 @@ void releaseWorkspace(Session* s){
     cudaFree(s->filtered);s->filtered=nullptr;
     cudaFree(s->filteredTail);s->filteredTail=nullptr;
     cudaFree(s->a);s->a=nullptr;
+    cudaFree(s->aParker);s->aParker=nullptr;
     cudaFree(s->kernel);s->kernel=nullptr;
+    cudaFree(s->kernelParker);s->kernelParker=nullptr;
     if(!s->accumIsSharedOutput)cudaFree(s->accum);
     s->accum=nullptr;s->accumIsSharedOutput=false;
     cudaFree(s->sampleScratch);s->sampleScratch=nullptr;s->sampleScratchCount=0;
@@ -207,9 +210,28 @@ __global__ void prepare(const float* line,uint32_t rw,uint32_t rh,const float* c
         if(parker)q=float(double(q)*parker[size_t(frameIndex)*w+x]);}
     a[size_t(y)*n+x]=make_float2(q,0);
 }
+__global__ void prepareSplit(const float* line,uint32_t rw,uint32_t rh,const float* col,const float* row,
+    const float* weight,const float* parker,uint32_t frameIndex,float2* aUnweighted,float2* aParker,
+    uint32_t w,uint32_t h,uint32_t n){
+    size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(n)*h)return;
+    uint32_t x=uint32_t(i%n),y=uint32_t(i/n);float qu=0,qp=0;
+    if(x<w){size_t p=size_t(y)*w+x;float v=samplePhysicalProjection(line,rw,rh,col[p],row[p]);
+        qu=float(double(v)*weight[p]);qp=float(double(qu)*parker[size_t(frameIndex)*w+x]);}
+    const size_t dst=size_t(y)*n+x;
+    aUnweighted[dst]=make_float2(qu,0);
+    aParker[dst]=make_float2(qp,0);
+}
 __global__ void multiplySpectrum(float2* a,const float2* kernel,size_t count,uint32_t n){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=count)return;
     a[i]=mul(a[i],kernel[i%n]);
+}
+__global__ void combineSpectrum(float2* aUnweighted,const float2* aParker,
+    const float2* kernelUnweighted,const float2* kernelParker,size_t count,uint32_t n){
+    size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=count)return;
+    const uint32_t k=uint32_t(i%n);
+    const float2 u=mul(aUnweighted[i],kernelUnweighted[k]);
+    const float2 p=mul(aParker[i],kernelParker[k]);
+    aUnweighted[i]=make_float2(u.x+p.x,u.y+p.y);
 }
 __global__ void extract(const float2* b,float* filtered,uint32_t w,uint32_t h,uint32_t n,float verticalSmoothing){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(w)*h)return;
@@ -249,6 +271,18 @@ __device__ __forceinline__ float sampleFilteredProjection(const float* data,uint
     const float bottom=mix32(data[size_t(r1)*w+c],data[size_t(r1)*w+c1],fc);
     return mix32(top,bottom,fr);
 }
+__device__ __forceinline__ float backprojectPoint(const float* pixels,uint32_t w,uint32_t h,
+    const Coeff& c,float x,float y,float z,float distance,float axisDistance,
+    float u0,float v0,float px,float py){
+    const float l=affine32(c.q,x,y,z);
+    if(!(l>1e-9f))return 0.0f;
+    const float u=affine32(c.q+4,x,y,z),v=affine32(c.q+8,x,y,z);
+    const float col=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,u),l),u0),px);
+    const float row=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,v),l),v0),py);
+    const float sample=sampleFilteredProjection(pixels,w,h,col,row),wt=__fdiv_rn(axisDistance,l);
+    return __fmul_rn(__fmul_rn(sample,wt),wt);
+}
+template<bool Supersample>
 __global__ void project(const float* filtered,const float* filteredTail,float* accum,uint32_t w,uint32_t h,
     uint32_t nx,uint32_t ny,uint32_t depth,uint32_t z0,uint32_t count,
     const __grid_constant__ BatchGeometry geometry,
@@ -262,14 +296,19 @@ __global__ void project(const float* filtered,const float* filteredTail,float* a
     #pragma unroll 1
     for(uint32_t k=0;k<count;++k){
         const Coeff& c=geometry.view[k];
-        const float l=affine32(c.q,x,y,z);
-        if(!(l>1e-9f))continue;
-        const float u=affine32(c.q+4,x,y,z),v=affine32(c.q+8,x,y,z);
-        const float col=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,u),l),u0),px);
-        const float row=__fdiv_rn(__fsub_rn(__fdiv_rn(__fmul_rn(distance,v),l),v0),py);
         const float* pixels=k?filteredTail+size_t(k-1)*framePixels:filtered;
-        const float sample=sampleFilteredProjection(pixels,w,h,col,row),wt=__fdiv_rn(axisDistance,l);
-        sum=__fadd_rn(sum,__fmul_rn(__fmul_rn(sample,wt),wt));
+        if constexpr(!Supersample){
+            sum=__fadd_rn(sum,backprojectPoint(pixels,w,h,c,x,y,z,distance,axisDistance,u0,v0,px,py));
+        }else{
+            // Regular tetrahedron quadrature strictly inside [-0.5, 0.5]^3:
+            // isotropic up to 2nd order with zero centroid shift.
+            const float s0=backprojectPoint(pixels,w,h,c,x+0.25f,y+0.25f,z+0.25f,distance,axisDistance,u0,v0,px,py);
+            const float s1=backprojectPoint(pixels,w,h,c,x+0.25f,y-0.25f,z-0.25f,distance,axisDistance,u0,v0,px,py);
+            const float s2=backprojectPoint(pixels,w,h,c,x-0.25f,y+0.25f,z-0.25f,distance,axisDistance,u0,v0,px,py);
+            const float s3=backprojectPoint(pixels,w,h,c,x-0.25f,y-0.25f,z+0.25f,distance,axisDistance,u0,v0,px,py);
+            const float avg=__fmul_rn(__fadd_rn(__fadd_rn(s0,s1),__fadd_rn(s2,s3)),0.25f);
+            sum=__fadd_rn(sum,avg);
+        }
     }
     accum[i]=sum;
 }
@@ -313,6 +352,7 @@ int cufftErr(cufftResult e,const char* where,char* message,size_t cap){
     if(cap)snprintf(message,cap,"%s: cuFFT error %d",where,int(e));return 1;
 }
 int allocate(Session* s,const float* col,const float* row,const float* weight,const float* parker,const double* re,const double* im,
+    const double* reParker,const double* imParker,
     const uint16_t* light,char* message,size_t cap){
     CHECK(cudaSetDevice(s->device));
     s->slab=s->z0=s->depth=s->batchCapacity=s->pending=s->uint16WrittenZ=0;
@@ -358,6 +398,10 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     CHECK(cudaMalloc((void**)&s->filtered,frameBytes));
     CHECK(cudaMalloc((void**)&s->a,fftCount*sizeof(float2)));
     CHECK(cudaMalloc((void**)&s->kernel,s->n*sizeof(float2)));
+    if(reParker&&imParker){
+        CHECK(cudaMalloc((void**)&s->aParker,fftCount*sizeof(float2)));
+        CHECK(cudaMalloc((void**)&s->kernelParker,s->n*sizeof(float2)));
+    }
     CHECK(cudaMemcpy(s->col,col,ideal*sizeof(float),cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(s->row,row,ideal*sizeof(float),cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(s->weight,weight,ideal*sizeof(float),cudaMemcpyHostToDevice));
@@ -366,6 +410,10 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     if(!temp){snprintf(message,cap,"host FFT coefficient allocation failed");return 1;}
     for(uint32_t i=0;i<s->n;++i)temp[i]=make_float2(float(re[i]),float(im[i]));
     cudaError_t e=cudaMemcpy(s->kernel,temp,s->n*sizeof(float2),cudaMemcpyHostToDevice);
+    if(e==cudaSuccess&&reParker&&imParker){
+        for(uint32_t i=0;i<s->n;++i)temp[i]=make_float2(float(reParker[i]),float(imParker[i]));
+        e=cudaMemcpy(s->kernelParker,temp,s->n*sizeof(float2),cudaMemcpyHostToDevice);
+    }
     if(e!=cudaSuccess){free(temp);return err(e,"kernel upload",message,cap);}
     free(temp);
     size_t available=0,total=0;CHECK(cudaMemGetInfo(&available,&total));
@@ -397,7 +445,7 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
     if(s->sharedOutput&&s->sharedOutputType==RC_OUTPUT_FLOAT32&&!s->sharedOutputHostMapped)
         layers=s->nz;
     if(layers>maxLaunchPixels/plane)layers=maxLaunchPixels/plane;
-    uint32_t plannedSlab=internalLimit("SSSSS_RECON_CUDA_MAX_SLAB_DEPTH",
+    uint32_t plannedSlab=internalLimit("VGPROMAX_FDK_CUDA_MAX_SLAB_DEPTH",
         uint32_t(layers>s->nz?s->nz:layers));
     s->slab=s->sharedOutput&&(s->sharedOutputType==RC_OUTPUT_UINT16||s->sharedOutputHostMapped)
         ?sharedSlabLimit(s->nz,plannedSlab):plannedSlab;
@@ -434,15 +482,26 @@ int allocate(Session* s,const float* col,const float* row,const float* weight,co
 
 int enqueueFilter(Session* s,const uint16_t* raw,float* destination,uint32_t frameIndex,char* message,size_t cap){
     const size_t rawCount=size_t(s->rw)*s->rh;
+    const size_t fftCount=size_t(s->n)*s->h;
     CHECK(cudaMemcpyAsync(s->raw,raw,rawCount*sizeof(uint16_t),cudaMemcpyHostToDevice,s->stream));
     lineIntegral<<<grid(rawCount),threads,0,s->stream>>>(s->raw,s->light,s->line,rawCount);
     CHECK(cudaGetLastError());
-    prepare<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->line,s->rw,s->rh,s->col,s->row,s->weight,
-        s->parker,s->parker?frameIndex:0,s->a,s->w,s->h,s->n);
-    CHECK(cudaGetLastError());
-    if(cufftErr(cufftExecC2C(s->fftForward,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_FORWARD),"forward FFT",message,cap))return 1;
-    multiplySpectrum<<<grid(size_t(s->n)*s->h),threads,0,s->stream>>>(s->a,s->kernel,size_t(s->n)*s->h,s->n);
-    CHECK(cudaGetLastError());
+    if(s->aParker&&s->kernelParker&&s->parker){
+        prepareSplit<<<grid(fftCount),threads,0,s->stream>>>(s->line,s->rw,s->rh,s->col,s->row,s->weight,
+            s->parker,frameIndex,s->a,s->aParker,s->w,s->h,s->n);
+        CHECK(cudaGetLastError());
+        if(cufftErr(cufftExecC2C(s->fftForward,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_FORWARD),"forward FFT",message,cap))return 1;
+        if(cufftErr(cufftExecC2C(s->fftForward,reinterpret_cast<cufftComplex*>(s->aParker),reinterpret_cast<cufftComplex*>(s->aParker),CUFFT_FORWARD),"forward Parker FFT",message,cap))return 1;
+        combineSpectrum<<<grid(fftCount),threads,0,s->stream>>>(s->a,s->aParker,s->kernel,s->kernelParker,fftCount,s->n);
+        CHECK(cudaGetLastError());
+    }else{
+        prepare<<<grid(fftCount),threads,0,s->stream>>>(s->line,s->rw,s->rh,s->col,s->row,s->weight,
+            s->parker,s->parker?frameIndex:0,s->a,s->w,s->h,s->n);
+        CHECK(cudaGetLastError());
+        if(cufftErr(cufftExecC2C(s->fftForward,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_FORWARD),"forward FFT",message,cap))return 1;
+        multiplySpectrum<<<grid(fftCount),threads,0,s->stream>>>(s->a,s->kernel,fftCount,s->n);
+        CHECK(cudaGetLastError());
+    }
     if(cufftErr(cufftExecC2C(s->fftInverse,reinterpret_cast<cufftComplex*>(s->a),reinterpret_cast<cufftComplex*>(s->a),CUFFT_INVERSE),"inverse FFT",message,cap))return 1;
     extract<<<grid(s->framePixels),threads,0,s->stream>>>(s->a,destination,s->w,s->h,s->n,s->verticalSmoothing);
     CHECK(cudaGetLastError());return 0;
@@ -450,8 +509,13 @@ int enqueueFilter(Session* s,const uint16_t* raw,float* destination,uint32_t fra
 int enqueueProject(Session* s,uint32_t z0,uint32_t depth,uint32_t count,const BatchGeometry& geometry,
     char* message,size_t cap){
     float* slabAccum=s->accumIsSharedOutput?s->accum+size_t(z0)*s->planePixels:s->accum;
-    project<<<grid(s->planePixels*depth),threads,0,s->stream>>>(s->filtered,s->filteredTail,slabAccum,s->w,s->h,
-        s->nx,s->ny,depth,z0,count,geometry,s->distance,s->axisDistance,s->u0,s->v0,s->px,s->py);
+    if(s->subvoxelSupersampling){
+        project<true><<<grid(s->planePixels*depth),threads,0,s->stream>>>(s->filtered,s->filteredTail,slabAccum,s->w,s->h,
+            s->nx,s->ny,depth,z0,count,geometry,s->distance,s->axisDistance,s->u0,s->v0,s->px,s->py);
+    }else{
+        project<false><<<grid(s->planePixels*depth),threads,0,s->stream>>>(s->filtered,s->filteredTail,slabAccum,s->w,s->h,
+            s->nx,s->ny,depth,z0,count,geometry,s->distance,s->axisDistance,s->u0,s->v0,s->px,s->py);
+    }
     CHECK(cudaGetLastError());return 0;
 }
 int flush(Session* s,char* message,size_t cap){
@@ -516,7 +580,7 @@ RC_EXPORT RSCudaProbeResult RC_CALL RSCuda_Probe(int device,int* visibleCount,ch
     if(err(cudaGetDevice(&previous),"cudaGetDevice",message,cap))return RC_PROBE_ERROR;
     if(device!=previous&&err(cudaSetDevice(device),"cudaSetDevice",message,cap))return RC_PROBE_ERROR;
     cudaFuncAttributes attributes{};
-    const auto kernelStatus=cudaFuncGetAttributes(&attributes,project);
+    const auto kernelStatus=cudaFuncGetAttributes(&attributes,project<false>);
     const auto restoreStatus=device!=previous?cudaSetDevice(previous):cudaSuccess;
     if(err(kernelStatus,"FDK project kernel unavailable on selected CUDA device",message,cap)||
        err(restoreStatus,"restoring previous CUDA device",message,cap))return RC_PROBE_ERROR;
@@ -536,19 +600,22 @@ RC_EXPORT void RC_CALL RSCuda_Destroy(void* session){
 RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t w,uint32_t h,uint32_t n,
     uint32_t nx,uint32_t ny,uint32_t nz,uint32_t viewCount,const float* col,const float* row,const float* weight,
     const float* parkerWeights,
-    const double* re,const double* im,float u0,float v0,float px,float py,float distance,float axisDistance,
-    float verticalSmoothing,
+    const double* re,const double* im,const double* reParker,const double* imParker,
+    float u0,float v0,float px,float py,float distance,float axisDistance,
+    float verticalSmoothing,int subvoxelSupersampling,
     const uint16_t* light,void* sharedOutput,void* hostAddress,size_t outputBytes,int outputType,int hostMapped,
     void** out,char* message,size_t cap){
     if(!out){snprintf(message,cap,"missing CUDA session output");return 1;}
     *out=nullptr;
     // w <= radix-2 n and h <= 2^31 keep clamped FP32 indices convertible.
-    if(!rw||!rh||!w||!h||h>0x80000000u||n<2||(n&(n-1))||w>n||!nx||!ny||!nz||!viewCount||!col||!row||!weight||!re||!im){
+    if(!rw||!rh||!w||!h||h>0x80000000u||n<2||(n&(n-1))||w>n||!nx||!ny||!nz||!viewCount||!col||!row||!weight||!re||!im||
+       (static_cast<bool>(reParker)!=static_cast<bool>(imParker))||((reParker||imParker)&&!parkerWeights)){
         snprintf(message,cap,"invalid CUDA reconstruction dimensions or filter coefficients");return 1;
     }
     if(!isfinite(u0)||!isfinite(v0)||!isfinite(px)||!isfinite(py)||!isfinite(distance)||
        !isfinite(axisDistance)||!(px>0.0f)||!(py>0.0f)||
-       !isfinite(verticalSmoothing)||verticalSmoothing<0.0f||verticalSmoothing>0.25f){
+       !isfinite(verticalSmoothing)||verticalSmoothing<0.0f||verticalSmoothing>0.25f||
+       (subvoxelSupersampling!=0&&subvoxelSupersampling!=1)){
         snprintf(message,cap,"invalid FP32 CUDA backprojection geometry");return 1;
     }
     int count=0;CHECK(cudaGetDeviceCount(&count));
@@ -561,14 +628,17 @@ RC_EXPORT int RC_CALL RSCuda_Create(int device,uint32_t rw,uint32_t rh,uint32_t 
     s->device=device;s->rw=rw;s->rh=rh;s->w=w;s->h=h;s->n=n;s->nx=nx;s->ny=ny;s->nz=nz;s->viewCount=viewCount;
     s->outputVoxels=outputVoxels;
     s->hostCol=col;s->hostRow=row;s->hostWeight=weight;s->hostParkerWeights=parkerWeights;
-    s->hostKernelReal=re;s->hostKernelImag=im;s->hostLight=light;
+    s->hostKernelReal=re;s->hostKernelImag=im;
+    s->hostKernelParkerReal=reParker;s->hostKernelParkerImag=imParker;
+    s->hostLight=light;
     s->u0=u0;s->v0=v0;s->px=px;s->py=py;s->distance=distance;s->axisDistance=axisDistance;
     s->verticalSmoothing=verticalSmoothing;
+    s->subvoxelSupersampling=subvoxelSupersampling!=0;
     if(sharedOutput&&validateSharedOutput(s,sharedOutput,hostAddress,outputBytes,outputType,
                                           hostMapped!=0,message,cap)){
         RSCuda_Destroy(s);return 1;
     }
-    if(allocate(s,col,row,weight,parkerWeights,re,im,light,message,cap)){RSCuda_Destroy(s);return 1;}
+    if(allocate(s,col,row,weight,parkerWeights,re,im,reParker,imParker,light,message,cap)){RSCuda_Destroy(s);return 1;}
     *out=s;return 0;
 }
 RC_EXPORT uint32_t RC_CALL RSCuda_SlabDepth(void* session){return ((Session*)session)->slab;}
@@ -581,7 +651,8 @@ int bindOutput(Session* s,void* output,void* hostAddress,size_t byteLength,int d
     if(validateSharedOutput(s,output,hostAddress,byteLength,dataType,hostMapped,message,cap))return 1;
     releaseWorkspace(s);
     if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,
-                s->hostKernelReal,s->hostKernelImag,s->hostLight,message,cap)){
+                s->hostKernelReal,s->hostKernelImag,s->hostKernelParkerReal,s->hostKernelParkerImag,
+                s->hostLight,message,cap)){
         releaseWorkspace(s);
         return 1;
     }
@@ -628,7 +699,7 @@ RC_EXPORT int RC_CALL RSCuda_EnableUInt16Output(void* session,char* message,size
     if(s->sharedOutput&&s->sharedOutputType!=1){snprintf(message,cap,"shared UInt16 output type does not match the reconstruction");return 1;}
     s->uint16Output=true;
     if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,s->hostKernelReal,s->hostKernelImag,
-                s->hostLight,message,cap)){
+                s->hostKernelParkerReal,s->hostKernelParkerImag,s->hostLight,message,cap)){
         releaseWorkspace(s);
         return 1;
     }
@@ -664,7 +735,7 @@ RC_EXPORT int RC_CALL RSCuda_Reinitialize(void* session,char* message,size_t cap
         s->convertedUInt16Output=false;
     }
     if(allocate(s,s->hostCol,s->hostRow,s->hostWeight,s->hostParkerWeights,s->hostKernelReal,s->hostKernelImag,
-                s->hostLight,message,cap)){
+                s->hostKernelParkerReal,s->hostKernelParkerImag,s->hostLight,message,cap)){
         releaseWorkspace(s);
         return 1;
     }

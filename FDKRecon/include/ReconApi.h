@@ -53,17 +53,27 @@ struct ReconParam
 enum ReconFilterType {
     RECON_FILTER_RAMP = 0,
     RECON_FILTER_HANN_RAM_LAK = 1,
-    // Hann Ram-Lak with the additional ideal-detector / source-to-axis scale.
-    RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE = 2,
-    // Backward-compatible alias for SSSSS_SCALE. Grid phase alignment is automatic.
-    RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE = 3,
-    // Cosine-windowed Ram-Lak with the SSSSS ideal-detector / source-to-axis scale.
-    RECON_FILTER_COSINE_SSSSS_SCALE = 4,
-    // Hamming-windowed Ram-Lak with the SSSSS ideal-detector / source-to-axis scale.
-    RECON_FILTER_HAMMING_SSSSS_SCALE = 5
+    // Hann Ram-Lak with the ideal-detector / source-to-axis geometric scale.
+    RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE = 2,
+    // Historical value 3. It is accepted and processed as the geometric-scale Hann filter.
+    RECON_FILTER_HANN_RAM_LAK_LEGACY = 3,
+    // Cosine-windowed Ram-Lak with the ideal-detector / source-to-axis geometric scale.
+    RECON_FILTER_COSINE_GEOMETRIC_SCALE = 4,
+    // Hamming-windowed Ram-Lak with the ideal-detector / source-to-axis geometric scale.
+    RECON_FILTER_HAMMING_GEOMETRIC_SCALE = 5
+};
+
+enum ReconParkerMode {
+    RECON_PARKER_OFF = 0,
+    RECON_PARKER_STANDARD = 1,
+    // Frequency-split short-scan weighting: applies Parker weighting only to low
+    // spatial frequencies (removing short-scan shading/dark bands) while keeping
+    // uniform equal weighting on high spatial frequencies (avoiding noise boost).
+    RECON_PARKER_FREQUENCY_SPLIT = 2
 };
 
 typedef struct ReconOptions {
+    // 0 = off, 1 = standard Parker, 2 = frequency-split low-noise Parker (ReconParkerMode).
     int32_t enableParkerWeighting;
     ReconFilterType filterType;
     // Normalized Nyquist cutoff in (0, 1]; 0 means default (1.0 = full Nyquist).
@@ -71,6 +81,9 @@ typedef struct ReconOptions {
     // Detector vertical (v-axis) 3-tap anti-aliasing side weight w in [0, 0.25],
     // applying kernel [w, 1 - 2*w, w] after filtering. 0 disables vertical smoothing.
     float verticalSmoothing;
+    // Intra-voxel 4-point regular-tetrahedron anti-aliasing supersampling during
+    // backprojection (offsets +-0.25 strictly inside one voxel). 0 = off, 1 = on.
+    int32_t enableSubvoxelSupersampling;
 } ReconOptions;
 
 #if defined(_WIN32)
@@ -105,10 +118,9 @@ enum ReconResult {
     RECON_BACKEND_UNAVAILABLE = 9 // 请求的后端不可探测、初始化或安全执行。
 };
 
-// 后端选择策略。RECON_BACKEND_NONE 仅表示创建/执行失败时没有实际后端。
+// 显式执行后端。数值 0 已保留，RECON_BACKEND_NONE 仅表示没有实际后端。
 enum ReconBackend {
     RECON_BACKEND_NONE = -1,
-    RECON_BACKEND_AUTOMATIC = 0,
     RECON_BACKEND_CUDA = 1,
     RECON_BACKEND_VULKAN_COMPUTE = 2,
     RECON_BACKEND_CPU = 3
@@ -132,15 +144,10 @@ extern "C" {
 RECON_API ReconResult RECON_CALL Recon_Create(
     const ReconParam* param, bool useCuda, ReconHandle* outHandle);
 /**
- * @brief 按指定策略创建重建任务。
- * @param[in] backend Automatic 优先指定 CUDA ordinal；仅确认不存在受支持的 CUDA 硬件时选 CPU
- *                     （无 NVIDIA GPU/计算加速器，或所有物理候选已核实低于本构建的最低算力）。
- *                     CUDA 不可用但硬件可能存在、设备被屏蔽、初始化或资源失败均不回退。
- *                     不替换调用方指定的 CUDA ordinal；无硬件时仅默认 deviceId=0 允许选 CPU。
- *                     CUDA 驻留约束由调用方通过 Recon_RequireDeviceOutput 启用，与选择策略独立。
- *                     显式 Vulkan Compute 需启用该构建选项并指定可用 Vulkan 物理设备。
- *                     Automatic 只考虑 CUDA 和 CPU。
- * @return 成功时句柄已固定实际后端；Automatic 选 CPU 时可查询原因。失败时不返回句柄。
+ * @brief 使用调用方明确指定的 CUDA、Vulkan Compute 或 CPU 后端创建重建任务。
+ *        CUDA 驻留约束由调用方通过 Recon_RequireDeviceOutput 启用。显式 Vulkan Compute
+ *        需启用该构建选项并指定可用 Vulkan 物理设备。
+ * @return 成功时句柄已固定实际后端。失败时不返回句柄。
  */
 RECON_API ReconResult RECON_CALL Recon_CreateWithBackend(
     const ReconParam* param, ReconBackend backend, ReconHandle* outHandle);
@@ -158,14 +165,15 @@ RECON_API ReconResult RECON_CALL Recon_CreateSharedWithOptions(
     const ReconParam* param, ReconBackend backend, const ReconOptions* options,
     void* output, void* hostAddress, size_t byteLength, bool hostMapped, ReconHandle* outHandle);
 /**
- * @brief 预检设备可见性、CUDA 内核或 Vulkan compute pipeline 的可加载性。
+ * @brief 预检指定后端的设备可见性、CUDA 内核或 Vulkan compute pipeline 可加载性。
  *        可初始化计算设备，不分配重建体或验证体参数及后续可驻留性。
- * @param[in] requested 与创建相同的后端枚举；deviceId 为 CUDA runtime ordinal 或显式 Vulkan 物理设备枚举索引。
+ * @param[in] requested 必须是 CUDA、Vulkan Compute 或 CPU；deviceId 为 CUDA runtime ordinal
+ *                      或显式 Vulkan 物理设备枚举索引。
  * @param[out] selected 必需；失败置 RECON_BACKEND_NONE。成功时使用传入的设备索引，CPU 忽略该参数。
  * @param[out] deviceName 可选；不需要时传 nullptr/0，否则接收以 NUL 结尾的 UTF-8 名称（CPU 为 "CPU"），
  *                       256 字节足够。
  *                       缓冲区太小返回 RECON_BUFFER_TOO_SMALL，不截断；失败时清空可写缓冲区。
- * @return 使用返回码和 selected 枚举控制流程；失败或 Auto 选 CPU 时，同线程立即复制
+ * @return 使用返回码和 selected 枚举控制流程；失败时，同线程立即复制
  *         Recon_GetLastError(nullptr) 的 UTF-8 诊断（最多 1023 字节，不含 NUL）。文本仅供显示。
  *         预检不是资源保证，创建后以 Recon_GetSelectedBackend 为实际结果。
  */
@@ -183,7 +191,7 @@ RECON_API ReconResult RECON_CALL Recon_ProbeBackend(
  *         句柄为空时返回 RECON_INVALID_ARGUMENT。这两种返回不新设约束。
  * @note 约束与句柄同寿命，不会被 Recon_Reset 撤销；重建入口再次验证设备计划，
  *       Recon_GetOutput / Recon_CopyOutput 会拒绝整卷主机访问。UInt16 驻留输出只支持 Recon_Run，
- *       不支持逐批 Recon_PushProjections。选择 Automatic 不会自动启用约束。
+ *       不支持逐批 Recon_PushProjections。
  */
 RECON_API ReconResult RECON_CALL Recon_RequireDeviceOutput(ReconHandle handle);
 /**
@@ -213,7 +221,7 @@ RECON_API ReconBackend RECON_CALL Recon_GetRequestedBackend(ReconHandle handle);
 /** @brief 查询实际已选中的可执行后端；无效句柄返回 RECON_BACKEND_NONE。 */
 RECON_API ReconBackend RECON_CALL Recon_GetSelectedBackend(ReconHandle handle);
 /**
- * @brief 查询 Automatic 的回退原因；成功选择首选后端或强制模式时通常为空字符串。
+ * @brief 保留的兼容查询。显式后端句柄始终返回空字符串。
  *        返回的字符串由库持有，仅在下一次操作或销毁前有效。
  */
 RECON_API const char* RECON_CALL Recon_GetBackendFallbackReason(ReconHandle handle);

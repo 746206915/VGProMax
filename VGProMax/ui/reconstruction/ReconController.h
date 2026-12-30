@@ -63,9 +63,8 @@ private:
     std::uint64_t requestId_ = 0;
     ReconParam request_{};
     ReconPanel::ReconstructionSettings settings_{};
-    ReconBackend requestedBackend_ = RECON_BACKEND_AUTOMATIC;
+    ReconBackend requestedBackend_ = RECON_BACKEND_CUDA;
     bool convertResidentOutputToUInt16_ = false;
-    QString probeCpuReason_;
     QString pendingStartError_;
     QElapsedTimer reconTimer_;
 };

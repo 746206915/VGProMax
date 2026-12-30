@@ -19,12 +19,12 @@ inline std::vector<std::complex<double>> buildFilter(const FFT& fft, double spac
     case RECON_FILTER_RAMP:
         return buildRampFilter(fft, spacing, cutoff);
     case RECON_FILTER_HANN_RAM_LAK:
-    case RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE:
-    case RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE:
+    case RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE:
+    case RECON_FILTER_HANN_RAM_LAK_LEGACY:
         return buildHannRamLakFilter(fft, spacing, cutoff);
-    case RECON_FILTER_COSINE_SSSSS_SCALE:
+    case RECON_FILTER_COSINE_GEOMETRIC_SCALE:
         return buildCosineRamLakFilter(fft, spacing, cutoff);
-    case RECON_FILTER_HAMMING_SSSSS_SCALE:
+    case RECON_FILTER_HAMMING_GEOMETRIC_SCALE:
         return buildHammingRamLakFilter(fft, spacing, cutoff);
     default:
         throw std::invalid_argument("invalid FDK filter type");

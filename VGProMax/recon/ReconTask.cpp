@@ -68,8 +68,7 @@ std::string CopyApiError(ReconHandle handle) {
 }
 
 bool IsValidBackend(ReconBackend backend) {
-    return backend == RECON_BACKEND_AUTOMATIC ||
-           backend == RECON_BACKEND_CUDA ||
+    return backend == RECON_BACKEND_CUDA ||
            backend == RECON_BACKEND_VULKAN_COMPUTE ||
            backend == RECON_BACKEND_CPU;
 }
@@ -137,22 +136,25 @@ bool ReconTask::Start(const ReconParam& param, const std::vector<uint16_t>& proj
     return StartImpl(param, {{}, projections}, true, backend, {});
 }
 
-bool ReconTask::SetFilterType(ReconFilterType filterType, bool enableParkerWeighting,
-                              float filterCutoff, float verticalSmoothing) {
+bool ReconTask::SetFilterType(ReconFilterType filterType, int parkerMode,
+                              float filterCutoff, float verticalSmoothing,
+                              bool enableSubvoxelSupersampling) {
     std::lock_guard<std::mutex> lock(mutex_);
     if(status_.state==State::Running)return false;
+    if(parkerMode<RECON_PARKER_OFF||parkerMode>RECON_PARKER_FREQUENCY_SPLIT)return false;
     if(filterType!=RECON_FILTER_RAMP&&filterType!=RECON_FILTER_HANN_RAM_LAK&&
-       filterType!=RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE&&
-       filterType!=RECON_FILTER_HANN_RAM_LAK_SSSSS_PHASE&&
-       filterType!=RECON_FILTER_COSINE_SSSSS_SCALE&&
-       filterType!=RECON_FILTER_HAMMING_SSSSS_SCALE)return false;
+       filterType!=RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE&&
+       filterType!=RECON_FILTER_HANN_RAM_LAK_LEGACY&&
+       filterType!=RECON_FILTER_COSINE_GEOMETRIC_SCALE&&
+       filterType!=RECON_FILTER_HAMMING_GEOMETRIC_SCALE)return false;
     if(!std::isfinite(filterCutoff)||
        (filterCutoff!=0.0f&&!(filterCutoff>0.0f&&filterCutoff<=1.0f)))return false;
     if(!std::isfinite(verticalSmoothing)||verticalSmoothing<0.0f||verticalSmoothing>0.25f)return false;
     filterType_=filterType;
-    enableParkerWeighting_=enableParkerWeighting;
+    parkerMode_=parkerMode;
     filterCutoff_=filterCutoff==0.0f?1.0f:filterCutoff;
     verticalSmoothing_=verticalSmoothing;
+    enableSubvoxelSupersampling_=enableSubvoxelSupersampling;
     return true;
 }
 
@@ -276,13 +278,15 @@ bool ReconTask::StartImpl(const ReconParam& param, ProjectionInput projections,
         param_.lightImage = lightImage_.empty() ? nullptr : lightImage_.data();
         requestedBackend_ = backend;
         activeFilterType_ = filterType_;
-        activeParkerWeighting_ = enableParkerWeighting_;
+        activeParkerMode_ = parkerMode_;
         activeFilterCutoff_ = filterCutoff_;
         activeVerticalSmoothing_ = verticalSmoothing_;
-        filterType_ = RECON_FILTER_HANN_RAM_LAK_SSSSS_SCALE;
-        enableParkerWeighting_ = false;
+        activeSubvoxelSupersampling_ = enableSubvoxelSupersampling_;
+        filterType_ = RECON_FILTER_HANN_RAM_LAK_GEOMETRIC_SCALE;
+        parkerMode_ = RECON_PARKER_OFF;
         filterCutoff_ = 1.0f;
         verticalSmoothing_ = 0.0f;
+        enableSubvoxelSupersampling_ = false;
         cancelRequested_ = false;
         selectionAcknowledged_ = false;
         handle_ = nullptr;
@@ -413,8 +417,9 @@ void ReconTask::RunWorker(size_t voxelCount) {
     const bool createShared = sharedOutput_ && requestedBackend_ != RECON_BACKEND_CPU;
     try {
         if (!IsCancellationRequested()) {
-            const ReconOptions options{activeParkerWeighting_ ? 1 : 0, activeFilterType_,
-                                       activeFilterCutoff_, activeVerticalSmoothing_};
+            const ReconOptions options{activeParkerMode_, activeFilterType_,
+                                       activeFilterCutoff_, activeVerticalSmoothing_,
+                                       activeSubvoxelSupersampling_ ? 1 : 0};
             code = createShared
                 ? Recon_CreateSharedWithOptions(&param_, requestedBackend_, &options,
                     sharedOutput_.devicePointer, sharedOutput_.hostPointer,
@@ -502,8 +507,9 @@ void ReconTask::RunWorker(size_t voxelCount) {
                         created = nullptr;
                         auto nativeParam = param_;
                         nativeParam.DataType = RECON_DATA_UINT16;
-                        const ReconOptions fallbackOptions{activeParkerWeighting_ ? 1 : 0, activeFilterType_,
-                                                           activeFilterCutoff_, activeVerticalSmoothing_};
+                        const ReconOptions fallbackOptions{activeParkerMode_, activeFilterType_,
+                                                           activeFilterCutoff_, activeVerticalSmoothing_,
+                                                           activeSubvoxelSupersampling_ ? 1 : 0};
                         code = Recon_CreateWithOptions(&nativeParam, RECON_BACKEND_CUDA, &fallbackOptions, &created);
                         if (code != RECON_SUCCESS) {
                             completedResult.message = "Full-volume Float32 residency was unavailable (" +
